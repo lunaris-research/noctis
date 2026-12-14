@@ -18,7 +18,7 @@ Algorithmic day-trading bot (Python, Alpaca, Azure SQL). The owner reviews every
 
 ## Database
 
-- **Real data only through the reader helper:** `.\venv\Scripts\python.exe .claude/tools/read_db.py "SELECT ..." [--db dev]`. One SELECT per call, 200-row cap, runs as `claude_reader` (its password is in the keyring; the owner sets it with `scripts/set_secrets.py --reader dev`). Name the columns: `SELECT *` and `COUNT(*)` are refused on tables with hidden columns.
+- **Real data only through the reader helper:** `.\venv\Scripts\python.exe .claude/tools/read_db.py "SELECT ..." [--db dev]`. One SELECT per call, 200-row cap, runs as `claude_reader` (its password is in the keyring; the owner sets it with `scripts/tools/set_secrets.py --reader dev`). Name the columns: `SELECT *` and `COUNT(*)` are refused on tables with hidden columns.
 
 - New migration: `sql/migrations/NNN_name.sql`, then add it to `BUILD_FILES` in `tests/integration/conftest.py`. `views.sql` runs after every migration.
 - **Grants:** a new table gets its `bot_role` grants (INSERT / UPDATE / DELETE as needed) in the same migration that creates it; SELECT comes from the schema-wide grant. Append-only tables get `DENY UPDATE, DELETE`. Dev hides a missing grant (you're the owner there); prod fails with "permission denied".

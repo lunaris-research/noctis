@@ -315,7 +315,7 @@ def test_main_with_a_blank_keyring_password_says_how_to_set_it(tmp_path, capsys)
     code = read_db.main(["SELECT 1", "--config", str(path)], connect=connect, read_password=lambda name: "")
 
     assert (code, connect.strings) == (1, [])
-    assert "scripts/set_secrets.py --reader dev" in capsys.readouterr().err
+    assert "scripts/tools/set_secrets.py --reader dev" in capsys.readouterr().err
 
 def test_main_never_prints_a_braced_password(tmp_path, capsys):
     """Keep a password holding } and ; out of the output, in its braced form too, when the connection fails"""
@@ -339,7 +339,7 @@ def test_main_without_a_keyring_password_says_how_to_set_it(tmp_path, capsys):
     code = read_db.main(["SELECT 1", "--config", str(path)], connect=connect, read_password=lambda name: None)
 
     assert (code, connect.strings) == (1, [])
-    assert "scripts/set_secrets.py --reader dev" in capsys.readouterr().err
+    assert "scripts/tools/set_secrets.py --reader dev" in capsys.readouterr().err
 
 def test_main_with_an_unreadable_keyring_stops(tmp_path, capsys):
     """Exit with code 1 before connecting, naming the keyring error, when the keyring can't be read"""

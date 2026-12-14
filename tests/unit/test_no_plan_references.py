@@ -1,6 +1,6 @@
 """
 test_no_plan_references.py
-Unit tests that no plan reference (task, decision or phase ID) is left in the code, the SQL or the root docs
+Unit tests that no plan reference (task, decision or phase ID) is left in the code, the scripts, the SQL or the root docs
 """
 
 #Standard Library
@@ -26,8 +26,10 @@ REFERENCE = re.compile(rf"\b(?:{'|'.join(PREFIXES)})-\d+"
                        r"|(?i:\bphases? \d|\bsteps? \d|\bdecisions? \d|\bredesign plan\b|\bthe ticket\b|\bPR #\d)")
 
 def scanned_files(root: Path = ROOT) -> list:
-    """Return the Python under src/ and tests/ (except this file), the SQL under sql/ and the root docs"""
-    files = [*sorted((root / "src").rglob("*.py")), *sorted((root / "tests").rglob("*.py")),
+    """Return the Python under src/ and tests/ (except this file), the scripts, the SQL under sql/ and the root docs"""
+    scripts = [path for pattern in ("*.py", "*.ps1") for path in sorted((root / "scripts").rglob(pattern))
+               if "reports" not in path.relative_to(root / "scripts").parts]
+    files = [*sorted((root / "src").rglob("*.py")), *sorted((root / "tests").rglob("*.py")), *scripts,
              *sorted((root / "sql").rglob("*.sql")), *(root / name for name in ROOT_FILES)]
     return [path for path in files if path.resolve() != Path(__file__).resolve()]
 
@@ -61,10 +63,12 @@ def test_ordinary_text_does_not_match(text):
     assert not REFERENCE.search(text)
 
 def test_scans_every_kind_of_file():
-    """Scan Python in src/ and tests/, SQL and the root docs, but not this file"""
+    """Scan Python in src/ and tests/, the scripts, SQL and the root docs, but not this file"""
     files = scanned_files()
     assert any(path.is_relative_to(ROOT / "src") for path in files)
     assert any(path.is_relative_to(ROOT / "tests") for path in files)
+    assert ROOT / "scripts" / "tools" / "paper_helpers.py" in files
+    assert ROOT / "scripts" / "tools" / "update_azure_sql_firewall.ps1" in files
     assert any(path.suffix == ".sql" for path in files)
     assert all((ROOT / name).is_file() and ROOT / name in files for name in ROOT_FILES)
     assert Path(__file__).resolve() not in [path.resolve() for path in files]
@@ -74,6 +78,17 @@ def test_references_names_the_file_line_and_reference(tmp_path):
     path = tmp_path / "module.py"
     path.write_text('"""\nmodule.py\nThe watch (MON-13)\n"""\n', encoding="utf-8")
     assert references(path, root=tmp_path) == ["module.py:3: MON-13"]
+
+def test_scans_scripts_but_not_their_reports(tmp_path):
+    """Scan Python and PowerShell under scripts/, in subfolders too, but nothing under scripts/reports/"""
+    for name in ("src/a.py", "tests/b.py", "sql/c.sql", *ROOT_FILES, "scripts/tools/d.py", "scripts/tools/e.ps1",
+                 "scripts/reports/f.py", "scripts/tools/g.txt"):
+        (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / name).write_text("", encoding="utf-8")
+
+    scripts = [path for path in scanned_files(tmp_path) if path.is_relative_to(tmp_path / "scripts")]
+
+    assert scripts == [tmp_path / "scripts" / "tools" / "d.py", tmp_path / "scripts" / "tools" / "e.ps1"]
 
 def test_no_plan_references():
     """Find no plan reference in any scanned file"""

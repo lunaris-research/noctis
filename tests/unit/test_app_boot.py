@@ -53,7 +53,7 @@ def test_each_process_needs_its_modes_alpaca_keys_and_its_own_secrets():
                                                       "DISCORD_BOT_TOKEN")
 
 def test_secrets_for_a_mode_are_every_secret_any_process_needs_in_it():
-    """List what scripts/set_secrets.py asks for: the mode's keys and every process's secrets, once each"""
+    """List what scripts/tools/set_secrets.py asks for: the mode's keys and every process's secrets, once each"""
     assert secrets_for("paper") == ("ALPACA_API_KEY_PAPER", "ALPACA_SECRET_KEY_PAPER", "DB_PASSWORD",
                                     "DISCORD_BOT_TOKEN", "FMP_API_KEY")
 
@@ -72,7 +72,7 @@ def test_every_missing_secret_is_a_problem_with_what_happens_and_how_to_set_it(u
 
     assert [problem.split(" ")[0] for problem in problems] == list(process_secrets("bot", "paper"))
     assert problems[2] == (f"DB_PASSWORD isn't in {WHERE}: the database can't be reached; every database step "
-                           "retries each tick until it's set. Set it with scripts/set_secrets.py --env dev")
+                           "retries each tick until it's set. Set it with scripts/tools/set_secrets.py --env dev")
 
 def test_no_problems_when_the_store_has_every_secret(use_secrets):
     """Report nothing when every secret the bot needs is there"""
@@ -96,7 +96,7 @@ def test_missing_alpaca_key_says_no_exits_run_while_the_bot_waits(use_secrets):
 
     assert problems[0] == (f"ALPACA_API_KEY_PAPER isn't in {WHERE}: the bot waits for the Alpaca keys, checking every "
                            "60 s; until they're set nothing trades and no exits run (Alpaca's stop and target orders "
-                           "still protect open positions). Set it with scripts/set_secrets.py --env dev")
+                           "still protect open positions). Set it with scripts/tools/set_secrets.py --env dev")
 
 def test_missing_alpaca_key_for_the_fill_stream_says_fills_are_caught_up(use_secrets):
     """Say the fill stream records fills once the keys are set, the catch-up finding the ones it missed"""
