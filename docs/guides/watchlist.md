@@ -1,0 +1,334 @@
+# How Noctis Picks Its Tickers
+
+A guide to the daily watchlist: where tickers come from, how popular tickers are ranked, how a ticker gets blacklisted, and what's saved. Real behavior in the examples comes from the tests in `tests/integration/test_watchlist_selection.py`.
+
+**Words used here:**
+
+- **Watchlist:** the tickers the strategies look at today, at most `MAX_TICKERS`.
+- **Screener:** the search for today's big movers: FMP's list of gainers, each checked with yfinance against `DEFAULT_FILTERS`.
+- **Hit:** a gainer that passed every filter.
+- **Popular fill:** tickers the screener found on earlier days, ranked, filling the slots the hits leave (section 3a).
+- **Relative volume:** today's volume so far divided by the usual volume up to the same time of day (section 3e).
+- **Float:** the shares available for the public to trade.
+- **Blacklist:** a ticker left out of the popular fill, by you or by its losses (section 3b).
+- **Tradable:** Alpaca allows the ticker to be traded (`tickers.is_active`).
+
+**Files:**
+
+| File | Job |
+|---|---|
+| `watchlist/__init__.py` | The front door. The rest of the bot imports only from here. |
+| `watchlist/screener.py` | `screen`: asks FMP for the day's gainers and checks each with yfinance. |
+| `watchlist/timing.py` | `due_run`: which screener run is due. |
+| `watchlist/builder.py` | `build_watchlist`, `restore_watchlist`, `combine`: the list itself. |
+| `watchlist/tradable.py` | `sync_tradable`, `mark_not_tradable`: keeps `tickers.is_active` in step with what Alpaca can trade (`docs/guides/order_review.md` section 3e). |
+| `storage/watchlist.py` | Database reads and writes. |
+| `data/budget.py` | `estimate_data_calls`, `fit_tickers`: the data API budget (section 3g). |
+| `sql/views.sql` | `v_ticker_stats`. |
+| `sql/migrations/003_ticker_fill_override.sql`, `019_watchlist_runs.sql` | `fill_override`; which run found a hit, and the screener version. |
+| `config/constants.py` | The settings in section 4. |
+
+---
+
+## 1. The big picture
+
+```
+screener (FMP)              database (everything the bot has seen before)
+   │ 1-5 tickers a day         │ ranked popular tickers
+   ▼                           ▼
+ ┌─────────────────────────────────────────┐
+ │ build_watchlist                         │
+ │   1. screener hits first                │
+ │   2. popular tickers fill the rest      │
+ │   3. leave out anything not tradable    │
+ │   4. cap at MAX_TICKERS (20)            │
+ │   5. save every screener hit            │
+ └──────────────────┬──────────────────────┘
+                    ▼
+        today's watchlist → get_candles → strategies
+```
+
+Example: the screener finds 2 tickers, so 18 slots are filled from the database:
+
+```
+screener:  KTTA, SOBR              ← always first: today's movers
+popular:   GME, AMC, RIVN, ...     ← fill the remaining 18
+final:     KTTA, SOBR, GME, AMC, RIVN, ...  (20)
+```
+
+---
+
+## 2. The front door
+
+Other code imports only from `watchlist`:
+
+| Name | What it does | Called by |
+|---|---|---|
+| `screen(filters, max_seconds)` | One screen: FMP's gainers checked with yfinance; returns `Screened` (hits and skipped counts) or raises `ScreenerUnavailable` (section 6) | `main.py` builds it into the services; the watchlist job calls it |
+| `due_run(...)` | Which screener run is due now, or None (section 3d) | `app/jobs.py` |
+| `build_watchlist(conn, screened, today, ...)` | Today's list after one run; saves the run's hits and its `watchlist_screened` row (section 3c) | `app/jobs.py` |
+| `restore_watchlist(conn, today, ...)` | Today's list rebuilt from what was saved, after a restart | `app/jobs.py` |
+| `combine(screened, popular, inactive, max_tickers)` | The list from hits and popular tickers; pure | `build_watchlist`, `restore_watchlist` |
+| `Watchlist`, `Restored` | What the two builders return | `app/state.py`, `engine/cycle.py`, `engine/strategies.py` |
+| `sync_tradable(conn, tradable, notify)` | Once a day: sets `is_active` both ways from Alpaca's tradable list | `app/jobs.py` |
+| `is_not_tradable_rejection`, `mark_not_tradable` | An order Alpaca refused as not tradable switches the ticker off | `execution/orders.py` |
+
+The data API budget (section 3g) lives in `data` (`docs/guides/data_pipeline.md`).
+
+---
+
+## 3a. How popular tickers are ranked
+
+`get_popular_tickers` sorts by two things, in order:
+
+1. **Days appeared in the screener**, most first. A ticker the screener keeps finding is one that keeps moving.
+2. **Profitable trades**, but **only counted once the ticker has 3 closed trades.** Below that, it counts as 0, so one lucky trade can't lift a ticker past others.
+
+Ties after both go alphabetically, so the order is always the same.
+
+| ticker | days | trades | profitable | counted | rank |
+|---|---|---|---|---|---|
+| MANY | 5 | 0 | 0 | 0 | 1st (most days) |
+| ZZZ | 2 | 3 | 3 | 3 | 2nd |
+| AAA | 2 | 3 | 1 | 1 | 3rd |
+| LUCKY | 2 | 1 | 1 | 0 (under 3 trades) | 4th, tied with any 0 and sorted by name |
+
+Ranking is all-time. If tickers that were busy months ago stay on top, a recent-window setting is a later feature.
+
+---
+
+## 3b. Who gets left out of popular fill
+
+| situation | left out? |
+|---|---|
+| `is_active = 0` | ✗ always (and blocked from the screener list too) |
+| `fill_override = 0` | ✗ your blacklist, whatever the numbers say |
+| `fill_override = 1` | ✓ your allow, even at a net loss |
+| `fill_override` empty, 3+ closed trades, **net loss** | ✗ automatic blacklist |
+| `fill_override` empty, under 3 trades | ✓ too early to judge |
+| never appeared in the screener | ✗ nothing to rank it on |
+
+The automatic blacklist is recalculated every day from the trade history, so it never needs resetting. A blacklisted ticker **is still traded on days the screener finds it**, so it can win its way back.
+
+In SQL, the whole rule is one line:
+
+```sql
+ISNULL(fill_override, CASE WHEN closed_positions >= 3 AND total_realized_pnl < 0 THEN 0 ELSE 1 END) = 1
+```
+
+"If you set an override, use it; otherwise use the automatic rule."
+
+### Changing a ticker by hand (SSMS, as admin)
+
+```sql
+UPDATE tickers SET fill_override = 0    WHERE ticker = 'XYZ';  -- blacklist from popular fill
+UPDATE tickers SET fill_override = 1    WHERE ticker = 'XYZ';  -- allow despite losses
+UPDATE tickers SET fill_override = NULL WHERE ticker = 'XYZ';  -- back to automatic```
+
+---
+
+## 3c. Building the list
+
+1. **Load** inactive tickers and the ranked popular list. It asks for a full 20 popular tickers, in case some are also today's screener hits.
+2. **Combine** (`combine`): screener hits, then popular, skipping repeats and inactive tickers, cut at 20. Screener hits come first in the list, so the cap can only ever cut popular tickers (unless the screener alone finds more than 20).
+3. **Save every screener hit** to `watchlist_history`, with `selected` = whether it made the final list. A hit cut by the cap is still saved with `selected = 0`, so the screener's history is complete.
+4. **Record the run**: every hit is saved with its `run_minute` (which run found it) and `screener_version`, and one `bot_events` row `watchlist_screened` ("2026-11-25 run 15: 3 hits, skipped yfinance 2, screener 1.0.0") is saved even when the run found nothing, in the same transaction as its hits. A restart reads these rows to know which runs are done.
+5. **Log** one line to `routine.log`:
+
+```
+Watchlist 2026-11-02 run 0: 3 tickers (2 screened, 2 hits saved, 0 duplicates): ['KTTA', 'GME', 'AMC']
+```
+
+6. **Return** a `Watchlist`: `tickers` (the list, screener hits first) and `screened` (the hits that made it; the rest are the popular fill). The caller commits and sends the Discord message. The app keeps it for the day and passes it whole to each cycle (`CycleInputs.watchlist`), so the list and its screener hits can never drift apart, where they become the `screened` / `popular` features (`docs/guides/ml.md` section 3e). A ticker a strategy runs on only because it holds it is neither.
+
+**Popular fills are never saved as hits.** Ranking counts days in `watchlist_history`. If fills were saved, every popular ticker would gain a day just by being popular and rank itself higher forever.
+
+**Popular ranking counts days before today** (`get_popular_tickers(before=today)`), so today's own hits never move a ticker up and a rebuild later in the day ranks the same way.
+
+**After a restart**, the bot doesn't screen the runs already done: the gainers found later in the day would be different tickers. `restore_watchlist` returns a `Restored`: the list rebuilt from what today's runs saved (today's hits with `selected = 1`, each once in the order first saved, then the same popular fill, cut at the cap) and `runs`, the run minutes done today (from the `watchlist_screened` rows). With nothing saved today it's the popular fill alone and no runs, so the bot screens. A new day starts with an empty `Watchlist` until it's built.
+
+**Running the same run twice on the same day** is harmless: the second time its hits are duplicates (same date, ticker, source and run), so they're logged and skipped (`0 hits saved, 1 duplicates`).
+
+---
+
+## 3d. Screening during the day
+
+The screener runs at each of `SCREEN_RUN_MINUTES` after the open: at the open (on pre-market volume) and again 15 minutes later (on the first 15 minutes too). Relative volume compares the same time of day (section 3e): comparing today's few minutes with whole earlier days would make it near zero at 09:30, and the screen would find nothing.
+
+```
+09:30  open's tick: restore (popular fill)  ->  screen run 0  ->  build  ->  "Watchlist for 2026-11-25: ..."
+09:45  screen run 15  ->  build with earlier=today's list  ->  "... updated by the 15-minute screen" (only if it changed)
+```
+
+- **A later run only adds**: the earlier runs' hits keep their places all day, the new hits come next, then the popular fill. So a later run can only push popular tickers out, never an earlier hit. A hit the cap cut stays cut.
+- **Which run is due** (`due_run`): the latest run whose minute has passed and that comes after every run done. A start at 11:00 that missed both runs screens **once**, saved as run 15. An earlier run is never done after a later one.
+- **No screen from the last buy time** (the latest of the enabled holding types' `LAST_BUY_MINUTES_BEFORE_CLOSE`; a type with none screens until the close): a later screen can't lead to a buy. A start after that time gets the popular fill only. Screening also stops early enough that the longest possible screen (`SCREENER_MAX_SECONDS` plus one lookup running past it, `YFINANCE_INFO_SECONDS`) ends before the earliest enabled `END_OF_DAY_CLOSE_MINUTES` (15:47:30 with day and swing on and the defaults; day trades alone stop at the 15:30 last buy time first), so a screen never delays the end-of-day sweep, even with swing on.
+- **One tradable list a day:** each screen filters its hits with the tradable list the premarket sync fetched that morning (`BotState.tradable`); only when that sync hasn't worked today does a screen ask Alpaca itself. If Alpaca doesn't answer then either, the hits are saved without the filter and the run's message and row say `skipped tradable filter`.- **A mostly failed run is alerted:** a run is saved as done even when some candidates failed or ran out of time (a retry would screen a different market). When more than `SCREEN_FAILED_SHARE_ALERT` of the checked candidates failed, or any ran out of time, health gets one alert ("Screener run N: ... the run counts as done, so its list may miss hits"), and one when a later run is clean again. A run with no candidate to check changes neither (it shows nothing about yfinance).
+- **A late cap cuts the list:** when the strategies load after the list was built (their load failed at first) and the data API budget caps it lower, the list is cut to the cap right away ("... cut to N tickers by the data API budget"), not at the next screen.
+- **A routine message only when the list changed**, so a run that found nothing new sends nothing.
+
+---
+
+## 3e. Relative volume
+
+Relative volume is today's volume so far divided by the average volume of the last `RELATIVE_VOLUME_LOOKBACK_DAYS` trading days **up to the same time of day** (`relative_volume_from`). It reads yfinance's 5-minute bars with pre-market included:
+
+```
+today:         04:00 ................ 09:40 | 09:45 (still filling: left out)
+earlier days:  04:00 ................ 09:40      (the same slots; a day with no trades by then counts as 0)
+ratio = today's sum / average of the earlier days' sums
+```
+
+So at the open the ratio is pre-market volume against earlier pre-markets, and at 09:45 it includes the first 15 minutes. It's None (the ticker is filtered out, not counted as a failure) with fewer earlier days than the lookback, no closed bar today yet, no earlier volume, or a volume that isn't a number. `SCREENER_VERSION` 1.0.0 is this rule.
+
+---
+
+## 3f. The first weeks (cold start)
+
+On day 1 the database only knows that day's screener tickers, so the watchlist is 1-5 tickers. It grows by about 1-3 a day as the screener finds new ones. That's intentional: no seed list. Popular ranking based on trades starts to matter once tickers reach 3 closed trades.
+
+---
+
+## 3g. The data API budget
+
+Alpaca limits the market data API's calls a minute by plan: about 200 on the free (delayed) plan, about 10,000 on the paid (live) one. Each plan's profile in `MARKET_DATA_PROFILES` holds `data_max_calls`, the calls a minute the bot allows itself (180 delayed, 9,000 live, a margin under Alpaca's), and the data client's rate limiter is built with it, so switching `MARKET_DATA_PLAN` changes both.
+
+**The estimate** (`data.estimate_data_calls`), for the busiest minute, when every time frame's candles are due at once:
+
+```
+calls = ceil(60 / CYCLE_SECONDS)                         one latest-price request per cycle
+      + for each time frame the strategies use, for each request get_candles makes:
+          ceil((tickers + 1) x rows / 10,000)             one request for all tickers + SPY,
+                                                          one call per 10,000-row page
+```
+
+`rows` is what Alpaca really sends back per ticker (`data.candles.rows_fetched`), not the candles kept: a request covers **whole trading days** from midnight, and intraday bars come for the whole extended session (04:00-20:00, 16 hours). The days are the ones `candles` needs (the most any strategy on that time frame reads: its `LOOKBACK_WINDOW` or its features' candles), plus one. A built kind (1Hour, 4Hour) fetches its 30Min source; 1Day makes a second request for 30Min bars to rebuild its volume (`VOLUME_SOURCE`), which is usually the biggest part.
+
+`tickers` is the watchlist plus room for `MAX_OPEN_POSITIONS` (10) held tickers: a cycle also fetches every ticker it holds, and those may be off the list.
+
+**Worked example:** 20 tickers + 10 held + SPY = 31, one 15Min strategy reading 100 candles, 60-second cycles, delayed plan: 100 candles span 5 days x 64 bars = 320 rows a ticker, 31 x 320 = 9,920 rows = 1 page, so 1 price call + 1 page = **2 calls** of 180. A 1Day strategy reading 200 candles is heavier: 201 days of daily bars (31 x 201 = 1 page) plus 201 x 32 30Min bars (31 x 6,432 = 199,392 rows = 20 pages) = 21 candle calls, 22 with the price call. So `MAX_TICKERS` stays 20, but long daily or 1Min lookbacks can cap it.
+
+**When it runs:** each time the strategies load (their time frames decide the count). Over the limit, the list is capped for the day at the most tickers that fit (`data.fit_tickers`), with a `data_budget_capped` `bot_events` row and a critical alert naming the settings to change, sent again at every start while it holds (like a bad setting). The budget is its own tick job (`data_budget`, after the strategies job): if it fails, the strategies still run, the list stays at `MAX_TICKERS`, health is alerted once, and it's tried again each tick until it works (alerted once more then). The bot never stops. Even then the rate limiter is the real guard: it slows calls down instead of letting Alpaca refuse them.
+
+---
+
+## 4. Settings
+
+| setting | value | what it does |
+|---|---|---|
+| `MAX_TICKERS` | 20 | the most tickers per day (the data API budget can lower it for the day, section 3g) |
+| `MIN_TRADES_FOR_POPULAR` | 3 | closed trades needed before trade results affect ranking or blacklisting |
+| `SCREENER_SOURCE` | `"biggest-gainers"` | saved with each hit so different screeners can be told apart later |
+| `DEFAULT_FILTERS` | price 2-20, change > 10%, relative volume > 5, float 1-10M | what a gainer must pass to be a hit (relative volume: section 3e) |
+| `SCREENER_VERSION` | `"1.0.0"` | saved with each hit; bump it (`docs/code_style.md` "Versions") when the filters or source change, so hits picked by different rules stay apart |
+| `SCREEN_RUN_MINUTES` | `(0, 15)` | when the screener runs, in minutes after the calendar's open (half days work); each from 0 to 1439 |
+| `SCREEN_RETRY_MINUTES` | 15 | how long a failed screen waits before it's tried again |
+| `SCREENER_MAX_SECONDS` | 30 | the longest one screen may take: FMP's answer (retries included) and the candidates; candidates not checked by then are skipped and counted. Must be under `CYCLE_SECONDS`; a bad value falls back to 30 or half a cycle, whichever is less |
+| `SCREEN_FAILED_SHARE_ALERT` | 0.5 | a saved run where more than this share of the checked candidates failed (or any ran out of time) is alerted to health once (section 3d) |
+| `FMP_TIMEOUT_SECONDS` | 10 | the longest one FMP try may take (cut to the time left of `SCREENER_MAX_SECONDS`) |
+| `YFINANCE_TIMEOUT_SECONDS` | 10 | the longest yfinance's intraday download may take for one candidate |
+| `YFINANCE_INFO_SECONDS` | 120 | the longest the float lookup can realistically take (`get_info` takes no timeout; in yfinance 0.2.58 it makes several requests of up to 30 s each), used to stop screening early enough before the sweep |
+| `RELATIVE_VOLUME_LOOKBACK_DAYS`, `RELATIVE_VOLUME_INTERVAL` | 10, `"5m"` | the earlier days relative volume averages, and the bar size it reads (section 3e) |
+
+All but `MAX_TICKERS`, `MIN_TRADES_FOR_POPULAR`, `SCREENER_SOURCE` and `DEFAULT_FILTERS` are checked at startup (`docs/guides/app.md` section 3a): a bad value falls back with a critical alert.
+
+---
+
+## 5. What it saves
+
+**`tickers`** (one row per ticker ever seen):
+
+| column | meaning | who changes it |
+|---|---|---|
+| `ticker` | the symbol | created by the bot |
+| `first_seen` | the first New York date the bot saw it | set once by the bot |
+| `is_active` | **tradability.** 0 = Alpaca says it can't be traded (delisted, halted, unsupported) | the bot, from Alpaca's tradable list each morning (both ways), and at once on a not-tradable rejection |
+| `fill_override` | **your performance call.** NULL = automatic, 0 = blacklisted from popular fill, 1 = allowed | only you. The database refuses the bot. |
+
+**`watchlist_history`:** one row per screener hit per day and run: date, ticker, source, `run_minute`, `screener_version`, and `selected` (did it make the final list).
+
+**`v_ticker_stats`:** a view that adds everything up per ticker. This is where you look before deciding on a manual override:
+
+| column | meaning |
+|---|---|
+| `days_appeared` | days the screener found it |
+| `days_selected` | days it made the final list from the screener |
+| `last_appeared` | most recent screener day |
+| `closed_positions` | closed trades |
+| `profitable_trades` | closed trades with profit above 0 |
+| `total_realized_pnl` | net profit or loss over all closed trades |
+| `win_rate` | profitable ÷ closed (empty when there are no trades) |
+| `is_active`, `fill_override` | the two switches above |
+
+```sql
+SELECT * FROM v_ticker_stats ORDER BY days_appeared DESC;
+```
+
+**`bot_events` rows:**
+
+| event | when |
+|---|---|
+| `watchlist_screened` | every saved screener run, even one with no hits ("2026-11-25 run 15: 3 hits, skipped yfinance 2, screener 1.0.0"); a restart reads them to know which runs are done |
+| `ticker_not_tradable` / `ticker_tradable` | a ticker switched off or back on by the daily sync, or a screener hit Alpaca can't trade (`docs/guides/order_review.md` section 3e) |
+| `data_budget_capped` | the data API budget capped the list for the day (section 3g) |
+
+The list itself isn't saved: a restart rebuilds it from the hits with `selected = 1` (section 3c).
+
+---
+
+## 6. When things go wrong
+
+`screen` raises `ScreenerUnavailable` when the run can't tell a quiet day from an outage:
+
+- FMP doesn't answer within `SCREENER_MAX_SECONDS` (or answers with something other than a list);
+- FMP answered but none of its entries could be read (its format changed);
+- the time limit passed before any candidate was checked (FMP answered late); a run that checked nothing isn't done;
+- every candidate checked failed, when it checked at least 2 (`MIN_FAILED_FOR_OUTAGE`): one lone failure is more likely a new listing than an outage, so it's skipped and counted.
+
+Then:
+
+1. The list stays what it was; at the open that's the popular fill, built right away, so strategies don't wait on FMP ("Watchlist for ..., popular fill only until the screener works").
+2. The watchlist job's failure goes to **health** once, and its recovery once: only when a screen works again (a restore the next morning doesn't count, and nothing is reported working while a retry waits).
+3. The screen is tried again after `SCREEN_RETRY_MINUTES` (not every tick: each failed try can cost up to 3 FMP calls, and FMP's free plan allows 250 a day), until it works or the last buy time. A failed save (database) waits the same way, so a database outage doesn't re-screen every tick.
+
+**One bad candidate never stops the screen:** an FMP entry that can't be read, or whose symbol doesn't fit the ticker column (over 10 characters), is skipped as `unreadable`; a candidate whose lookup raised a network, yfinance or data error is skipped as `yfinance` (an empty yfinance history counts: yfinance swallows its own errors and answers empty); any other error (a bug) is skipped as `error`, with its traceback in `health.log`; candidates not started within `SCREENER_MAX_SECONDS`, or whose float lookup would start after it, are skipped as `out_of_time`. A symbol FMP lists twice is checked once. The counts go in the routine message and the run's `watchlist_screened` row. Too little history (a new listing) or no float is simply filtered out, not counted.
+
+**The time limit:** FMP gets `SCREENER_MAX_SECONDS` for its answer: each try's timeout is cut to the time left, and a retry whose backoff wait would pass the limit isn't made. Only timeouts, connection errors and 429 / 5xx answers are tried again; another 4xx isn't, since retrying won't fix it. The candidates then share what's left. The time is checked again between a candidate's two lookups, because the float lookup has no timeout of its own (it can take up to about `YFINANCE_INFO_SECONDS`). So the one known overrun is a single lookup already running when the limit passes: up to about 2 minutes past it. FMP's timeout covers the connect and each read separately, so a very slow trickle of an answer can run a little past it too. The cycle runs before the watchlist in every tick, so exits in that tick aren't held back; the next tick may start late (`docs/guides/app.md` section 3c).
+
+### Alerts
+
+| what | where | how often |
+|---|---|---|
+| The screener failed (FMP or yfinance down) | health | once, and once when a screen works again |
+| A run that counted as done had most candidates fail, or any ran out of time | health | once, and once when a later run is clean (section 3d) |
+| The data API budget caps the list | critical | at every start while it holds (section 3g) |
+| The data API budget couldn't be worked out | health | once, and once when it works |
+| A bad setting | critical | at startup; it falls back (section 4) |
+
+---
+
+## 7. Known limits
+
+- **A stock that becomes tradable after the morning sync** and is found by a later screen is switched off until the next morning's sync (buys only; it was never held).
+- **Ranking is all-time:** tickers busy months ago can stay on top (section 3a).
+- **One lookup can overrun the screen's time limit** by up to about 2 minutes, because yfinance's float lookup takes no timeout (section 6).
+- **The data API budget** doesn't count the labeler's after-close fetches (the market is closed). The trading API's limit is shared by the bot and the fill stream, and nothing splits it between them.
+- **Short lists at first:** with no history the list is only the day's hits (section 3f).
+
+---
+
+## 8. Checking it
+
+| test file | what it checks |
+|---|---|
+| `tests/unit/test_watchlist_builder.py` | `combine`, the order of hits and popular fill, the cap |
+| `tests/unit/test_watchlist_screener.py` | the filters, relative volume, skipped causes, the time limit, `ScreenerUnavailable` |
+| `tests/unit/test_watchlist_screener_secrets.py` | the FMP key comes only from the secret store; a missing key stops the screen before any request |
+| `tests/unit/test_watchlist_timing.py` | `due_run`: missed runs collapse into one, the stop time, retries |
+| `tests/unit/test_storage_watchlist.py` | the `watchlist_screened` detail and reading it back |
+| `tests/unit/test_data_budget.py` | `estimate_data_calls` and `fit_tickers` |
+| `tests/integration/test_watchlist_selection.py` | ranking, blacklisting, overrides, building and restoring after a restart, against a real database |
+| `tests/integration/test_watchlist_storage.py` | saving tickers and hits, duplicates, a hit's run and screener version |
+| `tests/integration/test_app_jobs.py` | the watchlist job: retries, failed restores, the budget cap |
+
+To look at real data, `v_ticker_stats` (section 5) and `watchlist_history` through the reader helper.

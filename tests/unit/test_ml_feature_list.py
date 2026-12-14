@@ -52,7 +52,7 @@ tests do that). Never change golden_inputs()' existing values, or versions can't
 be added"""
 
 PATCHED = {}
-"""{patch version: the features whose values it fixed}, the only values a patch may change (docs/ml.md, versions)"""
+"""{patch version: the features whose values it fixed}, the only values a patch may change (docs/guides/ml.md, versions)"""
 
 def golden_inputs() -> tuple[Signal, MarketInputs]:
     """Return one fixed buy at 10:45 New York on Dec 1, 2026, with 30 uneven candles, SPY's and a screener hit"""

@@ -1,114 +1,106 @@
-# Algorithmic Trading Bot
+# Noctis
 
-A Python trading bot that screens for momentum stocks, evaluates them against
-several trading strategies, and places paper trades through Alpaca. It logs
-every trade and backtest run to an Azure SQL database
+An algorithmic day-trading bot in Python. It trades stocks through Alpaca, keeps every signal, decision, order and fill
+in SQL Server (Azure SQL in production), and reports through Discord. It is built so that live trading, backtests and
+machine-learning training run the same strategies, features, sizing and risk rules.
 
-## How it works
+The bot is being redesigned. It runs on Alpaca's paper account; new strategies start in shadow mode, where every
+signal is decided and saved but no order is sent.
 
-1. **Screen** — `src/screener.py` queries the Financial Modeling Prep (FMP)
-   API for today's biggest gainers, then filters down to tickers matching
-   `DEFAULT_FILTERS` in [src/config.py](src/config.py) (price range, % change,
-   relative volume via yfinance, float size via FMP). The screener refreshes
-   once daily at market open.
-2. **Load data** — `src/cleaner.py` pulls and cleans OHLCV data per ticker.
-3. **Evaluate strategies** — every ticker in the screener cache is run through
-   each strategy on a schedule tied to market hours
-   ([src/market_hours.py](src/market_hours.py)):
-   - **Momentum** (Warrior Trading style bull flag / flat top breakouts —
-     [src/strategies/momentum.py](src/strategies/momentum.py))
-   - **ICT Liquidity Sweep** (liquidity sweep, change of character, fair
-     value gap — [src/strategies/ict.py](src/strategies/ict.py))
+## How a cycle works
 
-   All strategies share a common interface defined in
-   [src/strategies/base_strategy.py](src/strategies/base_strategy.py), which
-   also implements the backtesting loop.
-4. **Size and place orders** — `src/risk.py` tracks daily risk state (one
-   round-trip per ticker/strategy/day, profit target / loss limit halts) and
-   `src/trader.py` sizes and submits orders through the Alpaca API
-   ([src/alpaca_client.py](src/alpaca_client.py)).
-5. **Persist and notify** — every order, trade, and backtest metric is
-   written to Azure SQL via `src/db.py` (schema in
-   [sql/schema.sql](sql/schema.sql)), and Discord webhooks
-   (`src/notifications.py`) report routine status, trade fills, and critical
-   errors.
+```
+watchlist → candles → strategies → risk → entry model → order review → save → order → fills
+```
 
-The bot currently trades on Alpaca's paper trading endpoint.
+1. **Watchlist** (`src/watchlist`): which tickers to look at today. Tickers the bot holds are always included.
+2. **Data** (`src/data`): closed candles from Alpaca (SIP volume), checked before any strategy sees them.
+3. **Strategies** (`src/strategies`): data in, signal out. A strategy never touches the database, the broker or the clock.
+4. **Risk** (`src/risk`): sizes each buy and runs the guardrails (kill switch, daily halts, budget, exposure, audit blocks and more).
+5. **Entry model** (`src/ml`): an optional model that may stop a buy. It never sees sells.
+6. **Order review** (`src/order_review`): last checks at the fresh price (market open, stale price, price moved, open orders).
+7. **Execution** (`src/execution`): the order row is saved before it is sent; every buy is a bracket (stop and target).
+8. **Fills** (`src/fills`, `src/fill_stream.py`): a separate process saves every fill from Alpaca exactly once.
+9. **Exits and audit** (`src/exits`, `src/audit`): day positions close before the bell; an end-of-day audit matches the
+   database against Alpaca's records.
+
+Sells are never blocked: the kill switch, halts and audit blocks stop buys only.
 
 ## Project layout
 
 ```
-src/                  Bot source code
-  main.py             Scheduler entry point — runs the bot on market hours
-  strategies/          One module per trading strategy + shared base class
-  patterns/            Candlestick / price-action pattern detectors
-  indicators/          Technical indicator implementations
-  screener.py          FMP/yfinance-based ticker screener
-  cleaner.py           OHLCV data fetching/cleaning
-  trader.py            Order placement and position sizing
-  risk.py              Daily risk state and halting logic
-  db.py                Azure SQL persistence layer
-  alpaca_client.py     Alpaca API client
-  market_hours.py      Market-hours/schedule helpers
-  notifications.py     Discord webhook notifications
-  logger.py            Logging setup
-  config.py            Global settings (filters, risk defaults)
-sql/schema.sql          Azure SQL schema (Orders, Trades, Metrics, ...)
-notebooks/             Exploratory/backtesting notebooks
-docs/feature_ideas.md   Running notes on planned features
+src/
+  main.py              The trading bot
+  fill_stream.py       The fill listener (second process)
+  watchdog.py          Alerts when either process stops sending heartbeats
+  app/                 Startup, environment checks and the scheduled jobs
+  engine/              One cycle, from candles to orders
+  watchlist/ data/ strategies/ risk/ ml/ order_review/ execution/ exits/ fills/ audit/ labels/
+  monitoring/          Health checks and heartbeats
+  notifications/       Discord alerts
+  credentials/         Secrets (from the keyring on a laptop)
+  storage/             All SQL the bot runs
+  config/              Settings and constants
+sql/
+  schema.sql           The whole schema in one file
+  migrations/          The same schema, one change at a time
+  views.sql            Every derived value (counts, P/L) lives in a view
+scripts/tools/         Paper-account checks and setup helpers
+tests/unit/            Fast tests, no database
+tests/integration/     Tests against a throwaway SQL Server Express database
+docs/                  Module guides, the code style and the protection map
 ```
 
 ## Setup
 
-1. Create a virtual environment and install dependencies:
+1. Create a virtual environment and install the dependencies:
 
    ```bash
    python -m venv venv
-   venv\Scripts\activate      # Windows
+   venv\Scripts\activate
    pip install -r requirements.txt
    ```
 
-2. Copy `.env.example` to `.env` and fill in your credentials:
+2. Create the database: run `sql/schema.sql`, then `sql/views.sql`.
+
+3. Copy `.env.example` to `.env.dev` and fill in the settings (database server and name, `TRADING_MODE=paper`,
+   `SECRETS_SOURCE=keyring`). Secrets never go in this file.
+
+4. Put the secrets (Alpaca paper keys, the database password, the Discord bot token, the FMP key) into the keyring:
 
    ```bash
-   cp .env.example .env
+   python scripts/tools/set_secrets.py --env dev
    ```
 
-   - **Alpaca** — API key/secret for paper trading (`ALPACA_BASE_URL` should
-     point at `paper-api.alpaca.markets`).
-   - **FMP** — `FMP_API_KEY` for the screener (free tier at
-     [financialmodelingprep.com](https://financialmodelingprep.com)).
-   - **Discord** — webhook URLs for critical, trade, and routine
-     notifications.
-   - **Azure SQL** — server, database, user, and password for trade/metrics
-     storage. Run [sql/schema.sql](sql/schema.sql) against the database
-     before first use.
-
-3. Run the bot:
+5. Start the two processes:
 
    ```bash
-   python src/main.py
+   python src/main.py --env dev
+   python src/fill_stream.py --env dev
    ```
 
-   This starts a scheduler that refreshes the screener at market open, runs
-   strategy evaluation on a recurring interval during market hours, and sends
-   daily open/close status notifications.
+   A bad environment, settings file or trading mode stops the process at startup with exit code 78. Anything else
+   that is wrong (a bad strategy or setting) is skipped and alerted, and the rest of the bot keeps running.
 
-## Status
+## Tests
 
-This is an active, personal project — see
-[docs/feature_ideas.md](docs/feature_ideas.md) for planned work (regime
-filters, backtest/live sizing parity, exception auditing, and more).
+```bash
+pytest tests/unit
+pytest tests/integration    # needs SQL Server Express at localhost\SQLEXPRESS (or set TEST_DB_SERVER)
+```
+
+The integration tests rebuild a `noctis_test` database from the migrations and never read a settings file.
+
+## Docs
+
+- [docs/guides/](docs/guides/): a beginner guide for each module.
+- [docs/protections.md](docs/protections.md): every safety check on orders, fills and accounts, and its only callers.
+- [docs/code_style.md](docs/code_style.md): how the code is written.
+- [docs/test_reasons.md](docs/test_reasons.md): how to decide which tests a change needs.
 
 ## Disclaimer
 
-This software is for educational and research purposes only and does not
-constitute financial advice. It trades exclusively against Alpaca's paper
-trading endpoint by default — enabling live trading is done at your own
-risk. The author assumes no liability for financial losses incurred through
-use of this software. See the [LICENSE](LICENSE) for the full warranty
-disclaimer.
-
-## License
-
-Licensed under the [Apache License, Version 2.0](LICENSE).
+This software is for educational and research purposes only and does not constitute financial advice. It trades
+against Alpaca's paper account by default; enabling live trading is done at your own risk. The author assumes no
+liability for financial losses incurred through use of this software. See the [LICENSE](LICENSE) for the full
+warranty disclaimer.
