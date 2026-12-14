@@ -1,0 +1,269 @@
+# How Noctis Starts, Runs and Stops (`src/app/`)
+
+The app package is the shell around the engine: it checks the settings, starts the process, runs one **tick** a minute, and stops cleanly. `main.py` only builds the clients and hands them over.
+
+**Words used here:**
+
+- **Process:** one running program. Noctis runs two, the bot (`src/main.py`) and the fill stream (`src/fill_stream.py`), plus the watchdog on the laptop.
+- **Tick:** one turn of the loop, once a minute. A tick runs every job that's due.
+- **Job:** one task a tick may run (the cycle, the watchlist, the audit), each guarded so one failing job never stops the others.
+- **Environment:** which setup a process runs as (`dev`, `test`, `prod`), with its own settings file, secrets and database.
+- **Identity check:** a startup check that the process is talking to the right account and database; the only reason a process refuses to start.
+
+**Files:**
+
+| File | What it does |
+|---|---|
+| `app/__init__.py` | Front door: `boot`, `Booted`, `enter_environment`, `load_environment`, `start_process`, `run_bot`, `stop_process`, `report_crash`, `record_event`, `Reporter`, `StopFlag`, `install_stop_handlers`, `utc_now`, `Services`, `BotState`, `StreamUpkeep`, `check_app_settings`, `check_watchdog_settings`, `WatchdogSettings`, `build_strategies`, `read_git_commit` |
+| `app/boot.py` | `boot`: the same start for both processes (environment, missing secrets, `start_process`, the Alpaca key wait) → `Booted`; what each process needs (`PROCESS_SECRETS`) |
+| `app/environment.py` | Which environment, settings file and secret store; the identity checks (see `docs/guides/credentials.md`) |
+| `app/settings_check.py` | `check_app_settings`: each bad app-wide setting falls back to a safe value and is reported; `check_watchdog_settings` the same for the watchdog |
+| `app/state.py` | `Services` (what main.py builds, the same every tick) and `BotState` (what the bot remembers between ticks) |
+| `app/clock.py` | Time rules: tick boundaries, once-a-day jobs at an Eastern time, the calendar's date range (strategy lookbacks, the features' candles and the audit's `CALENDAR_TRADING_DAYS`) |
+| `app/loop.py` | `Loop` (ticks, overrun guard), `StopFlag`, `install_stop_handlers` |
+| `app/jobs.py` | `tick` and its jobs, each retried until it works and alerted on change; `record_event` (one `bot_events` row on its own connection, a failure only logged, used by the jobs, `stop_process`, `report_crash` and the watchdog). The cycle job alerts the saves that block buys right after the cycle, even when it raised |
+| `app/startup.py` | `start_process` (with the restart reason and the startup line), `run_startup`, `run_bot`, `stop_process`, `report_crash` (alert + `bot_crashed` row), plus `read_git_commit` and `build_strategies` |
+| `app/stream_upkeep.py` | `StreamUpkeep`: the fill stream's minute upkeep (heartbeat, resends, daily report; `docs/guides/monitoring.md` section 3c) |
+
+---
+
+## 1. The big picture
+
+```
+ python src/main.py --env dev
+        │
+        ▼
+ main.py ── stop flag + handlers, build strategies.ALL
+        │
+        ▼
+ app.boot("bot") (docs/guides/credentials.md)
+   ├─ enter_environment ── pick + load .env.dev, point credentials at its secrets; identity problem → refuse (exit 78)
+   ├─ read git commit, check which secrets are missing
+   ├─ app.start_process("bot") ── settings check ─ Discord routing ─ restart reason ─ bot_events rows ─ "started" line ─ health reader
+   └─ wait for the Alpaca keys (every 60 s) → Booted (env, settings, reader, commit, keys)
+        │
+        ▼
+ main.py ── build the clients for booted.paper (alpaca_client.py)
+        │
+        ▼
+ app.run_bot
+   ├─ stop handlers (Ctrl+C / SIGTERM / SIGBREAK only set a flag)
+   ├─ startup steps, once:  settle stuck orders → catch up missed fills
+   ├─ Loop: one tick per CYCLE_SECONDS boundary ──────────────┐
+   │     tick = strategies → data budget → calendar → tradable  │
+   │            → CYCLE → watchlist → open status → close status│
+   │            → AUDIT → labels → audit reminders              │
+   │            → digests → summaries → modes                   │
+   │            → failed-message report → resend (no cycle)     │
+   │            → nightly archive → HEARTBEAT                   │
+   │   (repeat until the stop flag is set) ◄───────────────────┘
+   └─ stop: bot_stopped row + routine message
+```
+
+The fill stream (`python src/fill_stream.py`) uses the same `start_process("fill_stream")`, then runs its own stream and catch-up, with its upkeep (`app.StreamUpkeep`: heartbeat, Discord resends, its own daily failed-message report) after each catch-up. On the laptop they're **two commands in two terminals** (plus the watchdog, `docs/guides/monitoring.md` section 3h); on the VM they'll be systemd services (the units come with the VM setup).
+
+---
+
+## 2. The front door
+
+Other code imports only from `app`. The three entry points (`main.py`, `fill_stream.py`, `watchdog.py`) are its only callers, apart from scripts loading an environment.
+
+| Name | What it does | Called by |
+|---|---|---|
+| `boot(process, ...)` | The same start for both processes: the environment, missing secrets, `start_process`, the wait for the Alpaca keys; returns `Booted`, or `None` if a stop came first | `main.py`, `fill_stream.py` |
+| `run_bot(services, state, ...)` | The startup steps, then one tick per `CYCLE_SECONDS` until the stop flag is set | `main.py` |
+| `start_process(process, ...)` / `stop_process(...)` | The settings check, Discord routing, restart reason and startup line / the `bot_stopped` row and message | `boot`; `fill_stream.py` |
+| `report_crash(...)` | One critical alert and a `bot_crashed` row for an error that escapes `main` | all three entry points |
+| `enter_environment(...)`, `load_environment(...)` | Pick and check the environment (`docs/guides/credentials.md`) | `boot`, `watchdog.py`; scripts |
+| `StopFlag`, `install_stop_handlers` | Ctrl+C and service stops only set a flag (section 3d) | `main.py`, `fill_stream.py` |
+| `StreamUpkeep` | The fill stream's minute upkeep | `fill_stream.py` |
+| `record_event(...)` | One `bot_events` row on its own connection | the jobs, `watchdog.py` |
+| `Services`, `BotState` | What `main.py` builds once / what the bot remembers between ticks | `main.py` |
+
+`main.py` only builds the clients (through `alpaca_client.py`) and hands them over: importing `app` connects to nothing.
+
+---
+
+## 3a. The startup settings check (never crash at startup)
+
+A typo in `constants.py` must not stop the bot. `check_app_settings` looks at each app-wide setting; a bad or missing one is replaced by its value in `FALLBACKS`, written to `bot_events` (`settings_problem`), and all problems go out in **one** critical alert.
+
+| Setting | Good means | Fallback |
+|---|---|---|
+| `BUY_ORDER` | one of `engine.ordering.BUY_ORDERS` | `"strategy_priority"` |
+| `STRATEGY_PRIORITY` | a list of names | repeats and non-text entries dropped; not a list → `()` |
+| `MARKET_DATA_PLAN` | a key in `MARKET_DATA_PROFILES` | `"delayed"` (works on any subscription) |
+| `CYCLE_SECONDS` | whole number above 0 | 60 |
+| `PREMARKET_JOB_TIME`, `NOTIFY_FAILED_REPORT_TIME` | text `"HH:MM"` | `"09:00"`, `"16:30"` |
+| `OVERRUN_ALERT_COUNT` | whole number 1 or more | 3 |
+| `CALENDAR_MARGIN_DAYS` | whole number 0 or more | 10 |
+| `SCREEN_RUN_MINUTES` | different whole minutes from 0 to 1439 (a list or tuple) | `(0, 15)` |
+| `SCREEN_RETRY_MINUTES` | whole number 1 or more | 15 |
+| `SCREENER_MAX_SECONDS` | whole number from 1 to under `CYCLE_SECONDS` | 30, or half a cycle when that's less |
+| `SCREENER_VERSION` | three parts, `"1.0.0"` | `"1.0.0"` |
+| the chosen plan's `data_max_calls` (`MARKET_DATA_PROFILES`) | whole number 1 or more | 180 (under the free plan's 200) |
+
+A `STRATEGY_PRIORITY` name with no runnable strategy is only logged (it's ignored when ordering buys). A strategy class whose constructor raises is skipped by `build_strategies` and reported the same way.
+
+The checked values reach the engine through `CycleInputs` (`buy_order`, `strategy_priority`, `market_data_plan`), so the engine never reads those constants itself.
+
+**The only deliberate stops are identity checks:** an unknown environment, its settings file missing, `TRADING_MODE` not paper / live, an unknown `SECRETS_SOURCE`, or dev / test not on paper against a dev database. They exit with code 78 and write nothing (`docs/guides/credentials.md` section 3b). A missing secret or database setting is a `settings_problem` like the rows above, and the bot runs on: missing Alpaca keys make it wait before building its clients.
+
+---
+
+## 3b. A tick
+
+Every job runs in `run_job`: a job that raises is logged with its traceback, sent as **one** alert on its `Job.channel` (critical, or health for the watchlist, labeler, digests, summaries and mode check, which block no sell) and saved once as `job_failed` in `bot_events`. It's tried again on every tick, and the tick it works again sends one recovery alert (`job_recovered`). One broken job never stops the others.
+
+| Job | When | If it fails |
+|---|---|---|
+| strategies | until loaded once (`load_strategies` + skip alert: health, critical when a skipped strategy holds open positions or has a buy still working) | exits still run; no strategy runs |
+| data_budget | once, after the strategies load: the watchlist's cap from the data API budget (`docs/guides/watchlist.md` section 3g) | health alert; strategies run, the list stays at `MAX_TICKERS` |
+| calendar | when there's none, and again at `PREMARKET_JOB_TIME` each day | no calendar at all → no cycle (the old one is kept if a refresh fails) |
+| tradable | once a day from `PREMARKET_JOB_TIME` (`sync_tradable`) | yesterday's `is_active` stays |
+| **cycle** | **every tick while the market is open** (`run_cycle`); runs before the watchlist, so a slow or failing screener never delays exits; then alerts the saves that started or stopped failing, even when the cycle raised | tried again next tick |
+| watchlist | every open tick: on the day's first, restored from today's runs (the popular fill when none ran); then a screen at each of `SCREEN_RUN_MINUTES` after the open, missed runs as one screen, none from the last buy time or the end-of-day close, cut to the data API budget's cap if that comes lower later (`docs/guides/watchlist.md` section 3d). Each screen reuses the morning's tradable list. The day's first cycle sees only held tickers | health alert; the list stays (popular fill at the open), a failed screen is tried again after `SCREEN_RETRY_MINUTES` |
+| open status | first open tick of the day (routine) | tried again |
+| close status | after the close, only on a day the bot saw open | tried again |
+| **audit** | the first tick with a calendar after startup, then once at the audit time (close + `AUDIT_MINUTES_AFTER_CLOSE`: 16:15, 13:15 on a half day, none on a holiday), and every `AUDIT_RETRY_MINUTES` (15) after a batch Alpaca or the database stopped; never from `AUDIT_QUIET_MINUTES_BEFORE_CLOSE` (30) before a close until its audit time, so exits go out on time and the day's late fills are in. Settles stuck orders, checks none is left (`execution.unsettled_orders`), catches up missed fills (sending its alerts), then `audit.catch_up_audits`, each on its own connection (`docs/guides/audit.md` section 3b) | the audit is skipped (a missed fill of a stuck bot order would be recorded as manual); all three tried again next tick |
+| labels | once at startup and once at the audit time, right after the audit, never while the market is open or before the strategies load (`labels.label_shadow_buys`, `docs/guides/labels.md` section 3b) | health alert; tried again after `AUDIT_RETRY_MINUTES` |
+| audit reminders | every open tick (`audit.audit_reminders` decides when one is due: at the open, then hourly) | tried again |
+| digests | every tick with a calendar once the strategies loaded: the trades and shadowing digest of each window that's due (`monitoring.send_digests`, `docs/guides/monitoring.md` section 3i) | nothing sent; tried again next tick (a digest already saved isn't sent twice) |
+| summaries | after the close: the trades summary once today's audit ran, the shadow summary once today's labeler ran, either late at `SUMMARY_LATEST_TIME` (`monitoring.send_summaries`, `docs/guides/monitoring.md` section 3j) | tried again next tick |
+| modes | every tick: a `mode_changed` row and a routine message per strategy mode change (`monitoring.record_modes`, `docs/guides/monitoring.md` section 3k) | tried again |
+| failed report | once a day at `NOTIFY_FAILED_REPORT_TIME` | tried again |
+| resend | every tick the cycle didn't run (the cycle resends failed Discord messages itself) | tried again |
+| nightly archive | once a day from `HEALTH_ROLLUP_TIME` (02:00): roll finished hours into `health_status_hourly`, delete archived raw rows older than `HEALTH_RAW_DAYS` (`docs/guides/monitoring.md` section 3e) | tried again |
+| **heartbeat** | **every tick, last**: save the `health_status` row with this tick's cycle, alert a filling database (`docs/guides/monitoring.md` sections 3c-3d) | tried again |
+
+**Market hours come from Alpaca's calendar**, never from fixed times: half days, holidays and weekends work without any special code. The calendar reaches back far enough for the largest strategy lookback and for the audit's catch-up (`audit.CALENDAR_TRADING_DAYS` = 30 days + 5 days of activities = 35 trading days): the most trading days needed (the features' candles count too) × 365/250 + `CALENDAR_MARGIN_DAYS`, and `CALENDAR_DAYS_AHEAD` (40) days forward. Without the audit's share, a bot with short lookbacks loads only about 7 trading days, and older missed days would never be audited or even alerted.
+
+**Daily jobs use New York wall-clock time** (`daily_due`), so 09:00 stays 09:00 Eastern on both sides of a daylight-saving change.
+
+---
+
+## 3c. The loop and the overrun guard
+
+```
+ 15:00:10 tick ──(work 1 s)── wait ── 15:01:00 tick ── wait ── 15:02:00 tick
+ 15:03:00 tick ──(work 75 s, past 15:04:00)── 15:04:00 SKIPPED ── 15:05:00 tick
+```
+
+- Ticks land on whole multiples of `CYCLE_SECONDS`, so a candle that just closed is picked up on the next tick.
+- A tick that runs past the next boundary skips it: ticks never stack up.
+- `OVERRUN_ALERT_COUNT` overruns in a row send one critical alert; the first tick on time again sends one recovery alert.
+- The wait is in short sleeps (`SHUTDOWN_POLL_SECONDS`), so a stop request is noticed within a second.
+
+---
+
+## 3d. Stopping cleanly
+
+Python's default Ctrl+C raises an error at whatever line is running, which could be between sending an order and saving its row. So:
+
+- Ctrl+C, SIGTERM and (on Windows) SIGBREAK only **set a flag**.
+- The current tick finishes; then the bot writes `bot_stopped` (process `bot`, details "SIGINT") and sends a routine message.
+- **A second Ctrl+C quits at once** (logged), for a step that hangs, but only `FORCE_STOP_AFTER_SECONDS` (30) after the first. A quicker second press is ignored and logged: a double press could cut a close between cancelling its stop and target and sending the sell.
+
+**Starts and crashes are announced.** `start_process` sends the startup line ("Noctis bot started: PAPER · dev · … · restart: …") to routine. An error that escapes `main()` (a client that can't be built, a bug) goes out as one critical alert through `report_crash` before the process exits with it; a `bot_crashed` row is saved too, but only once the environment was entered.
+
+**The fill stream stops the same way.** `fill_stream.py` installs the same stop handlers after boot; `FillStream.run` checks the flag every second between catch-ups, returns its reason, and `stop_process` writes `bot_stopped` (process `fill_stream`, "SIGINT"). When its listener stops on its own, it saves `bot_crashed` (process `fill_stream`, "the trade-updates listener stopped") and exits 1 so it's restarted.
+
+**A stop while waiting for the Alpaca keys** writes the same `bot_stopped` row and message: `boot` calls `stop_process` with a `Reporter` (there are no `Services` yet) and returns `None`, so `main.py` builds nothing.
+
+---
+
+## 3e. Restarts
+
+Everything in `BotState` is safe to lose:
+
+| On a restart | Rebuilt from |
+|---|---|
+| strategies | `load_strategies` on the first tick |
+| data budget cap (`max_tickers`) | worked out again after the strategies load (and alerted again if it caps) |
+| tradable list for the screens (`tradable`) | the next tradable sync; until then a screen asks Alpaca itself |
+| screen quality alert | forgotten: a mostly failed run after a restart alerts again |
+| calendar | Alpaca, first tick |
+| watchlist | `restore_watchlist`: today's saved hits + the same popular fill, and the runs done (`watchlist_screened` rows); only the runs missed are screened, as one |
+| open / close status | open status sent again if the market is open; close status only after a session the bot saw |
+| cycle memory (`CycleState`) | see `docs/guides/engine.md` section 2 |
+| audit (`audit_ran_at`, `audit_retry_at`, `audit_watch`) | runs again on the first tick (it finds only the days that still need one); open failures are read back from `audit_log` |
+
+---
+
+## 4. Settings
+
+The app-wide settings, each checked at startup with a fallback (section 3a), are in `config/constants.py`:
+
+| Setting | Value | What it changes |
+|---|---|---|
+| `CYCLE_SECONDS` | `60` | One tick |
+| `OVERRUN_ALERT_COUNT` | `3` | Overruns in a row before an alert (section 3c) |
+| `SHUTDOWN_POLL_SECONDS` | `1` | How often the wait checks the stop flag |
+| `FORCE_STOP_AFTER_SECONDS` | `30` | How long after the first Ctrl+C a second one quits at once (section 3d) |
+| `PREMARKET_JOB_TIME` | `"09:00"` | The calendar refresh and tradable sync, New York time |
+| `CALENDAR_MARGIN_DAYS`, `CALENDAR_DAYS_AHEAD` | `10`, `40` | How far back past the lookbacks, and forward, the calendar reaches |
+| `NOTIFY_FAILED_REPORT_TIME` | `"16:30"` | The daily report of Discord messages that couldn't be posted |
+| `HEALTH_ROLLUP_TIME` | `"02:00"` | The nightly archive |
+| `AUDIT_RETRY_MINUTES` | `15` | The wait before a stopped audit batch or a failed labeler run is tried again |
+
+The full list with each fallback is the table in section 3a; the screener's settings are in `docs/guides/watchlist.md`.
+
+---
+
+## 5. What it saves
+
+The app writes only `bot_events` rows; everything else is saved by the modules its jobs call.
+
+### `bot_events` rows
+
+| `event_type` | Written by |
+|---|---|
+| `bot_started` | `start_process`: "started on dev (paper)", with `git_commit` (the full hash; NULL when git couldn't say) |
+| `restart_reason` | `start_process`, before `bot_started`: "deploy (aaaaaaaaaaaa → 1a2b3c4d5e6f)" (`docs/guides/monitoring.md` section 3f) |
+| `bot_stopped` | `stop_process`: what asked for the stop, e.g. "SIGINT" |
+| `bot_crashed` | `report_crash`, when an error escapes a process's `main` after its environment was entered: "RuntimeError: boom" (the watchdog's too, once a day); `FillStream.run` when its listener stops |
+| `settings_problem`, `notifications_problem` | `start_process`, one per problem (a missing secret or a secret left in the settings file included); the watchdog saves its own as `settings_problem` when it first alerts them |
+| `startup_step_failed` | `run_startup` (settle or catch-up failed) |
+| `job_failed`, `job_recovered` | `run_job`, once per outage |
+| `digest_sent` | the digests and summaries jobs, before their messages go out: "trades 2026-11-25 10:00-11:00 ET: day", "summary_trades 2026-11-25: day" |
+| `mode_changed` | the modes job, with `strategy_id`: "momentum: shadow -> live" ("none -> shadow" the first time) |
+| `watchlist_screened` | `build_watchlist`, one per screener run with its hits: "2026-11-25 run 15: 3 hits, skipped yfinance 2, screener 1.0.0" |
+| `data_budget_capped` | the strategies job, when the data API budget caps the watchlist (`docs/guides/watchlist.md` section 3g) |
+
+The rows of the bot and its fill stream carry their **`process`** (`bot`, `fill_stream`, `watchdog`; migration 017), so the details hold only what the columns don't. Rows saved before 017 have no process.
+
+---
+
+## 6. When things go wrong
+
+| Failure | What happens | Alert | Ends when |
+|---|---|---|---|
+| An identity check fails | The process refuses to start: exit 78, nothing written (`docs/guides/credentials.md` section 3b) | one critical alert, if the token can be read | The settings file is fixed |
+| A bad or missing setting | Its fallback is used and the bot runs on (section 3a) | one critical alert listing every problem; `settings_problem` rows | The setting is fixed and the bot restarted |
+| A strategy class that can't be built | It's skipped; the rest run | health, critical when it holds open positions or a working buy | It's fixed and the bot restarted |
+| Missing Alpaca keys | The bot waits, checking every minute, before building its clients | the startup problems alert | The keys are in the keyring |
+| A startup step (settle, fill catch-up) fails | The bot runs on; a `startup_step_failed` row | critical | The next audit job settles and catches up |
+| A job raises | Logged, alerted on its channel, `job_failed` row; tried again every tick; the other jobs still run (section 3b) | once, and once on recovery (`job_recovered`) | The job works again |
+| A tick overruns the next boundary | The next tick is skipped (section 3c) | critical after `OVERRUN_ALERT_COUNT` in a row, once on recovery | A tick ends on time |
+| An error escapes `main` | `report_crash`: one alert and a `bot_crashed` row, then the process exits | critical | The process is restarted |
+
+Nothing the bot needs lives only in memory: a restart rebuilds everything (section 3e).
+
+---
+
+## 7. Known limits
+
+- **`.env.dev` must hold every setting** (`TRADING_MODE=paper`, `SECRETS_SOURCE=keyring`, the `DB_*` settings): it's no longer layered over `.env`.
+- **A job that's failing when the market closes stays failing overnight** (its alert says "tried again each tick", but e.g. the watchlist isn't tried again until the next open).
+- **The fill stream also runs the settings check**, so a bad setting is alerted by both processes.
+- **A fill stream stop cuts off the update its listener is handling at that moment**; the next catch-up finds it.
+- **Restart watchlist drift:** a ticker switched off by the tradable sync since the open is left out of the rebuilt list (the open's list had it).
+- **A screen is part of the tick**: it can add up to `SCREENER_MAX_SECONDS` (FMP's retries included, and kept under `CYCLE_SECONDS`) plus one yfinance lookup already running when the limit passes (about 2 minutes at worst) to the tick it runs in; the cycle runs first, so that tick's exits are never late, but a slow tick can make the next one skip (section 3c). Screening stops early enough that the longest screen ends before the end-of-day close, so it never delays the sweep.
+
+---
+
+## 8. Checking it
+
+- `pytest tests/unit/test_app_boot.py tests/unit/test_app_build.py tests/unit/test_app_clock.py tests/unit/test_app_entry_points.py tests/unit/test_app_environment.py tests/unit/test_app_loop.py tests/unit/test_app_settings.py`: the start, the identity checks, the settings check, the clock rules and the loop, without a database.
+- `pytest tests/integration/test_app_jobs.py tests/integration/test_app_startup.py tests/integration/test_app_heartbeat.py tests/integration/test_app_stream_upkeep.py tests/integration/test_app_digests.py tests/integration/test_app_summaries.py tests/integration/test_app_modes.py tests/integration/test_app_labels.py` (SQL Express): each job against a real database.
+- `scripts/tools/paper_cycle_check.py` runs the real cycle on paper (the owner runs it).

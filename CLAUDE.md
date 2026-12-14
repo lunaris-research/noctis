@@ -12,8 +12,8 @@ Algorithmic day-trading bot (Python, Alpaca, Azure SQL). The owner reviews every
 
 ## Workflow
 
-- **Status:** `docs/redesign_plan.md`, section "Where we left off" (its `*Updated <date>.*` summary). `/wrap-up` keeps it current.
-- **Never read `docs/redesign_plan.md` whole** (about 90k tokens): Grep it, or read only the lines you need.
+- **Status:** `docs/personal/redesign_plan.md`, section "Where we left off" (its `*Updated <date>.*` summary). `/wrap-up` keeps it current.
+- **Never read `docs/personal/redesign_plan.md` whole** (about 90k tokens): Grep it, or read only the lines you need.
 - Branch off `redesign` (`feat/`, `chore/`, `hook/`). PRs target `redesign`, not `main`, until the redesign ends.
 
 ## Database
@@ -71,8 +71,9 @@ Algorithmic day-trading bot (Python, Alpaca, Azure SQL). The owner reviews every
 - Unit tests: `pytest tests/unit`
 - Integration tests: `pytest tests/integration`. They need SQL Server Express at `localhost\SQLEXPRESS` (override with `TEST_DB_SERVER`). They rebuild a throwaway `noctis_test` database and never read `.env`.
 
-## Docs (local only, `docs/` is git-ignored)
+## Docs
 
-- `docs/redesign_plan.md`: the plan and its decisions. Until `docs/adr/` exists, treat its decisions as ADRs.
-- `docs/<module>.md`: beginner guide per module. Update it when the module changes.
+- `docs/` is public (the repo is public): no server names, account IDs, real money amounts, emails or personal paths, and no plan references. `docs/personal/` is git-ignored.
+- `docs/personal/redesign_plan.md`: the plan and its decisions. Until `docs/adr/` exists, treat its decisions as ADRs.
+- `docs/guides/<module>.md`: beginner guide per module. Update it when the module changes.
 - `docs/test_reasons.md`: how to decide which tests a change needs.

@@ -19,7 +19,7 @@ def get_market_data_profile(plan, profiles) -> dict:
         profiles (dict): MARKET_DATA_PROFILES from constants.py
 
     Returns:
-        The profile dict (feed, lag_minutes, min_time_frame_minutes)
+        The profile dict (feed, lag_minutes, min_time_frame_minutes, price_feed, max_price_age_seconds, data_max_calls)
 
     Raises:
         SettingsError if plan isn't a key in profiles

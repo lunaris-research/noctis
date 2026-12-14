@@ -1,0 +1,347 @@
+# How Noctis Strategies Work
+
+A guide to the Strategy base class: what a strategy declares, how `check_settings` decides whether it can run, and how the bot works out how many candles a strategy needs. Real messages and numbers in the examples come from `tests/unit/test_strategy_base.py` and `tests/unit/test_indicators.py`.
+
+**Words used here:**
+
+- **Strategy:** a set of rules that reads closed candles and says buy, sell or nothing. It only decides: no database, no orders, no clock.
+- **Signal:** a strategy's answer for one ticker: buy or sell, with its entry price, stop and target.
+- **Indicator:** a number worked out from candles, such as a moving average (EMA) or RSI.
+- **Lookback window:** how many closed candles a strategy gets each cycle.
+- **Seed:** the starting guess an EMA or RSI begins from; it fades with every candle (section 3b).
+- **Mode:** `off`, `shadow` or `live`, set by you in the `strategies` table.
+
+**Files:**
+
+| File | Job |
+|---|---|
+| `strategies/__init__.py` | The front door. The rest of the bot imports only from here. |
+| `strategies/base.py` | `Strategy`: the base class and `check_settings`. |
+| `strategies/signals.py` | `Signal`: what a strategy returns. |
+| `strategies/registry.py` | `load_strategies`, `skip_alert`: startup (section 3c). |
+| `storage/strategies.py`, `storage/events.py` | Database reads and writes for startup. |
+| `indicators/indicators.py` | `candles_needed` (`docs/guides/indicators.md`). |
+| `config/constants.py` | The settings in section 4. |
+
+---
+
+## 1. The big picture
+
+```
+ a strategy class (e.g. RSI 14 on 15Min)
+   │  declares its settings: NAME, TIME_FRAME, INDICATORS, LOOKBACK_WINDOW, ...
+   ▼
+ ┌──────────────────────────────────────────────┐
+ │ startup                                      │
+ │   check_settings(profile)                    │
+ │     ok      → register / compare with its    │
+ │               strategies row (section 3c)    │
+ │     problem → skip this strategy only,       │
+ │               bot_events row + Discord alert │
+ └──────────────────┬───────────────────────────┘
+                    ▼
+ every cycle: get_candles(LOOKBACK_WINDOW candles) → generate_signal(ticker, candles, position)
+                    ▼
+            Signal or None  →  engine adds quantity, time, source ...  →  risk → order
+```
+
+A failed check never stops the bot. Only that one strategy sits out until you fix it, because you're not home at startup to fix a crash.
+
+---
+
+## 2. The front door
+
+Other code imports only from `strategies`:
+
+| Name | What it does | Called by |
+|---|---|---|
+| `Strategy` | The base class every strategy extends: its settings, `check_settings`, `make_signal`, and the `generate_signal` it must write | each strategy |
+| `Signal` | What `generate_signal` returns; checks itself when it's made | the engine, `ml`, `risk` |
+| `load_strategies(conn, strategies, profile)` | At startup: checks every strategy and matches it with its `strategies` row (section 3c) | the `STRATEGIES` job |
+| `skip_alert(skipped)` | The one message listing every strategy skipped at startup | the `STRATEGIES` job |
+
+The rest of this section is what a strategy class declares and returns.
+
+### What a strategy declares
+
+| setting | required | example | meaning |
+|---|---|---|---|
+| `NAME` | yes | `"rsi_reversal"` | unique name; matches the `strategies.strategy` column |
+| `TIME_FRAME` | yes | `"15Min"` | candle size, a key in `TIME_FRAMES` |
+| `DEFAULT_HOLDING_TYPE` | yes | `"day"` | `"day"` or `"swing"`; must be in `ENABLED_HOLDING_TYPES` |
+| `LOOKBACK_WINDOW` | yes | `65` | how many closed candles the strategy gets each cycle |
+| `VERSION` | yes | `"1.0.0"` | bump it whenever a setting or rule changes (which part: below) |
+| `INDICATORS` | no (default `()`) | `[("ema", 9), ("rsi", 14)]` | every indicator the strategy uses, with its windows |
+| `TRADING_WINDOW` | no (default `None`) | `(time(9, 45), time(11, 30))` | New York hours when the strategy may **buy** |
+| `ASSET_CLASS` | no (default `"stock"`) | `"stock"` | what it trades; must be in `ENABLED_ASSET_CLASSES` (`["stock"]` until options are supported) |
+| `STOP_PERCENT_FROM_ENTRY` | no (default `0.02`) | `0.02` | stop 2% below a buy's entry |
+| `TARGET_PERCENT_FROM_ENTRY` | no (default `0.04`) | `0.04` | target 4% above a buy's entry |
+
+**What a strategy returns:** a `Signal` from `make_signal`, which keeps the `entry_price` it was built from (risk sizes at it; buys save it as `order_reviews.signal_price`). A `Signal` checks itself when it's made: an unknown side, an entry / stop / target that's NaN, infinite, 0 or negative, or a ticker over 10, `reason` over 256 or `strategy_version` over 20 characters raises `ValueError` (the column sizes; `TICKER_LENGTH`, `REASON_LENGTH`, `VERSION_LENGTH`). The engine catches it as that strategy's error on that ticker (one alert), never as a failed database write. A missing stop or target is allowed (sells have none); a buy without them is skipped by the pre-order review. **A sell needs no price:** one whose `entry_price` is missing, NaN, infinite, 0 or negative is kept with `entry_price = None` (one `signals.log` warning) instead of raised, so a bad last candle can never lose a sell. A sell's `reason` longer than 256 characters is cut to fit (logged); a buy's still raises.
+
+**Features:** `make_signal(..., features={...})` takes the values the strategy used to decide (an EMA, a pattern's levels). They're saved with the signal as `strategy.<name>` rows; numbers and True / False only, names up to 41 lowercase letters, digits and `_`. A bad one is dropped with one alert and never costs the signal. The shared features every signal gets (stop distance, time of day, ...) are built outside the strategy, in `ml/` (`docs/guides/ml.md`).
+
+Money isn't a strategy setting. A strategy's budget lives in the `strategies` table, and a new strategy is registered in **`shadow` mode** with `budget = 0`: it runs and its signals are saved, sized and reviewed, but no order goes out until you set it to `live` and fund it.
+
+**Modes** (`strategies.mode`, set by you, never by the bot):
+
+| mode | what it does |
+|---|---|
+| `off` | no new signals; it still runs its sells on positions it holds, until they're closed |
+| `shadow` | runs every cycle; its buys are saved and labeled later (`docs/guides/labels.md`), never sent |
+| `live` | trades for real within its budget |
+
+#### Example
+
+```python
+from datetime import time
+
+class RsiReversal(Strategy):
+    NAME = "rsi_reversal"
+    TIME_FRAME = "15Min"
+    DEFAULT_HOLDING_TYPE = "day"
+    INDICATORS = [("ema", 9), ("rsi", 14)]
+    LOOKBACK_WINDOW = 65                       # RSI 14 needs 65 (section 3b)
+    TRADING_WINDOW = (time(9, 45), time(11, 30))
+    VERSION = "1.0.0"
+
+    def generate_signal(self, ticker, candles, position):
+        ...
+```
+
+### Things to remember
+
+- **Brackets around `INDICATORS`.** `("rsi", 14)` alone is read as two entries, `"rsi"` and `14`, and both are rejected. Write `[("rsi", 14)]`.
+- **The lookback check is a minimum.** A strategy that compares against the previous candle (`.shift(1)`, e.g. a volume spike) needs one more.
+- **`TRADING_WINDOW` is New York time** and limits buys only. Sells can happen any time, so a position is never stuck.
+- **Bump `VERSION`** when any setting changes. Signals store it, so results can be traced to the exact settings. Which part (`docs/code_style.md`, "Versions"): **major** when the signals mean something else (a rule, an indicator, a stop or target formula); **minor** when only something is added that leaves every earlier signal the same (a new strategy feature in `features`); **patch** for a bug fix (a signal its own rules shouldn't have made). A changed number (a window, a threshold) changes which signals fire, so it's a major.
+- **A failed check skips only that strategy.** The bot keeps running the others.
+
+---
+
+## 3a. `check_settings(profile)`
+
+`profile` is the market data profile (`get_market_data_profile`), so switching `MARKET_DATA_PLAN` automatically changes which time frames are allowed.
+
+It works in two rounds:
+
+**Round 1: missing settings.** Any required setting still `None` stops the check right away, because the other checks can't run on `None`:
+
+```
+IncompleteStrategy is missing required settings: NAME, VERSION
+```
+
+**Round 2: everything else**, collected and reported in **one** error. This is a real message from a strategy with five problems:
+
+```
+Messy has invalid settings: INDICATORS entry ('vwap',) is invalid: Unknown indicator 'vwap'. Expected one of ['sma', 'ema', 'rsi', 'average_volume', 'volatility', 'macd'];
+  LOOKBACK_WINDOW 30 is too short. ('rsi', 14) needs 65 candles at SEED_TOLERANCE 0.01;
+  Invalid TRADING_WINDOW (datetime.time(11, 0), datetime.time(10, 0)). start_time datetime.time(11, 0) cannot be at or after end_time datetime.time(10, 0);
+  TIME_FRAME '5Min' is shorter than the market data plan's minimum of 15 minutes;
+  DEFAULT_HOLDING_TYPE 'swing' isn't enabled. Expected one of ['day']
+```
+
+(Line breaks added; the real message is one line joined with `; `.)
+
+| check | fails when | why |
+|---|---|---|
+| indicators | an entry isn't a tuple, or `candles_needed` rejects it | catches typos like a missing outer `[ ]` |
+| lookback | `LOOKBACK_WINDOW` isn't a whole number ≥ 1, or is smaller than the largest indicator need | otherwise indicators are still warming up when the strategy reads them |
+| trading window shape | not exactly two `time` objects | strings like `"09:45"` can't be compared with times |
+| trading window on session candles | `TIME_FRAME` is `1Day` / `1Week` / `1Month` | one candle covers the whole day, so hours mean nothing |
+| trading window order | start ≥ end | an empty window would never buy |
+| trading window hours | before 09:30 or after 16:00 (both edges allowed) | regular hours only |
+| time frame known | not a key in `TIME_FRAMES` | e.g. `"15MIN"` typo |
+| time frame allowed | shorter than the plan's `min_time_frame_minutes` | the delayed plan can't serve 1Min or 5Min candles |
+| holding type enabled | not in `ENABLED_HOLDING_TYPES` (now `["day"]`) | swing has no risk rules or screen yet |
+
+---
+
+## 3b. How many candles a strategy needs
+
+### The problem: the seed
+
+An EMA has to start somewhere, so it uses the first candle's value as a starting guess, the **seed**. Each new candle, the seed's leftover influence is multiplied by `(1 − alpha)`, where **alpha** is the weight each new candle gets (EMA: `2 / (window + 1)`; RSI's Wilder smoothing: `1 / window`). It shrinks every candle but never hits zero.
+
+You can see it by feeding pandas a `1` followed by zeros: the output **is** the seed's weight. EMA 14:
+
+| candle (row) | 1 (0) | 14 (13) | 21 (20) | 33 (32) | 34 (33) |
+|---|---|---|---|---|---|
+| seed's weight | NaN (warming up) | 0.1556 | 0.0572 | 0.0103 | **0.0089** ← first ≤ 1% |
+
+So with `SEED_TOLERANCE = 0.01`, EMA 14 is trusted from candle **34**.
+
+### The rules (`candles_needed(indicator, tolerance)`)
+
+| indicator | candles needed |
+|---|---|
+| `("sma", w)`, `("average_volume", w)` | `w` (no seed) |
+| `("volatility", w)` | `w + 1` (the first candle has no return) |
+| `("ema", w)` | the candle where the seed's weight drops to the tolerance (never less than `w`) |
+| `("rsi", w)` | same idea with alpha `1 / w`, + 1 (the first candle has no change) |
+| `("macd", fast, slow, signal)` | slow EMA's candles + signal EMA's candles − 1 (the signal line is an EMA of the MACD line) |
+| VWAP | not listed: it has no window and restarts every day |
+
+### Real numbers
+
+| `SEED_TOLERANCE` | EMA 9 | EMA 14 | EMA 200 | RSI 14 | MACD 12/26/9 |
+|---|---|---|---|---|---|
+| 0.05 (5%) | 15 | 22 | 301 | 43 | 54 |
+| **0.01 (1%, current)** | **22** | **34** | **462** | **65** | **82** |
+| 0.001 (0.1%) | 32 | 50 | 692 | 96 | 122 |
+
+Stricter tolerance = more accurate indicators, but bigger data requests and more chances of a gap.
+
+### The check
+
+`check_settings` takes the **largest** need across `INDICATORS` and compares it with `LOOKBACK_WINDOW`:
+
+```
+INDICATORS = [("ema", 9), ("rsi", 14)]   → needs 22 and 65 → largest 65
+LOOKBACK_WINDOW = 65                     → ok (equal is enough)
+LOOKBACK_WINDOW = 30                     → "LOOKBACK_WINDOW 30 is too short. ('rsi', 14) needs 65 candles at SEED_TOLERANCE 0.01"
+```
+
+`LOOKBACK_WINDOW` stays a number you write in the class, not something worked out automatically, so one `VERSION` always gets the same candles. If you tighten `SEED_TOLERANCE` later, strategies that fall short are skipped with an alert until you raise their `LOOKBACK_WINDOW`.
+
+---
+
+## 3c. Startup: registering and matching strategies
+
+The logic is in `strategies/registry.py`; the database reads and writes in `storage/strategies.py` and `storage/events.py`. Real behavior below comes from `tests/integration/test_strategy_registry.py` and `test_strategy_storage.py`.
+
+### What `load_strategies(conn, strategies, profile)` does
+
+```
+ for each strategy class instance:
+   check_settings(profile)  ── fails ──────────────────────────► skip
+        │ ok
+   NAME used by another class? ── yes ─────────────────────────► skip (both)
+        │ no
+   has a strategies row?
+        ├── no  → register_strategy (shadow, budget = 0) ──────► runnable
+        └── yes → compare TIME_FRAME / DEFAULT_HOLDING_TYPE
+                     ├── same      ────────────────────────────► runnable
+                     └── different ────────────────────────────► skip
+
+ then: any row no class uses that is shadow / live,
+       or off with an open position or a working buy ──────────► skip
+
+ every skip = one bot_events row (strategy_skipped) + a health.log warning
+```
+
+It returns two things:
+
+| | what it is | example |
+|---|---|---|
+| `runnable` | `{name: strategy}` for every strategy that passed, **in any mode** | `{"ema_test": <EmaStrategy>}` |
+| `skipped` | one dict per skip: `name`, `reason`, `open_positions`, `working_buys` (its buys not done yet) | `[{"name": "rsi_test", "reason": "TIME_FRAME is '15Min' in the class but '30Min' in the strategies table", "open_positions": 0, "working_buys": 0}]` |
+
+`runnable` includes off strategies on purpose. Each cycle the bot asks `get_active_strategies` which rows to run and looks each one up in `runnable`. So:
+
+- changing a strategy's **mode** in the database takes effect next cycle, no restart (the change posts one routine message)
+- switching it **off** stops new buys, but the strategy still runs its sells on positions it holds: `get_active_strategies` returns an off strategy while it holds open positions, and the cycle runs it only on those tickers, not the watchlist
+- a table row no class has is skipped when it's shadow or live, or off while it holds positions or has a buy working; the seeded `manual` and `unknown` rows never are
+
+### Why nothing crashes
+
+You're never home at startup. One broken strategy only takes itself out. The rest keep trading, and you get one Discord message listing everything that was skipped (`skip_alert(skipped)`). This is a real one:
+
+```
+2 strategy(s) skipped at startup. The others are running. @you
+- rsi_reversal: TIME_FRAME is '15Min' in the class but '30Min' in the strategies table. It holds 1 open position(s): its sells won't run until this is fixed.
+- BrokenStrategy: BrokenStrategy has invalid settings: TIME_FRAME '5Min' is shorter than the market data plan's minimum of 15 minutes
+Fix the strategy class or its strategies row, then restart.
+```
+
+`load_strategies` doesn't commit or send anything itself. The `STRATEGIES` job (`app/jobs.py`) commits, then sends `skip_alert(skipped)` if it isn't `None`: to critical when a skipped strategy holds open positions or has a buy still working (its sells won't run; the `@you` mention is added there), to health otherwise.
+
+### The five reasons a strategy is skipped
+
+| reason | example | how you fix it |
+|---|---|---|
+| `check_settings` failed | `TIME_FRAME '5Min' is shorter than ...` | fix the class (it never got a row, so its event has no `strategy_id`) |
+| `check_settings` raised a bug | `check_settings raised KeyError: 'lookback'` | fix the strategy's code (it's skipped and its traceback is in `health.log`; the others run) |
+| class and row disagree | `TIME_FRAME is '15Min' in the class but '30Min' in the strategies table` | the bot can't UPDATE `strategies`: change the row by hand if the class is right, or fix the class |
+| two classes share a `NAME` | `NAME 'rsi_test' is used by more than one strategy class` | rename one (both are skipped, so they can never share a budget or mix their signals) |
+| a row with no class | `is in shadow mode in the strategies table but no strategy class has this name` | set the row's `mode = 'off'` (e.g. you deleted the strategy's code); an off one is skipped only while it still holds a position or has a buy working |
+
+### The storage functions
+
+| function | file | what it does |
+|---|---|---|
+| `register_strategy(conn, name, time_frame, holding_type)` | `storage/strategies.py` | INSERT in `shadow` mode with `budget = 0`; returns `False` if the name already exists |
+| `get_strategy_rows(conn)` | `storage/strategies.py` | every row, active or not, as `{name: {...}}` |
+| `get_active_strategies(conn)` | `storage/strategies.py` | shadow and live rows, and off ones while they hold open positions, sorted by name; called every cycle |
+| `count_open_positions(conn, strategy_id)` | `storage/strategies.py` | open positions from `v_open_positions`, for the alert |
+| `insert_bot_event(conn, event_type, details, strategy_id)` | `storage/events.py` | one `bot_events` row; `occurred_at` is filled in by the database |
+
+None of them commit; the caller does.
+
+### Why skipped days matter later
+
+A skipped strategy has **no signals** that day. For the ML model, that day is **missing data** (we don't know what happened), not "ran and found nothing". The `strategy_skipped` events are how training code will tell the two apart.
+
+### Turning on a new strategy (what you do by hand)
+
+A new strategy starts in `shadow`. Once its shadow results convince you, set it live and give it a budget (made-up amount):
+
+```sql
+UPDATE strategies SET mode = 'live', budget = 5000 WHERE strategy = 'rsi_reversal';
+```
+
+---
+
+## 4. Settings
+
+All in `config/constants.py`:
+
+| Setting | Value | What it changes |
+|---|---|---|
+| `MARKET_DATA_PLAN` | `"delayed"` | The shortest time frame a strategy may use (15 minutes on the delayed plan) |
+| `ENABLED_HOLDING_TYPES` | `["day"]` | The holding types a strategy may use; swing has no risk rules or screen yet |
+| `ENABLED_ASSET_CLASSES` | `["stock"]` | The asset classes a strategy may trade, until options are supported |
+| `SEED_TOLERANCE` | `0.01` | How small an indicator's seed must be before it's trusted; sets the candles each indicator needs (section 3b) |
+
+A strategy's own settings are class attributes (section 2). Its money (`budget`) and `mode` are in the `strategies` table, set by you.
+
+---
+
+## 5. What it saves
+
+Strategies save nothing themselves. At startup `load_strategies` writes:
+
+- **A `strategies` row** for a new strategy, in `shadow` mode with `budget = 0` (`register_strategy`).
+- **A `strategy_skipped` row** in `bot_events` for each skip, with its reason.
+
+Each signal is saved by the engine (`docs/guides/engine.md`) with the strategy's `VERSION` as `signals.strategy_version` and its own features as `strategy.<name>` rows. The storage functions are listed in section 3c.
+
+---
+
+## 6. When things go wrong
+
+**One broken strategy only takes itself out**; the rest keep running.
+
+| Failure | What happens | Alert |
+|---|---|---|
+| A bad setting, a class that disagrees with its row, a shared `NAME`, a row with no class, or `check_settings` raising | Skipped at startup (the five reasons in section 3c) | health; critical when it holds open positions or has a buy working |
+| A strategy class whose constructor raises | Skipped by `build_strategies` and reported with the startup problems (`docs/guides/app.md`) | critical, at startup |
+| `generate_signal` raises or returns something that isn't a `Signal` or `None` | That ticker's failure, handled by the engine (`docs/guides/engine.md` section 3b) | health; critical when the ticker is held |
+| `make_signal` gets a bad value (a NaN price, a long reason) | `Signal` raises `ValueError`, handled like the line above; a sell's bad price is kept as `None` instead | as above |
+| A bad strategy feature | Dropped; the signal is kept | health, once |
+
+---
+
+## 7. Known limits
+
+- **Skips are checked once, at startup:** a strategy that starts holding a position after it was skipped isn't alerted again until a restart.
+- **A class that disagrees with its row** is fixed by hand: the bot can't UPDATE `strategies`.
+- **The lookback check is a minimum:** a strategy that compares with the previous candle needs one more than its indicators (section 2).
+- **Swing isn't enabled yet** (`ENABLED_HOLDING_TYPES`), and neither are options (`ENABLED_ASSET_CLASSES`).
+
+---
+
+## 8. Checking it
+
+- `pytest tests/unit/test_strategy_base.py tests/unit/test_strategy_signals.py tests/unit/test_indicators.py`: `check_settings`, `Signal`'s checks, `candles_needed`.
+- `pytest tests/integration/test_strategy_registry.py tests/integration/test_strategy_storage.py` (SQL Express): registering, matching and skipping at startup.

@@ -211,8 +211,8 @@ marimo/_static/
 marimo/_lsp/
 __marimo__/
 
-#Future plans and eventually real docs
-docs/
+#The plan and personal notes (the rest of docs/ is public)
+docs/personal/
 
 # What the scripts write (real paper results)
 scripts/reports/
