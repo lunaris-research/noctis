@@ -214,8 +214,8 @@ __marimo__/
 #Future plans and eventually real docs
 docs/
 
-#Personal scripts
-scripts/
+# What the scripts write (real paper results)
+scripts/reports/
 
 # Claude Code local files (reader login password, personal settings)
 .claude/*.local.json

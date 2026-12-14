@@ -74,7 +74,7 @@ def missing_secret_problems(process: str, env: Environment) -> list:
         if credentials.get(name) is not None:
             continue
         effect = alpaca_effect if name in alpaca else SECRET_EFFECTS[name]
-        problems.append(f"{name} isn't in {credentials.where()}: {effect}. Set it with scripts/set_secrets.py --env "
+        problems.append(f"{name} isn't in {credentials.where()}: {effect}. Set it with scripts/tools/set_secrets.py --env "
                         f"{env.name}")
     return problems
 

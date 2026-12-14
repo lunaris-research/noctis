@@ -1,6 +1,6 @@
 """
 test_credentials_setup.py
-Unit tests for the secret setup steps behind scripts/set_secrets.py: list what's set, ask for each secret, never show
+Unit tests for the secret setup steps behind scripts/tools/set_secrets.py: list what's set, ask for each secret, never show
 a value
 """
 

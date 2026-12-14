@@ -106,7 +106,7 @@ class Credentials:
         value = self.get(name)
         if value is None:
             raise MissingSecret(f"{name} isn't in {self.where} (no entry, or the store can't be reached). Set it "
-                                "with scripts/set_secrets.py")
+                                "with scripts/tools/set_secrets.py")
         return value
 
     def _mask(self, name: str, value: str):
