@@ -135,12 +135,15 @@ def main():
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
     path = OUTPUT_DIR / f"iex_freshness_{datetime.now(timezone.utc):%Y%m%dT%H%M%SZ}.json"
     path.write_text(json.dumps({"tickers": tickers, "rounds": rounds, "summary": lines}, indent=2), encoding="utf-8")
+    facts_failed = False
     try:
         lines += facts_lines(trading_client, data_client, tickers)
     except Exception as error:
-        lines += ["", f"OrderFacts skipped: {error}"]
+        facts_failed = True
+        lines += ["", f"OrderFacts failed: {type(error).__name__}: {error}"]
     print("\n" + "\n".join(lines))
     print(f"\nSaved {path.relative_to(REPO_DIR)}. Nothing was written to the database or Alpaca.")
+    sys.exit(1 if facts_failed else 0)
 
 if __name__ == "__main__":
     main()

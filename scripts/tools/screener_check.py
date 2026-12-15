@@ -20,8 +20,9 @@ def run_screener_check():
     print(f"Running screener with filters: {DEFAULT_FILTERS}")
     screened = screen(DEFAULT_FILTERS, SCREENER_MAX_SECONDS)
     print(f"Found {len(screened.hits)} tickers: {list(screened.hits)}; skipped: {screened.skipped or 'none'}")
+    return 0 if screened.hits else 1
 
 
 if __name__ == "__main__":
     load_environment("dev")
-    run_screener_check()
+    sys.exit(run_screener_check())

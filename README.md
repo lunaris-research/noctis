@@ -45,6 +45,7 @@ sql/
   schema.sql           The whole schema in one file
   migrations/          The same schema, one change at a time
   views.sql            Every derived value (counts, P/L) lives in a view
+scripts/scheduler.py   Runs the owner's chosen scripts on trading days (docs/guides/scheduler.md)
 scripts/tools/         Paper-account checks and setup helpers
 tests/unit/            Fast tests, no database
 tests/integration/     Tests against a throwaway SQL Server Express database

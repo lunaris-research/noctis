@@ -26,8 +26,9 @@ from decimal import Decimal
 import pandas as pd
 
 #Local Imports
-from paper_helpers import (TICKER, Report, connect_paper, flatten, latest_price, open_spy_orders, spy_shares,
-                           start_listener, strategy_id, wait_for_fill, wait_for_rows, wait_until)
+from paper_helpers import (TICKER, Report, connect_paper, exit_after_cleanup, exit_with, flatten, latest_price,
+                           open_spy_orders, spy_shares, start_listener, strategy_id, wait_for_fill, wait_for_rows,
+                           wait_until)
 from config.constants import CANCEL_WAIT_SECONDS
 from execution import AlpacaBroker, OrderRequest, place_order
 from execution.orders import round_to_tick
@@ -162,6 +163,7 @@ def full_run(trading_client, data_client):
                      f"{shares} shares, {orders} open orders")
         report.note(f"\n{report.failures} failed" if report.failures else "\nAll checks passed")
         report.save()
+    return report.failures
 
 def dry_run(trading_client):
     """Check the database, the stream and the account without placing orders"""
@@ -189,11 +191,9 @@ def main():
     if args.dry_run:
         dry_run(trading_client)
     elif args.cleanup:
-        report = Report("paper_close_cleanup")
-        shares, orders = flatten(trading_client, AlpacaBroker(trading_client), report)
-        print(f"{TICKER} shares: {shares}, open orders: {orders}")
+        exit_after_cleanup(trading_client)
     else:
-        full_run(trading_client, data_client)
+        exit_with(full_run(trading_client, data_client))
 
 if __name__ == "__main__":
     main()

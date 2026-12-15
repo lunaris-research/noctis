@@ -15,7 +15,7 @@ from dotenv import dotenv_values
 
 #Local Imports
 import credentials
-from config.constants import (DEFAULT_ENVIRONMENT, DEV_DB_SERVERS, DISCORD_ROUTES, ENVIRONMENT_FILES,
+from config.constants import (DEFAULT_ENVIRONMENT, DEV_DATABASE, DEV_DB_SERVERS, DISCORD_ROUTES, ENVIRONMENT_FILES,
                               ENVIRONMENT_VARIABLE, REFUSAL_SECRETS_SOURCE, REFUSED_EXIT_CODE)
 from config.settings import ALLOWED_TRADING_MODES
 from logger import health_log, mask
@@ -160,6 +160,27 @@ def load_environment(name: str, *, root: Path = REPO_DIR, environ=os.environ,
         raise
     problems += database_setting_problems(environ)
     return Environment(name=name, trading_mode=trading_mode, settings_file=file_name, problems=tuple(problems))
+
+def load_dev(name: str = "dev", *, load=load_environment, environ=os.environ) -> Environment:
+    """Load dev for a script that may only touch the dev database, and return it
+
+    Parameters:
+        name (str): The environment; only dev's database is accepted
+        load (callable): Loads the environment, like load_environment
+        environ (dict): The environment variables it was loaded into
+
+    Returns:
+        The Environment
+
+    Raises:
+        IdentityError when it doesn't load, or DB_NAME isn't DEV_DATABASE
+    """
+    env = load(name)
+    database = environ.get("DB_NAME")
+    if database != DEV_DATABASE:
+        raise IdentityError(f"DB_NAME is {database!r}. Expected {DEV_DATABASE!r}; this runs only against dev",
+                            env.trading_mode)
+    return env
 
 def refuse(process: str, error: IdentityError, *, notify=partial(send, "critical"), exit=sys.exit):
     """Stop a process that failed an identity check: log, alert once, then exit with REFUSED_EXIT_CODE

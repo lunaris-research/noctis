@@ -14,7 +14,7 @@ The app package is the shell around the engine: it checks the settings, starts t
 
 | File | What it does |
 |---|---|
-| `app/__init__.py` | Front door: `boot`, `Booted`, `enter_environment`, `load_environment`, `start_process`, `run_bot`, `stop_process`, `report_crash`, `record_event`, `Reporter`, `StopFlag`, `install_stop_handlers`, `utc_now`, `Services`, `BotState`, `StreamUpkeep`, `check_app_settings`, `check_watchdog_settings`, `WatchdogSettings`, `build_strategies`, `read_git_commit` |
+| `app/__init__.py` | Front door: `boot`, `Booted`, `enter_environment`, `load_environment`, `load_dev`, `start_process`, `run_bot`, `stop_process`, `report_crash`, `record_event`, `Reporter`, `StopFlag`, `install_stop_handlers`, `utc_now`, `ny_date`, `Services`, `BotState`, `StreamUpkeep`, `check_app_settings`, `check_watchdog_settings`, `WatchdogSettings`, `build_strategies`, `read_git_commit` |
 | `app/boot.py` | `boot`: the same start for both processes (environment, missing secrets, `start_process`, the Alpaca key wait) → `Booted`; what each process needs (`PROCESS_SECRETS`) |
 | `app/environment.py` | Which environment, settings file and secret store; the identity checks (see `docs/guides/credentials.md`) |
 | `app/settings_check.py` | `check_app_settings`: each bad app-wide setting falls back to a safe value and is reported; `check_watchdog_settings` the same for the watchdog |
@@ -75,6 +75,7 @@ Other code imports only from `app`. The three entry points (`main.py`, `fill_str
 | `start_process(process, ...)` / `stop_process(...)` | The settings check, Discord routing, restart reason and startup line / the `bot_stopped` row and message | `boot`; `fill_stream.py` |
 | `report_crash(...)` | One critical alert and a `bot_crashed` row for an error that escapes `main` | all three entry points |
 | `enter_environment(...)`, `load_environment(...)` | Pick and check the environment (`docs/guides/credentials.md`) | `boot`, `watchdog.py`; scripts |
+| `load_dev()` | The same for dev, and refuses any database but `noctis_dev` | The script scheduler, the paper checks |
 | `StopFlag`, `install_stop_handlers` | Ctrl+C and service stops only set a flag (section 3d) | `main.py`, `fill_stream.py` |
 | `StreamUpkeep` | The fill stream's minute upkeep | `fill_stream.py` |
 | `record_event(...)` | One `bot_events` row on its own connection | the jobs, `watchdog.py` |

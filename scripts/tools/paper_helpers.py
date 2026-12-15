@@ -20,23 +20,25 @@ sys.path.insert(0, str(REPO_DIR / "src"))
 #Third Party Libraries
 from alpaca.trading.enums import QueryOrderStatus, TimeInForce
 from alpaca.trading.requests import GetOrdersRequest, MarketOrderRequest
+import psutil
 
 #Local Imports
 import credentials
 from alpaca_client import create_alpaca_shd_client, create_alpaca_trading_client
-from app import IdentityError, load_environment
+from app import IdentityError, load_dev
 from config.constants import MARKET_DATA_PLAN, MARKET_DATA_PROFILES
 from config.settings import get_market_data_profile
 from data import PriceUnavailable, get_latest_trades
+from execution import AlpacaBroker
 from execution.broker import BrokerError
 from fills.stream import FillStream
 
 TICKER = "SPY"
 STRATEGY = "paper_check"
-DEV_DATABASE = "noctis_dev"
 FILL_WAIT_SECONDS = 30
 RECORD_WAIT_SECONDS = 75
 STREAM_CONNECT_SECONDS = 8
+NOT_TESTED = 3
 OUTPUT_DIR = REPO_DIR / "scripts" / "reports"
 
 class Report:
@@ -61,18 +63,30 @@ class Report:
         path.write_text("\n".join(self.lines) + "\n", encoding="utf-8")
         print(f"\nSaved to {path}")
 
+def bot_is_running() -> bool:
+    """Return whether this repository's bot (src/main.py) is running on this computer; one it can't read is ignored"""
+    bot = REPO_DIR / "src" / "main.py"
+    for process in psutil.process_iter():
+        try:
+            scripts = [argument for argument in process.cmdline() if Path(argument).name == bot.name]
+            if any((Path(process.cwd()) / script).resolve() == bot for script in scripts):
+                return True
+        except (psutil.Error, OSError, ValueError):
+            continue
+    return False
+
 def connect_paper():
     """Load the dev environment (.env.dev + the noctis-dev keyring) and build the paper clients
 
-    Exits unless the dev environment loads (paper, a dev database server) and the database is noctis_dev.
+    Exits unless the bot is off (it trades the same paper account), the dev environment loads (paper, a dev database
+    server) and the database is noctis_dev.
     """
+    if bot_is_running():
+        sys.exit("The bot is running on this computer and trades the same paper account. Stop it first.")
     try:
-        load_environment("dev")
+        load_dev()
     except IdentityError as error:
         sys.exit(f"The dev environment didn't load: {error}")
-    if os.environ.get("DB_NAME") != DEV_DATABASE:
-        sys.exit(f"DB_NAME is {os.environ.get('DB_NAME')!r}. Expected {DEV_DATABASE!r}; this check never writes "
-                 "elsewhere.")
     try:
         api_key = credentials.require("ALPACA_API_KEY_PAPER")
         secret_key = credentials.require("ALPACA_SECRET_KEY_PAPER")
@@ -156,7 +170,7 @@ def wait_for_rows(conn, query, params, count):
 def start_listener(broker):
     """Start a FillStream's listener in a background thread in this process; return it once connected"""
     listener = FillStream(broker, credentials.require("ALPACA_API_KEY_PAPER"),
-                          credentials.require("ALPACA_SECRET_KEY_PAPER"))
+                          credentials.require("ALPACA_SECRET_KEY_PAPER"), process="fill_stream")
     listener.thread = threading.Thread(target=listener.stream.run, daemon=True)
     listener.thread.start()
     wait_until(lambda: listener.stream._running)
@@ -178,6 +192,18 @@ def flatten(trading_client, broker, report):
         trading_client.close_position(TICKER)
         wait_until(lambda: not spy_shares(trading_client))
     return spy_shares(trading_client), len(open_spy_orders(trading_client))
+
+def exit_after_cleanup(trading_client):
+    """Cancel every open SPY order, sell any SPY held, print what's left and exit: 1 when anything is, else 0"""
+    shares, orders = flatten(trading_client, AlpacaBroker(trading_client), Report())
+    left = shares or orders
+    print(f"{TICKER} shares {shares}, open orders {orders}" + ("" if left else ": account flat"))
+    sys.exit(1 if left else 0)
+
+def exit_with(failures: int, not_tested=()):
+    """Exit the way the scheduler reads: 1 when a check failed, NOT_TESTED when none did but a part asked for wasn't
+    tested, else 0"""
+    sys.exit(1 if failures else NOT_TESTED if not_tested else 0)
 
 class Process:
     """The real fill stream process, started the way systemd will, with noctis_dev's settings"""

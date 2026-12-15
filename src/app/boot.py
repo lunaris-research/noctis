@@ -18,6 +18,7 @@ from notifications import send
 
 PROCESS_SECRETS = {"bot": ("DB_PASSWORD", "DISCORD_BOT_TOKEN", "FMP_API_KEY"),
                    "fill_stream": ("DB_PASSWORD", "DISCORD_BOT_TOKEN")}
+SCRIPT_SECRETS = {"dev": ("GITHUB_TOKEN",)}
 ALPACA_EFFECTS = {"bot": "the bot waits for the Alpaca keys, checking every {seconds} s; until they're set nothing "
                          "trades and no exits run (Alpaca's stop and target orders still protect open positions)",
                   "fill_stream": "the fill_stream waits for the Alpaca keys, checking every {seconds} s; fills are "
@@ -41,17 +42,18 @@ def process_secrets(process: str, trading_mode: str) -> tuple:
     """
     return credentials.alpaca_key_names(trading_mode) + PROCESS_SECRETS[process]
 
-def secrets_for(trading_mode: str) -> tuple:
-    """Return every secret any process needs in one trading mode, once each
+def secrets_for(environment: str, trading_mode: str) -> tuple:
+    """Return every secret any process or script needs in one environment, once each
 
     Parameters:
+        environment (str): "dev", "test" or "prod"
         trading_mode (str): "paper" or "live"
 
     Returns:
-        The names, Alpaca keys first
+        The names, Alpaca keys first, the environment's SCRIPT_SECRETS last
     """
     names = list(credentials.alpaca_key_names(trading_mode))
-    for needed in PROCESS_SECRETS.values():
+    for needed in (*PROCESS_SECRETS.values(), SCRIPT_SECRETS.get(environment, ())):
         names += [name for name in needed if name not in names]
     return tuple(names)
 

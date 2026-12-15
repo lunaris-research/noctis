@@ -7,7 +7,7 @@ problems they give, the wait for the Alpaca keys, and boot's result for the righ
 #Local Imports
 import credentials
 from app import Booted, Environment, boot, missing_secret_problems, process_secrets, secrets_for, wait_for_secrets
-from app.boot import PROCESS_SECRETS
+from app.boot import PROCESS_SECRETS, SCRIPT_SECRETS
 from app.loop import StopFlag
 from app.startup import Reporter
 
@@ -53,14 +53,18 @@ def test_each_process_needs_its_modes_alpaca_keys_and_its_own_secrets():
                                                       "DISCORD_BOT_TOKEN")
 
 def test_secrets_for_a_mode_are_every_secret_any_process_needs_in_it():
-    """List what scripts/tools/set_secrets.py asks for: the mode's keys and every process's secrets, once each"""
-    assert secrets_for("paper") == ("ALPACA_API_KEY_PAPER", "ALPACA_SECRET_KEY_PAPER", "DB_PASSWORD",
-                                    "DISCORD_BOT_TOKEN", "FMP_API_KEY")
+    """List what set_secrets.py asks for: the mode's keys, then every process's secrets, once each"""
+    assert secrets_for("test", "paper") == ("ALPACA_API_KEY_PAPER", "ALPACA_SECRET_KEY_PAPER", "DB_PASSWORD",
+                                            "DISCORD_BOT_TOKEN", "FMP_API_KEY")
+
+def test_secrets_for_dev_end_with_the_scripts_secrets():
+    """Ask for the scripts' secrets in dev only, the one environment they run in"""
+    assert secrets_for("dev", "paper") == secrets_for("test", "paper") + ("GITHUB_TOKEN",)
 
 def test_every_secret_name_is_needed_by_some_process():
-    """Keep SECRET_NAMES and the processes' needs the same, so no secret is listed but never read"""
+    """Keep SECRET_NAMES and the processes' and scripts' needs the same, so no secret is listed but never read"""
     needed = set(credentials.alpaca_key_names("paper") + credentials.alpaca_key_names("live"))
-    needed |= {name for names in PROCESS_SECRETS.values() for name in names}
+    needed |= {name for names in (*PROCESS_SECRETS.values(), *SCRIPT_SECRETS.values()) for name in names}
 
     assert needed == set(credentials.SECRET_NAMES)
 

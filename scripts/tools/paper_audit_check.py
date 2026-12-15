@@ -35,8 +35,8 @@ from zoneinfo import ZoneInfo
 from alpaca.trading.enums import OrderSide
 
 #Local Imports
-from paper_helpers import (TICKER, Report, connect_paper, flatten, manual_order, open_spy_orders, seconds_to_close,
-                           spy_shares, wait_until)
+from paper_helpers import (TICKER, Report, connect_paper, exit_after_cleanup, flatten, manual_order, open_spy_orders,
+                           seconds_to_close, spy_shares, wait_until)
 from audit import AuditWatch, catch_up_audits, days_to_audit, run_audit
 from config.constants import AUDIT_MINUTES_AFTER_CLOSE, CASH_TOLERANCE
 from data.market_calendar import NEW_YORK, get_calendar, session_times
@@ -96,6 +96,19 @@ class Collected:
         return [message for kind, message in self.notes
                 if kind == "audit" and message.startswith(f"Audit of {day} ") and "\n" not in message]
 
+def buy_and_sell(trading_client, report) -> list:
+    """Buy and sell 1 SPY by hand, the sell only once the buy has filled (else it could open a short position);
+    return the order IDs"""
+    order_ids = []
+    for side, held in ((OrderSide.BUY, 1), (OrderSide.SELL, 0)):
+        order_ids.append(manual_order(trading_client, side))
+        wait_until(lambda: spy_shares(trading_client) == held)
+        filled = spy_shares(trading_client) == held
+        report.check("trades", f"manual {side.value} of 1 {TICKER} filled at Alpaca", filled, order_ids[-1])
+        if not filled:
+            break
+    return order_ids
+
 def trades_part(trading_client, report) -> int:
     if seconds_to_close(trading_client) < TRADES_NEED_SECONDS:
         report.note(f"Needs the market open with at least {TRADES_NEED_SECONDS // 60} minutes before the close.")
@@ -104,14 +117,19 @@ def trades_part(trading_client, report) -> int:
         report.note(f"The account already holds {TICKER} or has open {TICKER} orders. Run with --cleanup first.")
         return WRONG_TIME
 
+    try:
+        order_ids = buy_and_sell(trading_client, report)
+    except Exception as error:
+        report.check("trades", "the manual trades went through", False, f"{type(error).__name__}: {error}")
+        order_ids = []
+    if len(order_ids) < 2 or spy_shares(trading_client) or open_spy_orders(trading_client):
+        shares, orders = flatten(trading_client, AlpacaBroker(trading_client), report)
+        report.check("trades", "account flat after the cleanup", not shares and not orders,
+                     f"{shares} shares, {orders} open orders")
+        return 1
+
     conn = get_connection()
     try:
-        order_ids = []
-        for side, held in ((OrderSide.BUY, 1), (OrderSide.SELL, 0)):
-            order_ids.append(manual_order(trading_client, side))
-            wait_until(lambda: spy_shares(trading_client) == held)
-            report.check("trades", f"manual {side.value} of 1 {TICKER} filled at Alpaca",
-                         spy_shares(trading_client) == held, order_ids[-1])
         time.sleep(5)
         conn.commit()
         recorded = conn.execute("SELECT COUNT(*) FROM orders WHERE alpaca_order_id IN (?, ?)",
@@ -212,9 +230,7 @@ def main():
         dry_run(trading_client)
         return
     if args.cleanup:
-        shares, orders = flatten(trading_client, AlpacaBroker(trading_client), Report())
-        print(f"{TICKER} shares {shares}, open orders {orders}" + ("" if shares or orders else ": account flat"))
-        return
+        exit_after_cleanup(trading_client)
 
     report = Report(f"paper_audit_check_{args.part}")
     report.note(f"Paper audit check, part {args.part}, {utc_now():%Y-%m-%d %H:%M:%S} UTC")

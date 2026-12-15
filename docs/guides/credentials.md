@@ -3,7 +3,7 @@
 Two questions every Noctis process answers before it does anything:
 
 1. **Where am I?** Which environment (dev, test, prod), which Alpaca account (paper or live), which database. Getting this wrong is the one mistake that can't be undone later (a dev run placing orders on the live account), so a doubt here is the only thing that stops the bot at startup.
-2. **What are my secrets?** Alpaca keys, the database password, the Discord bot token, the FMP key. They never sit in a file in the repo folder: on the laptop they live in **Windows Credential Manager**, read through the `keyring` library; on the VM they'll live in **Azure Key Vault** (wired in the VM rebuild).
+2. **What are my secrets?** Alpaca keys, the database password, the Discord bot token, the FMP key, and the script scheduler's GitHub token. They never sit in a file in the repo folder: on the laptop they live in **Windows Credential Manager**, read through the `keyring` library; on the VM they'll live in **Azure Key Vault** (wired in the VM rebuild).
 
 Everything else (server names, the trading mode, which secret store) stays in the environment's **settings file** (`.env.dev`, `.env.test`, `.env`).
 
@@ -24,7 +24,7 @@ Everything else (server names, the trading mode, which secret store) stays in th
 | `credentials/stores.py` | `KeyringStore` (one entry per secret, service `noctis-<environment>`); `STORES` = the `SECRETS_SOURCE` values it knows (tests swap in a fake store here) |
 | `credentials/setup.py` | `run_setup`, behind `scripts/tools/set_secrets.py` |
 | `app/environment.py` | Identity only: `pick_environment`, `load_environment` (for scripts too), `enter_environment` + `refuse` (exit 78) |
-| `app/boot.py` | Starting a process: `PROCESS_SECRETS` (what each process needs, as a table), `process_secrets`, `secrets_for` (what `set_secrets.py` asks for), `missing_secret_problems`, `wait_for_secrets`, `boot` → `Booted` |
+| `app/boot.py` | Starting a process: `PROCESS_SECRETS` (what each process needs, as a table), `SCRIPT_SECRETS` (what only scripts read, per environment), `process_secrets`, `secrets_for` (what `set_secrets.py` asks for), `missing_secret_problems`, `wait_for_secrets`, `boot` → `Booted` |
 
 ---
 
@@ -95,6 +95,7 @@ Scripts call `app.load_environment("dev")` (it raises `IdentityError` instead of
 | `DB_PASSWORD` | `get_connection` | every database step fails with `MissingSecret` and is retried each tick (alerted once by its job, once when it works) |
 | `DISCORD_BOT_TOKEN` | `notifications.configure`, and a startup refusal's alert | nothing is posted: every message is logged, and critical ones are saved and sent once the token is set and the process restarts |
 | `FMP_API_KEY` | `screener` | the screen raises `MissingSecret`, the watchlist job retries each tick; strategies see only the tickers they hold |
+| `GITHUB_TOKEN` | `scripts/scheduler.py` only (`SCRIPT_SECRETS` in `app/boot.py`, so `set_secrets.py --env dev` asks for it, `--env test` doesn't, and no bot process needs it) | the scheduler opens no GitHub tickets; it says so once in Discord, until the token is set, and still runs every job (`docs/guides/scheduler.md` section 6) |
 
 At startup each missing one is one `settings_problem` row in `bot_events`; they all go out in the startup's one problems alert.
 
@@ -158,6 +159,7 @@ Secrets in the keyring (service 'noctis-dev'):
   DB_PASSWORD: missing
   DISCORD_BOT_TOKEN: set
   FMP_API_KEY: set
+  GITHUB_TOKEN: missing
 ALPACA_API_KEY_PAPER (set; type a new value, or Enter to keep it):        ← typing is hidden
 ...
 DB_PASSWORD (missing; type a new value, or Enter to keep it):

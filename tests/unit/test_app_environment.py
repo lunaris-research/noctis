@@ -14,7 +14,7 @@ import pytest
 import credentials
 import notifications
 from app import environment
-from app.environment import (Environment, IdentityError, enter_environment, load_environment, pick_environment,
+from app.environment import (Environment, IdentityError, enter_environment, load_dev, load_environment, pick_environment,
                              refusal_channel, refuse)
 from config.constants import DISCORD_ROUTES
 from logger import redact
@@ -513,3 +513,14 @@ def test_identity_error_raised_after_the_trading_mode_was_read_carries_it(tmp_pa
 
     assert raised.value.trading_mode == "live"
 
+def test_load_dev_returns_dev_when_its_database_is_noctis_dev():
+    """Return the dev environment when DB_NAME is noctis_dev"""
+    assert load_dev(load=lambda name: DEV, environ={"DB_NAME": "noctis_dev"}) is DEV
+
+@pytest.mark.parametrize("environ", [{"DB_NAME": "noctis_prod"}, {"DB_NAME": ""}, {}])
+def test_load_dev_refuses_any_other_database(environ):
+    """Refuse any database but noctis_dev, carrying the trading mode the settings file named"""
+    with pytest.raises(IdentityError, match="DB_NAME is .*noctis_dev") as refused:
+        load_dev(load=lambda name: DEV, environ=environ)
+
+    assert refused.value.trading_mode == "paper"

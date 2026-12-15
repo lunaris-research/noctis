@@ -26,8 +26,8 @@ from datetime import datetime, timezone
 from alpaca.trading.enums import OrderSide
 
 #Local Imports
-from paper_helpers import (OUTPUT_DIR, TICKER, Process, Report, connect_paper, flatten, manual_order, open_spy_orders,
-                           seconds_to_close, spy_shares, wait_until)
+from paper_helpers import (OUTPUT_DIR, TICKER, Process, Report, connect_paper, exit_after_cleanup, exit_with, flatten,
+                           manual_order, open_spy_orders, seconds_to_close, spy_shares, wait_until)
 from audit import ReconciliationWatch, reconcile
 from config.constants import RECONCILIATION_WAIT_SECONDS
 from execution import AlpacaBroker
@@ -166,14 +166,17 @@ def full_run(trading_client, part):
     except Exception as error:
         report.check("!", "check crashed", False, f"{type(error).__name__}: {error}")
     finally:
-        held = spy_shares(trading_client)
-        if held:
-            report.note(f"\n{held} SPY still held: selling it with the process running so the fill stream records the sell")
-            if not process.alive():
-                process.start("cleanup")
-            flatten(trading_client, broker, report)
-            time.sleep(SETTLE_SECONDS - 60)
-        process.kill()
+        try:
+            held = spy_shares(trading_client)
+            if held:
+                report.note(f"\n{held} SPY still held: selling it with the process running so the fill stream records "
+                            f"the sell")
+                if not process.alive():
+                    process.start("cleanup")
+                flatten(trading_client, broker, report)
+                time.sleep(SETTLE_SECONDS - 60)
+        finally:
+            process.kill()
         final = build_context(conn, broker, utc_now(), "PAPER", failed_writes=frozenset()).share_mismatches
         report.check("end", "account flat and reconciled at the end", not spy_shares(trading_client) and not final,
                      f"mismatches {final}" if final else "")
@@ -184,6 +187,7 @@ def full_run(trading_client, part):
         elif output_path.exists():
             output_path.unlink()
         report.save()
+    return report.failures
 
 def dry_run(trading_client):
     """Run one snapshot and reconcile on the real account without trading"""
@@ -211,10 +215,9 @@ def main():
     if args.dry_run:
         dry_run(trading_client)
     elif args.cleanup:
-        shares, orders = flatten(trading_client, AlpacaBroker(trading_client), Report())
-        print(f"{TICKER} shares {shares}, open orders {orders}" + ("" if shares or orders else ": account flat"))
+        exit_after_cleanup(trading_client)
     else:
-        full_run(trading_client, args.part)
+        exit_with(full_run(trading_client, args.part))
 
 if __name__ == "__main__":
     main()

@@ -6,6 +6,8 @@ restart: kill the process, buy while it's down, restart it, check the startup ca
 exits: real take-profit and stop-loss legs fill at Alpaca (tight legs on SPY, so it can take a few minutes).
 manual: buy and sell outside the bot, check both are recorded under "manual" after the 3 minute wait (about 9 minutes).
 A part that can't finish before the close is skipped. The manual part sends 2 real Discord trade messages.
+Exit code 0 = everything asked for passed, 1 = a check failed, 3 = none failed but a part wasn't tested (too close to
+the close, or no take-profit or stop-loss leg filled in time).
 
 Run from the repo root with the venv active, while the market is open:
     python scripts/tools/paper_exit_check.py [--part all|restart|exits|manual]
@@ -23,9 +25,9 @@ from decimal import Decimal
 from alpaca.trading.enums import OrderSide
 
 #Local Imports
-from paper_helpers import (OUTPUT_DIR, TICKER, Process, Report, cancel_spy_orders, connect_paper, flatten,
-                           latest_price, manual_order, open_spy_orders, seconds_to_close, spy_shares, strategy_id,
-                           wait_for_fill, wait_rows, wait_until)
+from paper_helpers import (OUTPUT_DIR, TICKER, Process, Report, cancel_spy_orders, connect_paper, exit_after_cleanup,
+                           exit_with, flatten, latest_price, manual_order, open_spy_orders, seconds_to_close,
+                           spy_shares, strategy_id, wait_for_fill, wait_rows, wait_until)
 from execution import AlpacaBroker, OrderRequest, place_order
 from execution.orders import round_to_tick
 from storage.connections import get_connection
@@ -277,6 +279,7 @@ def full_run(trading_client, data_client, part):
         elif output_path.exists():
             output_path.unlink()
         report.save()
+    return report.failures, not_tested
 
 def dry_run(trading_client):
     """Start the real process for a few seconds without placing orders"""
@@ -309,10 +312,9 @@ def main():
     if args.dry_run:
         dry_run(trading_client)
     elif args.cleanup:
-        shares, orders = flatten(trading_client, AlpacaBroker(trading_client), Report())
-        print(f"{TICKER} shares {shares}, open orders {orders}" + ("" if shares or orders else ": account flat"))
+        exit_after_cleanup(trading_client)
     else:
-        full_run(trading_client, data_client, args.part)
+        exit_with(*full_run(trading_client, data_client, args.part))
 
 if __name__ == "__main__":
     main()

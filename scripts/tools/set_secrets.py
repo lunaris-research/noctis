@@ -33,7 +33,7 @@ def main() -> int:
     which.add_argument("--reader", metavar="ENTRY", help="claude_reader's password for one reader.local.json entry")
     args = parser.parse_args()
     if args.env:
-        return run_setup(KeyringStore(service_name(args.env)), secrets_for("paper"))
+        return run_setup(KeyringStore(service_name(args.env)), secrets_for(args.env, "paper"))
     return run_setup(KeyringStore(READER_SERVICE), [args.reader])
 
 if __name__ == "__main__":
