@@ -8,6 +8,7 @@ Run from the repo root with the venv active (paper keys from the dev keyring):
     python scripts/tools/check_rate_limiter.py
 """
 
+import re
 import sys
 from pathlib import Path
 
@@ -46,6 +47,8 @@ def main():
     print(f"\nNew lines in {API_LOG.relative_to(REPO_DIR)}:")
     for line in new_lines:
         print(f"  {line}")
+    if len([line for line in new_lines if re.search(r"remaining=\d", line)]) < 2:
+        sys.exit("The two calls didn't both log a remaining count: the rate limiter can't read Alpaca's answers")
 
 
 if __name__ == "__main__":

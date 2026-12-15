@@ -11,7 +11,7 @@ import time
 import requests
 
 #Local Imports
-from config.constants import PROCESSES
+from config.constants import MESSAGE_PROCESSES
 from logger import LOG_DIR, health_log
 from notifications.failed import FailedLog
 from notifications.routing import ASSET_KINDS, ASSETS, BOT_KINDS, check_routes, feed
@@ -31,7 +31,7 @@ def configure(environment: str, token: str | None, routes: dict, *, process: str
         environment (str): "live", "paper" or "dev"
         token (str | None): The Discord bot token; None or empty logs every message and saves critical ones
         routes (dict): DISCORD_ROUTES
-        process (str): One of PROCESSES ("bot", "fill_stream"); an unknown one saves no failed messages
+        process (str): One of MESSAGE_PROCESSES; an unknown one saves no failed messages
         save_failed (bool): False for a process that saves no failed messages; process isn't checked then
         log_dir (Path): Folder for the failed-message file
         http_post (callable): How to post, like requests.post
@@ -46,11 +46,11 @@ def configure(environment: str, token: str | None, routes: dict, *, process: str
         problems.append(f"No routes for environment {environment!r}. Expected one of {sorted(clean)}; critical is "
                         f"saved for resending and the rest is only logged")
     failed_log = None
-    if save_failed and process in PROCESSES:
+    if save_failed and process in MESSAGE_PROCESSES:
         failed_log = FailedLog(Path(log_dir) / f"notifications_failed_{process}.log")
     elif save_failed:
-        problems.append(f"Unknown process {process!r}. Expected one of {list(PROCESSES)}; failed messages aren't "
-                        f"saved for resending")
+        problems.append(f"Unknown process {process!r}. Expected one of {list(MESSAGE_PROCESSES)}; failed messages "
+                        f"aren't saved for resending")
     _notifier = Notifier(environment=environment, token=token, routes=clean, http_post=http_post, sleep=sleep,
                          failed_log=failed_log)
     for problem in problems:

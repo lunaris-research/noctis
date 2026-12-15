@@ -50,7 +50,8 @@ def channels_to_check(table: dict) -> list:
 def main() -> int:
     parser = argparse.ArgumentParser(description="Post one test message to every Discord channel")
     parser.add_argument("--environment", choices=ENVIRONMENTS, required=True)
-    parser.add_argument("--env", default="dev", help="the Noctis environment whose secrets to use (dev or test)")
+    parser.add_argument("--env", choices=("dev", "test"), default="dev",
+                        help="the Noctis environment whose secrets to use")
     args = parser.parse_args()
     environment = args.environment
 

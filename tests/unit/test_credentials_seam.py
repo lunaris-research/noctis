@@ -14,9 +14,10 @@ from credentials import MissingSecret, SECRET_NAMES, alpaca_key_names
 from logger import redact
 
 def test_secret_names_cover_every_secret_the_bot_reads():
-    """List the Alpaca keys for both modes, the database password, Discord's bot token and the FMP key"""
+    """List both modes' Alpaca keys, the database password, the Discord and GitHub tokens and the FMP key"""
     assert set(SECRET_NAMES) == {"ALPACA_API_KEY_PAPER", "ALPACA_SECRET_KEY_PAPER", "ALPACA_API_KEY_LIVE",
-                                 "ALPACA_SECRET_KEY_LIVE", "DB_PASSWORD", "DISCORD_BOT_TOKEN", "FMP_API_KEY"}
+                                 "ALPACA_SECRET_KEY_LIVE", "DB_PASSWORD", "DISCORD_BOT_TOKEN", "FMP_API_KEY",
+                                 "GITHUB_TOKEN"}
 
 def test_secret_is_read_from_the_environments_service(use_secrets):
     """Read a secret from service noctis-<environment>, username = the secret's name"""

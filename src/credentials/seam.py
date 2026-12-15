@@ -9,7 +9,7 @@ from credentials.stores import STORES, service_name
 from logger import ChangeLog, health_log, mask
 
 SECRET_NAMES = ("ALPACA_API_KEY_PAPER", "ALPACA_SECRET_KEY_PAPER", "ALPACA_API_KEY_LIVE", "ALPACA_SECRET_KEY_LIVE",
-                "DB_PASSWORD", "DISCORD_BOT_TOKEN", "FMP_API_KEY")
+                "DB_PASSWORD", "DISCORD_BOT_TOKEN", "FMP_API_KEY", "GITHUB_TOKEN")
 RETIRED_SECRET_NAMES = ("DISCORD_TRADES_HOOK", "DISCORD_ROUTINE_HOOK", "DISCORD_CRITICAL_HOOK")
 NOT_CONFIGURED = "no secret store (credentials.configure wasn't called)"
 

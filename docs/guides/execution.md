@@ -391,4 +391,4 @@ The order is never retried, and the bot never crashes on it. Alpaca now rejects 
 - `tests/unit/test_broker.py`: a fake alpaca-py client; every error mapping, the conversion to `BrokerOrder`, lookups, cancels, the session timeout.
 - `tests/integration/test_place_order.py`: `place_order` and `settle_stuck_orders` on `noctis_test` with a `FakeBroker`. It includes scenarios A-E above, and a commit counter that proves the row is committed **before** the send.
 - `tests/integration/test_order_storage.py` and `test_order_schema.py`: the SQL and migration `006`.
-- `scripts/tools/paper_order_check.py`: real orders on the paper account (SPY, 1 share).
+- `scripts/tools/paper_order_check.py`: real orders on the paper account (SPY, 1 share). It records its own fills (a catch-up after the buy and after the sell), so its position closes in `noctis_dev`.

@@ -217,6 +217,9 @@ docs/personal/
 # What the scripts write (real paper results)
 scripts/reports/
 
+# The private job list for scripts/scheduler.py
+scripts/jobs.py
+
 # Claude Code local files (reader login password, personal settings)
 .claude/*.local.json
 

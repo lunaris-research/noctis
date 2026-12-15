@@ -19,7 +19,7 @@ A guide to the `notifications` package: how one `send(kind, message, asset)` cal
 | `notifications/discord.py` | Pure apart from the HTTP call: `split_message` (fit Discord's 2000 characters) and `post_message` (post one part, wait once on a short rate limit), which returns `None` or a `PostFailure` (`status`, `detail`, and `outage`: network error, 401, 429 or 5xx). |
 | `notifications/sender.py` | `Notifier`: one process's setup (environment, token, routes) and the send, resend and end-of-day report logic. A message is posted by the bot (`_url`, `_post`) when its channel and the token are set; with neither it's logged (and a critical one is saved for resending). |
 | `notifications/failed.py` | `FailedLog`: the append-only file of parts that couldn't be posted (section 5). |
-| `config/constants.py` | `DISCORD_ROUTES`, `DISCORD_API_BASE`, `DISCORD_MAX_MESSAGE_CHARS`, `DISCORD_TIMEOUT_SECONDS`, `DISCORD_MAX_RETRY_SECONDS`, `DISCORD_MENTION`, `NOTIFY_RETRY_BATCH`, `NOTIFY_FAILED_REPORT_TIME`, `MARKET_TIME_ZONE`, `PROCESSES`. |
+| `config/constants.py` | `DISCORD_ROUTES`, `DISCORD_API_BASE`, `DISCORD_MAX_MESSAGE_CHARS`, `DISCORD_TIMEOUT_SECONDS`, `DISCORD_MAX_RETRY_SECONDS`, `DISCORD_MENTION`, `NOTIFY_RETRY_BATCH`, `NOTIFY_FAILED_REPORT_TIME`, `MARKET_TIME_ZONE`, `MESSAGE_PROCESSES` (who may keep a failed-message file). |
 | `credentials` | `DISCORD_BOT_TOKEN` (`app.startup` passes it to `configure` for the bot and the fill stream, the watchdog its own; masked once read). The old webhooks, `DISCORD_CRITICAL_HOOK` included, are retired: one left in a settings file is reported and never read. See `docs/guides/credentials.md`. |
 
 ---
@@ -50,7 +50,7 @@ Other code imports only from `notifications`:
 
 | Name | What it does | Called by |
 |---|---|---|
-| `configure(environment, token, routes, *, process, save_failed=True)` | Sets up one process: its environment's routes, the bot token and its failed-message file; returns the routing problems for the caller to alert | `app/startup.py`, `app/environment.py` (a refusal), `watchdog.py` |
+| `configure(environment, token, routes, *, process, save_failed=True)` | Sets up one process: its environment's routes, the bot token and its failed-message file; returns the routing problems for the caller to alert | `app/startup.py`, `app/environment.py` (a refusal), `watchdog.py`, `scripts/scheduler.py` |
 | `send(kind, message, asset=None)` | Sends one message; returns whether it was posted; **never raises** | nearly every module, usually passed in as `notify` |
 | `retry_failed()` | Resends saved parts, every minute (section 5) | the cycle, the `resend` job, the fill stream's upkeep |
 | `report_failed()` | The daily failed-message line, then rotates the file (section 5) | the `failed_report` job, the fill stream's upkeep |
@@ -134,7 +134,7 @@ The bot token, `DISCORD_BOT_TOKEN`, is a secret: it's read through `credentials`
 A message is never just dropped. When a post fails (Discord down, a long 429, a bad token), the parts that didn't go out are saved to the process's own file and sent again later.
 
 ```
-logs/notifications_failed_bot.log           (the fill stream has notifications_failed_fill_stream.log)
+logs/notifications_failed_bot.log           (also ..._fill_stream.log and ..._scheduler.log)
 
 {"id": "9f2c…", "failed_at": "2026-11-27T15:32:00+00:00", "kind": "routine", "asset": null, "message": "Market is open"}
 {"id": "a71b…", "failed_at": "2026-11-27T15:33:10+00:00", "kind": "critical", "asset": null, "message": "Kill switch on <@…>"}
@@ -144,6 +144,7 @@ logs/notifications_failed_bot.log           (the fill stream has notifications_f
 - **One JSON line per part** (a long message is split first, so a part that already went out is never sent twice). The text is saved as it was sent: secrets already masked.
 - **Append-only.** A resend adds `{"sent": id}`. **Waiting** = failed ids with no `sent` line, read from the file each time, so a restart loses nothing.
 - **Only real failures are saved.** A non-critical kind whose channel isn't set up yet is only logged, never saved; a critical one with nowhere to go is saved.
+- **The script scheduler** resends its own file while it waits for a job and after the day's summary. It never rotates the file: what's left goes out the next time it runs (`docs/guides/scheduler.md` section 3e).
 - **The watchdog saves nothing** (`configure(..., save_failed=False)`; it alerts the routing problems once, with its settings): an alert it couldn't post isn't marked as sent in its own memory, so its next check (5 minutes later) sends it again (`docs/guides/monitoring.md` section 3h).
 - **Every minute, `retry_failed()`** (the bot: by the cycle, or the `resend` job on a tick without one; the fill stream: by its upkeep after each catch-up; one resend runs at a time): critical first, then oldest first, posting at most `NOTIFY_RETRY_BATCH` (10) parts per minute so the backlog can't trip a new rate limit. Each resent part starts with **`(delayed, first failed Nov 27 10:32 ET)`**. The batch stops at the bot's first **outage** (network error, 401 bad token, 429, 5xx). A part **stays waiting** while the bot is down, or when it has nowhere to go (no token, or its kind has no channel; it doesn't use a slot); it's **dropped** (`{"dropped": id, "reason": …}`, logged with its text, counted in the 16:30 summary) only when Discord refused it on its own (another 4xx). A critical part is never dropped: a refusal sends it to `health`, marked (section 6), and if that's refused too it stays waiting but is **skipped** (no slot, no posts) until a critical alert gets through to either channel or the process restarts (it keeps its id when carried, so the 16:30 rotation doesn't un-skip it), so a pile of them can't keep newer parts waiting. With no token the resend reads nothing. A failed resend adds no new line. If a part was posted but its `sent` line can't be written (a full disk), it's logged as an error and not posted again by this process, and the 16:30 rotation treats it as sent (not carried, not counted). **A critical both channels keep refusing never goes away on its own:** it's carried into each new day's file and counted in each 16:30 line until a channel takes it. To give up on one, append `{"dropped": "<id>", "reason": "owner"}` to the file by hand.
 - **Room for the marker:** messages are split a little under 2000 characters (`PART_LIMIT`), so a part plus its marker always fits.

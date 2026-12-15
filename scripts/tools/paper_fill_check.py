@@ -23,8 +23,9 @@ from datetime import date, datetime, timezone
 from decimal import Decimal
 
 #Local Imports
-from paper_helpers import (TICKER, Report, cancel_spy_orders, connect_paper, flatten, latest_price, open_spy_orders,
-                           spy_shares, start_listener, strategy_id, wait_for_fill, wait_for_rows, wait_until)
+from paper_helpers import (TICKER, Report, cancel_spy_orders, connect_paper, exit_after_cleanup, exit_with, flatten,
+                           latest_price, open_spy_orders, spy_shares, start_listener, strategy_id, wait_for_fill,
+                           wait_for_rows, wait_until)
 from execution import AlpacaBroker, OrderRequest, place_order
 from execution.orders import round_to_tick
 from fills.catch_up import catch_up_start
@@ -98,7 +99,7 @@ def check_sell(conn, report, part, order, position_id):
 
 def catch_up_found(conn, broker, report, since, what):
     """Run one catch-up, as the process does every minute, and check it saved the missed fill"""
-    FillStream(broker).catch_up_once()
+    FillStream(broker, process="fill_stream").catch_up_once()
     conn.commit()
     caught = conn.execute("SELECT COUNT(*) FROM broker_events WHERE event_type = 'catch_up_fill' "
                           "AND received_at >= ?", since).fetchone()[0]
@@ -157,6 +158,7 @@ def full_run(trading_client, data_client):
                      f"{shares} shares, {orders} open orders")
         report.note(f"\n{report.failures} failed" if report.failures else "\nAll checks passed")
         report.save()
+    return report.failures
 
 def dry_run(trading_client):
     """Check the database, the stream and the activities endpoint without placing orders"""
@@ -188,10 +190,9 @@ def main():
     if args.dry_run:
         dry_run(trading_client)
     elif args.cleanup:
-        shares, orders = flatten(trading_client, AlpacaBroker(trading_client), Report())
-        print(f"{TICKER} shares {shares}, open orders {orders}" + ("" if shares or orders else ": account flat"))
+        exit_after_cleanup(trading_client)
     else:
-        full_run(trading_client, data_client)
+        exit_with(full_run(trading_client, data_client))
 
 if __name__ == "__main__":
     main()
