@@ -27,7 +27,7 @@ NOW = ny("2026-11-25 10:15:30").to_pydatetime()
 @pytest.fixture(autouse=True)
 def criticals(capture_critical):
     """Keep the alerts place_order and close_position send themselves, so no test posts to Discord"""
-    return capture_critical("execution.orders", "exits.close", "exits.sweep")
+    return capture_critical("execution.orders", "execution.settle", "exits.close", "exits.sweep")
 
 PROBE_DENIED = pyodbc.ProgrammingError("42000", "The INSERT permission was denied on the object 'orders'")
 """What a probe whose order insert is refused raises (inputs(probe_error=...))"""

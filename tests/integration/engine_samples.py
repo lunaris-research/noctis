@@ -131,12 +131,13 @@ class HalfHourBuyer(Buyer):
     LOOKBACK_WINDOW = 1
 
 class TradingBroker(FakeExitBroker):
-    """FakeExitBroker plus a $1,000 account and bracket buys; can reject buys, refuse sells or fail the reads"""
+    """FakeExitBroker plus a $1,000 account and bracket buys it can look up; can reject buys, refuse sells, fail reads"""
 
     def __init__(self, orders=(), positions=None, account_error=False, reject_buys=False, positions_error=None,
                  sell_error=None):
         super().__init__(orders, positions, positions_error=positions_error, sell_error=sell_error)
         self.account_error, self.reject_buys = account_error, reject_buys
+        self.sent, self.lookup_error = {}, None
 
     def get_account(self):
         if self.account_error:
@@ -147,8 +148,18 @@ class TradingBroker(FakeExitBroker):
         self.calls.append(("buy", ticker, quantity, time_in_force, stop_price, target_price))
         if self.reject_buys:
             raise OrderRejected("insufficient buying power")
-        return BrokerOrder(f"alpaca-{client_order_id}", client_order_id, "buy", "market", time_in_force, "accepted",
-                           quantity, 0, None, None, None)
+        legs = tuple(BrokerOrder(f"alpaca-{client_order_id}-{kind}", f"{client_order_id}-{kind}", "sell", kind,
+                                 time_in_force, "held", quantity, 0, None, stop, limit)
+                     for kind, stop, limit in (("stop", stop_price, None), ("limit", None, target_price)))
+        order = BrokerOrder(f"alpaca-{client_order_id}", client_order_id, "buy", "market", time_in_force, "accepted",
+                            quantity, 0, None, None, None, legs)
+        self.sent[client_order_id] = order
+        return order
+
+    def find_order(self, client_order_id):
+        if self.lookup_error is not None:
+            raise self.lookup_error
+        return self.sent.get(client_order_id)
 
     def buys(self) -> list:
         """Return (ticker, quantity, time in force, stop, target) of every bracket buy sent"""

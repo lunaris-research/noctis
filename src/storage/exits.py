@@ -94,6 +94,33 @@ def get_position_orders(conn, position_id: int) -> list:
     )
     return _rows(cursor)
 
+def get_legs_booked_elsewhere(conn, position_id: int) -> list:
+    """Return the legs of a position's buys whose fills are booked to another position
+
+    That's a leg whose fill was saved as a manual sell before the leg had a row (execution.legs.save_legs).
+
+    Parameters:
+        conn (Connection): An open database connection
+        position_id (int): The position whose buys they belong to
+
+    Returns:
+        A list of {"order_id", "client_order_id", "alpaca_order_id", "status", "filled_quantity", "position_id"
+        (the other position), "booked" (the leg's shares in trades), "held_there" (the other position's shares by its
+        trades, below 0 if it's oversold)}, oldest first
+    """
+    cursor = conn.cursor()
+    cursor.execute(
+        "SELECT l.order_id, l.client_order_id, l.alpaca_order_id, l.[status] AS status, l.filled_quantity, "
+        "l.position_id, "
+        "(SELECT COALESCE(SUM(t.quantity), 0) FROM v_trades_current t WHERE t.order_id = l.order_id) AS booked, "
+        "(SELECT COALESCE(SUM(CASE WHEN t.side = 'sell' THEN -t.quantity ELSE t.quantity END), 0) "
+        "FROM v_trades_current t WHERE t.position_id = l.position_id) AS held_there "
+        "FROM orders l JOIN orders b ON b.order_id = l.parent_order_id "
+        "WHERE b.position_id = ? AND l.position_id <> b.position_id ORDER BY l.order_id",
+        (position_id,),
+    )
+    return _rows(cursor)
+
 def get_open_buys(conn, holding_types: list) -> list:
     """Return the buy orders not done yet whose holding type is one of these, e.g. ["day"]
 

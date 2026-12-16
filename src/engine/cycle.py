@@ -23,9 +23,9 @@ from engine.keys import SignalKey, SnapshotKey, TimeFrameKey
 from engine.ordering import BUY_ORDERS
 from engine.orders import make_act, probe_orders, saved_in_full, sell_without_snapshot
 from engine.review import ReviewRun, build_facts, review_candidates, sells_in_order
-from engine.saving import ORDER_WRITE, FailedWrites, SignalStamp
+from engine.saving import ANSWER_WRITE, ORDER_WRITE, FailedWrites, SignalStamp
 from engine.strategies import StrategyRun, report_gaps, run_strategies
-from execution import settle_stuck_orders
+from execution import SettleWatch, orders_blocking_buys, settle_stuck_orders
 from exits import ExitWatch, ShareBook, run_exits
 from logger import ChangeLog, api_log, db_log, health_log, trades_log
 from monitoring import CycleReport, start_cycle
@@ -76,6 +76,7 @@ class CycleState:
     share_watch: ShareCountWatch = field(default_factory=ShareCountWatch)
     last_candle: dict = field(default_factory=dict)
     failed_writes: FailedWrites = field(default_factory=FailedWrites)
+    settle_watch: SettleWatch = field(default_factory=SettleWatch)
 
     def __post_init__(self):
         if not isinstance(self.failed_writes, FailedWrites):
@@ -189,8 +190,9 @@ class _Cycle:
     context: RiskContext | None = None
     book: ShareBook | None = None
     reviewed: ReviewRun | None = None
+    answers_known: bool = False
 
-    def step(self, name: str, action, default=None, key=None):
+    def step(self, name: str, action, default=None, key=None, effect="The other steps still run."):
         """Run one cycle step so its bug can't stop the steps after it
 
         A failure rolls back, is counted and alerted once until the step works again, and default is returned; a lost
@@ -201,6 +203,7 @@ class _Cycle:
             action (callable): The step
             default (object): What a failed step returns
             key (object): The step watch's key; name when None
+            effect (str): What its failure means for the cycle, for the alert
 
         Returns:
             What action returned, or default
@@ -219,7 +222,7 @@ class _Cycle:
             return result
         rollback_quietly(self.conn, f"the {name} step")
         self.tally.errors += 1
-        message = f"Cycle step {name} failed: {type(problem).__name__}: {problem}. The other steps still run."
+        message = f"Cycle step {name} failed: {type(problem).__name__}: {problem}. {effect}"
         if self.state.step_watch.failed(key, message, self.alert):
             health_log.error(f"Cycle step {name} failed", exc_info=problem)
         return default
@@ -240,7 +243,9 @@ class _Cycle:
     def _trade(self):
         """Run the trading steps in order: settle, the snapshot, exits, strategies, signals and their alerts"""
         conn, inputs, state = self.conn, self.inputs, self.state
-        self.step("settle", lambda: settle_stuck_orders(conn, inputs.broker, inputs.now))
+        self.step("settle", self._settle)
+        self.answers_known = self.step("order_answers", self._check_order_answers, default=False,
+                                       effect="Buys are blocked this cycle; the other steps still run.")
         self.plan = self.step("strategies_due", self._due, default=_Due())
         if self.plan.active is not None:
             self.step("forget_retired", lambda: _forget_retired(state, self.plan.active))
@@ -264,6 +269,20 @@ class _Cycle:
         self.step("features", lambda: self._report_features(run))
         self.step("entry_model_alerts", self._report_entry_model)
 
+    def _settle(self):
+        """Settle stuck orders and missing legs, counting each order that keeps failing as an error"""
+        watch = self.state.settle_watch
+        settle_stuck_orders(self.conn, self.inputs.broker, self.inputs.now, watch=watch)
+        self.tally.errors += len(watch.failing.failing)
+
+    def _check_order_answers(self) -> bool:
+        """Fail "order_answers" while an order's record or a close's cancels may not match Alpaca, else clear it"""
+        if orders_blocking_buys(self.conn) or self.state.exit_watch.unsaved_cancels:
+            self.state.failed_writes.add(ANSWER_WRITE)
+        else:
+            self.state.failed_writes.discard(ANSWER_WRITE)
+        return True
+
     def _due(self) -> _Due:
         """Return the due strategies with their candles, every active strategy's mode and the runnable time frames"""
         as_of = data_now(self.inputs.now, self.inputs.profile)
@@ -285,9 +304,10 @@ class _Cycle:
 
     def _snapshot(self) -> tuple:
         """Return (the risk snapshot, None) or (None, the error); without one no buy goes out, sells still run"""
+        unknown = set() if self.answers_known else {ANSWER_WRITE}
         try:
             context = build_context(self.conn, self.inputs.broker, self.inputs.now, self.inputs.trading_mode,
-                                    failed_writes=self.state.failed_writes)
+                                    failed_writes=self.state.failed_writes | unknown)
         except RiskStateUnavailable as error:
             self.tally.errors += 1
             self.state.snapshot_watch.failed("snapshot", f"Risk snapshot unavailable: {error}. Buys are blocked; "
@@ -303,7 +323,7 @@ class _Cycle:
     def _after_exits(self, exits) -> RiskContext | None:
         """Return the snapshot for the cycle's buys after the exit sweep, blocking them if an exit wasn't saved"""
         if exits is None:
-            return self.context
+            return self._buys_blocked() if self.state.exit_watch.unsaved_cancels else self.context
         if exits.status == "database_down" and not exits.lost_connection:
             self.tally.errors += 1
             self.state.step_watch.failed("exits_read", "The exit sweep can't read open positions: the database didn't "
@@ -315,7 +335,8 @@ class _Cycle:
             saved_in_full(self.state.failed_writes)
         counted = exits.results[:-1] if exits.lost_connection else exits.results
         self.tally.errors += sum(result.status in ("error", "database_down") for result in counted)
-        if any(result.status == "database_down" for result in exits.results):
+        if (any(result.status == "database_down" for result in exits.results)
+                or self.state.exit_watch.unsaved_cancels):
             return self._buys_blocked()
         return self.context
 
@@ -411,7 +432,8 @@ class _Cycle:
 
         def fallback(candidate, context):
             failed = self._without_snapshot([candidate], stamp)
-            return context.with_failed_write(ORDER_WRITE) if failed else context
+            unsaved = failed or state.exit_watch.unsaved_cancels
+            return context.with_failed_write(ORDER_WRITE) if unsaved else context
 
         reviewed = self.reviewed = ReviewRun()
         try:

@@ -35,7 +35,7 @@ DATABASE_FULL = "database_full"
 DATA_BUDGET_CAPPED = "data_budget_capped"
 
 class OrdersStillStuck(Exception):
-    """Settling left bot orders stuck, so the audit waits: their fills would be recorded as manual"""
+    """Settling left bot orders stuck or legs missing, so the audit waits: their fills would be recorded as manual"""
 
 @dataclass(frozen=True)
 class Job:
@@ -302,19 +302,22 @@ def _open_status(state: BotState, services: Services, now: datetime) -> bool:
     state.done["open_status"] = today
     return True
 
-WHAT_CLEARS = {ANSWER_WRITE: " Alpaca may hold an order the database doesn't show in full; buys stay blocked until "
-                             "an order saves in full. Check Alpaca before restarting: a restart clears this but "
-                             "forgets a close in progress."}
+ORDERS_MISMATCH = (f"Buys blocked: the saved orders may not match Alpaca (`{ANSWER_WRITE}`); exits still run. The bot "
+                   "copies them from Alpaca every cycle, and buys stay blocked until they match, or until the position "
+                   "closes when Alpaca has no stop or target for it. Check Alpaca before restarting: a restart forgets "
+                   "a close in progress.")
+ORDERS_MATCH = f"No saved order is in doubt any more (`{ANSWER_WRITE}`); they no longer block buys."
 
 def _alert_failed_writes(state: BotState, services: Services):
     """Alert each save that started failing since the last cycle, and each that works again"""
     alert = lambda message: services.notify("critical", message)
     failing = set(state.cycle_state.failed_writes)
     for name in sorted(failing):
-        state.write_watch.failed(name, f"Buys blocked: `{name}` saves are failing; exits still run."
-                                       f"{WHAT_CLEARS.get(name, '')}", alert)
+        state.write_watch.failed(name, ORDERS_MISMATCH if name == ANSWER_WRITE else
+                                 f"Buys blocked: `{name}` saves are failing; exits still run.", alert)
     for name in sorted(state.write_watch.failing - failing):
-        state.write_watch.recovered(name, f"`{name}` saves work again; they no longer block buys.", alert)
+        state.write_watch.recovered(name, ORDERS_MATCH if name == ANSWER_WRITE else
+                                    f"`{name}` saves work again; they no longer block buys.", alert)
 
 def _cycle(state: BotState, services: Services, now: datetime) -> bool:
     """Run one trading cycle while the market is open, then alert the saves that started or stopped failing, always"""
@@ -376,8 +379,9 @@ def _audit(state: BotState, services: Services, now: datetime) -> bool:
     if not _audit_due(state, now):
         return False
     state.audit_retry_at = now
-    with_connection(services, lambda conn: services.settle(conn, services.broker, now))
-    stuck = with_connection(services, lambda conn: services.unsettled(conn, now, stuck_seconds=0))
+    watch = state.cycle_state.settle_watch
+    with_connection(services, lambda conn: services.settle(conn, services.broker, now, watch=watch))
+    stuck = with_connection(services, lambda conn: services.unsettled(conn, now, stuck_seconds=0, watch=watch))
     if stuck:
         raise OrdersStillStuck(f"{len(stuck)} order(s) still unsettled ({', '.join(stuck)}), so the audit waits")
     result = with_connection(services, lambda conn: services.catch_up(conn, services.broker, to_db_time(now)))

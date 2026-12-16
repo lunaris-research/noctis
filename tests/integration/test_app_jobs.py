@@ -7,6 +7,7 @@ cycle, each retried until it works and alerted once on break and once on recover
 #Standard Library
 from dataclasses import replace
 from datetime import date, timedelta
+from decimal import Decimal
 
 #Third Party Libraries
 import pyodbc
@@ -14,14 +15,17 @@ import pytest
 
 #Local Imports
 from app.jobs import tick
+from app.startup import run_startup
 from audit import AuditReport
 from app_samples import (WEDNESDAY, AppBroker, CalendarSource, Connector, CycleRecorder, Recorder, at, audit_recorder,
                          bot_state, criticals, events, reminder_recorder, routines, services, warnings)
 from cycle_samples import CycleConnection, Notes
 from digest_samples import add_fill
 from engine_samples import CALENDAR, Buyer, ny
-from execution import BrokerUnavailable, unsettled_orders
-from risk_samples import add_strategy, ticker_id
+from execution import BrokerUnavailable, settle_stuck_orders, unsettled_orders
+from execution.broker import BrokerOrder
+from exit_samples import bracket_position
+from risk_samples import add_strategy, as_admin, ticker_id
 from storage.connections import to_db_time
 from storage.orders import insert_order
 from watchlist import Screened, ScreenerUnavailable, Watchlist, build_watchlist
@@ -873,7 +877,7 @@ def test_audit_settles_and_catches_up_first_on_the_first_tick_with_a_calendar(bo
     """Run the audit catch-up on the first tick after startup, after settling stuck orders and the fill catch-up"""
     order = []
     audit = audit_recorder(order)
-    run = services(bot_conn, audit=audit, settle=lambda conn, broker, now: order.append("settle") or [],
+    run = services(bot_conn, audit=audit, settle=lambda conn, broker, now, **kwargs: order.append("settle") or [],
                    catch_up=lambda conn, broker, now: order.append("catch_up"))
 
     tick(bot_state(), run, at("08:00"))
@@ -907,7 +911,7 @@ def test_audit_is_skipped_while_settling_fails_and_runs_once_it_works(bot_conn):
     """Skip the audit and alert once while stuck orders can't be settled, and run it once a tick settles"""
     audit, notes, failures = audit_recorder(), Notes(), [RuntimeError("boom")]
 
-    def settle(conn, broker, now):
+    def settle(conn, broker, now, **kwargs):
         if failures:
             raise failures.pop()
         return []
@@ -954,7 +958,7 @@ def test_audit_runs_after_the_cycle_and_reminders_after_the_audit(bot_conn):
     """Run the cycle (exits) first on an open tick, then the audit, then the reminders"""
     order = []
     run = services(bot_conn, cycle=lambda inputs, state: order.append("cycle"), audit=audit_recorder(order),
-                   reminders=reminder_recorder(order), settle=lambda conn, broker, now: [],
+                   reminders=reminder_recorder(order), settle=lambda conn, broker, now, **kwargs: [],
                    catch_up=lambda conn, broker, now: None)
 
     tick(bot_state(), run, at("10:00"))
@@ -1024,7 +1028,7 @@ def test_audit_whose_settle_fails_at_the_audit_time_runs_after_midnight(bot_conn
     """Run the day's audit just past midnight when settling failed from the audit time on, even before a holiday"""
     audit, calls = audit_recorder(), []
 
-    def settle(conn, broker, now):
+    def settle(conn, broker, now, **kwargs):
         calls.append(now)
         if len(calls) in (2, 3):
             raise RuntimeError("boom")
@@ -1117,6 +1121,51 @@ def test_startup_after_the_close_waits_for_the_audit_time(bot_conn):
         tick(state, run, at(text))
 
     assert audit_times(audit) == [at("16:15")]
+
+class LegsAtAlpaca(AppBroker):
+    """An AppBroker whose lookup of any buy raises the given error, or finds it filled and with no legs"""
+
+    def __init__(self, error=None):
+        super().__init__()
+        self.lookup_error = error
+
+    def find_order(self, client_order_id):
+        if self.lookup_error is not None:
+            raise self.lookup_error
+        return BrokerOrder("buy-1", client_order_id, "buy", "market", "day", "filled", 10, 10, Decimal("5.00"), None,
+                           None)
+
+def test_audit_waits_for_missing_legs_but_not_once_alpaca_shows_there_are_none(bot_conn, capture_critical):
+    """Hold the audit and name the buy while its legs can't be looked up; audit once Alpaca confirms it has none"""
+    alerts = capture_critical("execution.settle")
+    bracket_position(bot_conn, add_strategy(bot_conn, "legless"))
+    as_admin(bot_conn, "DELETE FROM orders WHERE client_order_id IN ('exit-1-stop', 'exit-1-target')")
+    audit, notes, broker = audit_recorder(), Notes(), LegsAtAlpaca(BrokerUnavailable("timeout"))
+    run = services(bot_conn, audit=audit, notes=notes, broker=broker, settle=settle_stuck_orders,
+                   unsettled=unsettled_orders)
+    state = bot_state()
+
+    tick(state, run, at("16:15"))
+    held = len(audit.calls)
+    broker.lookup_error = None
+    tick(state, run, at("16:16"))
+
+    assert (held, audit_times(audit)) == (0, [at("16:16")])
+    assert any("exit-1-buy" in message for message in criticals(notes))
+    assert len(alerts) == 1 and alerts[0].startswith("Alpaca shows no stop or target for buy exit-1-buy")
+
+def test_startup_cycle_and_audit_share_what_settling_already_alerted(bot_conn, capture_critical):
+    """Alert a failing order once, not once each for startup, the cycle and the audit job"""
+    alerts = capture_critical("execution.settle")
+    bracket_position(bot_conn, add_strategy(bot_conn, "legless"))
+    as_admin(bot_conn, "DELETE FROM orders WHERE client_order_id IN ('exit-1-stop', 'exit-1-target')")
+    run = services(bot_conn, broker=LegsAtAlpaca(ValueError("boom")), settle=settle_stuck_orders)
+    state = bot_state()
+
+    run_startup(state, run, at("16:14"))
+    tick(state, run, at("16:15"))
+
+    assert (len(alerts), state.cycle_state.settle_watch.failing.failing) == (1, {"exit-1-buy"})
 
 def test_audit_waits_for_an_order_placed_moments_ago_that_isnt_settled(bot_conn):
     """Count an order left unknown seconds ago as stuck too, so the audit doesn't record its fill as manual"""

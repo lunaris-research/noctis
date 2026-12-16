@@ -16,11 +16,13 @@ A guide to the execution module: what the engine hands it, what it saves, how it
 | File | Job |
 |---|---|
 | `execution/__init__.py` | The front door. The rest of the bot imports only from here. |
-| `execution/orders.py` | `place_order` and `settle_stuck_orders`: builds the order, saves it, retries, logs, alerts. |
+| `execution/orders.py` | `place_order`: builds the order, saves it, retries, logs, alerts. |
+| `execution/settle.py` | `settle_stuck_orders`: makes the saved orders match Alpaca after a failure (section 3f). |
+| `execution/legs.py` | `save_legs`: saves a buy's stop and target rows, for both of them. |
 | `execution/broker.py` | `AlpacaBroker`: the only code that calls alpaca-py to place, find or cancel orders. |
 | `storage/orders.py` | The only code that reads and writes the `orders` table. |
 | `execution/rate_limiter.py` | Every Alpaca call passes through it: rate limit, `api.log` line, and a timeout. It also counts calls for monitoring: calls in the last `WINDOW_SECONDS`, total calls, and Alpaca's last `X-RateLimit-Remaining` (a header that isn't a whole number is logged and skipped, never raised). Read them through `alpaca_client.api_usage(client)`. |
-| `config/constants.py` | `TIME_IN_FORCE`, `ORDER_RETRY_WAITS`, `STUCK_ORDER_SECONDS`, `ALPACA_TIMEOUT_SECONDS`. |
+| `config/constants.py` | `TIME_IN_FORCE`, `ORDER_RETRY_WAITS`, `STUCK_ORDER_SECONDS`, `BRACKET_ASSET_CLASSES`, `ALPACA_TIMEOUT_SECONDS`. |
 
 ---
 
@@ -59,8 +61,10 @@ Other code imports only from `execution`:
 |---|---|---|
 | `place_order(request, conn, broker)` | Saves, sends and records one order; returns an `OrderResult` (section 3c) | `engine/orders.py` (buys), `exits/close.py` (sells) |
 | `OrderRequest`, `OrderResult` | What goes in and what comes out (section 3a, section 3b) | the engine and exits |
-| `settle_stuck_orders(conn, broker)` | Settles rows left at `submitting` or `unknown` (section 3f) | `engine/cycle.py`, the startup and audit jobs |
-| `unsettled_orders(conn)` | Whether any bot order is still stuck after a settle | the `AUDIT` job |
+| `settle_stuck_orders(conn, broker)` | Settles rows left at `submitting` or `unknown` and saves missing legs (section 3f) | `engine/cycle.py`, the startup and audit jobs |
+| `SettleWatch` | What settling already alerted; one is shared by all three callers | `engine/cycle.py` (`CycleState`) |
+| `orders_blocking_buys(conn)` | The orders whose record may not match Alpaca (section 3f) | `engine/cycle.py` |
+| `unsettled_orders(conn, now)` | The orders a settle had to leave unfinished | the `AUDIT` job |
 | `bracket_prices_valid(price, stop, target)` | The exit-price rule, shared with the pre-order review (section 3c, step 2) | `order_review/checks.py` |
 | `AnswerNotSaved`, `saving_the_answer` | The error for "sent, but Alpaca's answer couldn't be saved", and the wrapper that raises it | `engine/orders.py`, `exits/close.py` |
 | `AlpacaBroker`, `BrokerUnavailable` | The only code that places, finds or cancels orders at Alpaca (section 3h) | `main.py`, `fill_stream.py`, `app/jobs.py` |
@@ -284,9 +288,9 @@ Why resending is safe even when a lookup fails: Alpaca refuses a second order wi
 
 ---
 
-## 3f. Stuck orders: `settle_stuck_orders`
+## 3f. Stuck orders and missing legs: `settle_stuck_orders`
 
-Any row still at `submitting` or `unknown` more than `STUCK_ORDER_SECONDS` (60) after it was saved is looked up by its `client_order_id`:
+**Stuck orders.** Any row still at `submitting` or `unknown` more than `STUCK_ORDER_SECONDS` (60) after it was saved is looked up by its `client_order_id`:
 
 | Alpaca says | Row becomes | Alert |
 |---|---|---|
@@ -295,6 +299,29 @@ Any row still at `submitting` or `unknown` more than `STUCK_ORDER_SECONDS` (60) 
 | can't be asked | unchanged; tried again next cycle | no |
 
 The 60 seconds leave room for `place_order`'s own retries (up to ~45 s). The engine calls it at the start of every cycle, so the first cycle after a restart settles what the last run left.
+
+**Missing legs.** When Alpaca's answer to a buy can't be saved, the fill stream can still move the buy on from `submitting`, and then its stop and target have no rows. The exits can't cancel a leg they don't know, and Alpaca refuses a sell while the legs hold the shares. So each pass also looks for bot buys with no leg rows that still work or hold shares, and asks Alpaca:
+
+| Alpaca shows | What happens | Alert |
+|---|---|---|
+| the legs | Both are saved, linked to the buy **and to its position**; the buy's status never moves backwards | no |
+| a leg whose fill was saved as a manual order, no trade yet | That row becomes the leg; the fill stream's retry then books the fill to the right position as `stop_loss` / `take_profit` | no |
+| a leg already booked as a manual sell | Its row is linked to the buy; the trade stays as it is (`trades` never change) | critical, once: the order and the position it was booked to |
+| the buy, with no legs (or no such order, for a buy that holds shares) | Nothing is sold or placed; buys stay blocked until legs appear or the position closes | critical, once, and once when it's over |
+| no such order, and nothing was bought | The row becomes `not_sent`, so it stops blocking buys | critical, once |
+| nothing: it can't be asked | Tried again next cycle | no |
+
+A repaired leg is saved with what it already sold, so a close never sells those shares again.
+
+**A stop that already ended.** If the stop expired, was cancelled or was rejected before it had a row, saving it protects nothing. When the buy still holds shares and no stop works at Alpaca, one critical alert says so ("... still holds shares with no working stop at Alpaca"). Buys go on, as they do when a saved leg expires: the records match Alpaca again.
+
+**"No such order" is checked before it's believed.** The row becomes `not_sent` only if its status didn't change and nothing filled while Alpaca was being asked (`storage.orders.mark_not_sent`), and a buy with missing legs only once it's older than `STUCK_ORDER_SECONDS`. Otherwise the next pass asks again.
+
+Only the asset classes in `BRACKET_ASSET_CLASSES` are expected to have legs.
+
+**One bad order never stops the rest.** An order whose answer can't be read, or that the database refuses, is rolled back and alerted once ("Order ... couldn't be settled"), the others still settle, and one more alert says when it settles or no longer needs to. Only a lost connection stops the pass.
+
+**Who waits for it.** `orders_blocking_buys` (orders at `submitting`, buys with missing legs) blocks buys (`docs/guides/engine.md` section 6). `unsettled_orders` (`submitting`, `unknown`, missing legs) holds the end-of-day audit, except for a buy Alpaca confirmed has no legs: waiting can't fix that.
 
 ---
 
@@ -339,6 +366,7 @@ Methods: `submit_bracket_buy`, `submit_market_sell`, `find_order` (by `client_or
 | `TIME_IN_FORCE` | `{"day": "day", "swing": "gtc"}` | time in force by holding type |
 | `ORDER_RETRY_WAITS` | `[1, 2, 4]` | seconds between sends; tune from `api.log` after the paper run |
 | `STUCK_ORDER_SECONDS` | `60` | how old a `submitting` / `unknown` row must be before the sweep touches it |
+| `BRACKET_ASSET_CLASSES` | `["stock"]` | asset classes whose buys are sent with a stop and target, so missing legs are a problem |
 | `ALPACA_TIMEOUT_SECONDS` | `10` | timeout on every Alpaca call |
 
 ---
@@ -358,7 +386,7 @@ One `orders` row per order, saved and committed **before** the order is sent (se
 | Alpaca doesn't answer | Looked up, then sent again with the same `client_order_id`, up to 4 times (section 3e); then `unknown` | critical; "settled" when the sweep finds it |
 | Alpaca refuses the order | `rejected`, never retried | critical, one per order |
 | The database fails saving the row before the send | Raised as it is: nothing was sent | by the caller |
-| The database fails saving Alpaca's answer after the send | Raised as `AnswerNotSaved`; the order may be at Alpaca with its record incomplete. The engine blocks buys until an order saves in full (`docs/guides/engine.md` section 6) | critical, from the failed-save alert |
+| The database fails saving Alpaca's answer after the send | Raised as `AnswerNotSaved`; the order may be at Alpaca with its record incomplete. The engine blocks buys until settling has copied it from Alpaca (section 3f; `docs/guides/engine.md` section 6) | critical, from the failed-save alert |
 | A lost connection | Raised as it is | by the caller |
 
 `place_order` never raises because of something Alpaca did: a rejection or a missing answer comes back in the result's `status`, logged and alerted before it's saved.
@@ -390,5 +418,6 @@ The order is never retried, and the bot never crashes on it. Alpaca now rejects 
 - `tests/unit/test_orders.py`: tick rounding, the exit price check, the `client_order_id` format, `OrderRequest` validation.
 - `tests/unit/test_broker.py`: a fake alpaca-py client; every error mapping, the conversion to `BrokerOrder`, lookups, cancels, the session timeout.
 - `tests/integration/test_place_order.py`: `place_order` and `settle_stuck_orders` on `noctis_test` with a `FakeBroker`. It includes scenarios A-E above, and a commit counter that proves the row is committed **before** the send.
+- `tests/integration/test_settle.py`: one bad order, missing legs, legs saved as manual, buys with no legs at Alpaca, and what blocks buys or holds the audit.
 - `tests/integration/test_order_storage.py` and `test_order_schema.py`: the SQL and migration `006`.
 - `scripts/tools/paper_order_check.py`: real orders on the paper account (SPY, 1 share). It records its own fills (a catch-up after the buy and after the sell), so its position closes in `noctis_dev`.

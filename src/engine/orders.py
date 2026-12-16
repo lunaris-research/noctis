@@ -16,7 +16,7 @@ from config.constants import TIME_IN_FORCE
 from data import NEW_YORK, is_market_open
 from engine.candidates import Candidate
 from engine.review import Approved
-from engine.saving import ANSWER_WRITE, ORDER_SAVES, ORDER_WRITE, SignalStamp, save_unreviewed_sell
+from engine.saving import ANSWER_WRITE, ORDER_WRITE, SignalStamp, save_unreviewed_sell
 from execution import AnswerNotSaved, OrderRequest, place_order
 from exits import ExitWatch, ShareBook, close_position
 from logger import ChangeLog, db_log, trades_log
@@ -111,8 +111,8 @@ def _guarded(conn, failed_writes: set, what: str, action):
         rollback_quietly(conn, "an order save")
         if isinstance(error, AnswerNotSaved):
             failed_writes.add(ANSWER_WRITE)
-            db_log.error(f"Couldn't save Alpaca's answer for {what} (it may be at Alpaca); buys are blocked until an "
-                         f"order saves in full again: {error}")
+            db_log.error(f"Couldn't save Alpaca's answer for {what} (it may be at Alpaca); buys are blocked until the "
+                         f"database matches Alpaca again: {error}")
         else:
             failed_writes.add(ORDER_WRITE)
             db_log.error(f"Couldn't save the order for {what}; buys are blocked until an order saves again: {error}")
@@ -120,12 +120,12 @@ def _guarded(conn, failed_writes: set, what: str, action):
     return result
 
 def saved_in_full(failed_writes: set):
-    """Clear both order save names: an order and Alpaca's answer were saved
+    """Clear "orders": an order row was saved; "order_answers" waits for the cycle's own check
 
     Parameters:
         failed_writes (set): The cycle's failing saves; updated in place
     """
-    failed_writes.difference_update(ORDER_SAVES)
+    failed_writes.discard(ORDER_WRITE)
 
 def _close_positions(conn, candidate: Candidate, signal_id: int | None, price, *, broker, book: ShareBook,
                      now: datetime, exit_watch: ExitWatch, failed_writes: set) -> bool:
@@ -179,7 +179,8 @@ def make_act(*, broker, book: ShareBook, now: datetime, exit_watch: ExitWatch, f
         if signal.side == "sell":
             failed = _close_positions(conn, candidate, approved.signal_id, review.price, broker=broker, book=book,
                                       now=now, exit_watch=exit_watch, failed_writes=failed_writes)
-            return context.with_failed_write(ORDER_WRITE) if failed else context
+            unsaved = failed or exit_watch.unsaved_cancels
+            return context.with_failed_write(ORDER_WRITE) if unsaved else context
 
         def buy():
             ticker_id = get_or_create_ticker(conn, signal.ticker, now.astimezone(ZoneInfo(NEW_YORK)).date())

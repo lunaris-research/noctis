@@ -90,7 +90,7 @@ def conn(bot_conn):
 @pytest.fixture
 def alerts(capture_critical):
     """Capture Discord critical alerts instead of sending them"""
-    return capture_critical("execution.orders")
+    return capture_critical("execution.orders", "execution.settle")
 
 def buy_request(conn, **overrides):
     """Return a day buy of 10 AAPL at $5.00 with stop $4.90 and target $5.20"""

@@ -270,3 +270,19 @@ def test_close_starts_the_watch_clock(conn, alerts):
 
     assert watch.closing[sample["position"]["position_id"]].since == MIDDAY
     assert watch.reason(sample["position"]["position_id"]) == "signal"
+
+def test_cancel_alpaca_has_no_answer_for_stays_unsaved(conn, alerts):
+    """Keep a position's cancels unsaved while Alpaca can't find one of its legs, and finish once it can"""
+    sample = bracket_position(conn, add_strategy(conn))
+    broker, watch = FakeExitBroker(sample["orders"], positions={"AAPL": 10}), ExitWatch()
+    position_id, target = sample["position"]["position_id"], broker.orders["target-1"]
+    broker.polls = {"target-1": [None]}
+
+    result = close(conn, broker, sample, watch=watch)
+    unsaved = set(watch.unsaved_cancels)
+    broker.polls = {}
+    broker.orders["target-1"] = target
+    close(conn, broker, sample, watch=watch)
+
+    assert (result.status, unsaved) == ("cancel_pending", {position_id})
+    assert (broker.sells(), watch.unsaved_cancels) == ([("AAPL", 10)], set())

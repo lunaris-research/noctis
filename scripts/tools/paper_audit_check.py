@@ -40,7 +40,7 @@ from paper_helpers import (TICKER, Report, connect_paper, exit_after_cleanup, fl
 from audit import AuditWatch, catch_up_audits, days_to_audit, run_audit
 from config.constants import AUDIT_MINUTES_AFTER_CLOSE, CASH_TOLERANCE
 from data.market_calendar import NEW_YORK, get_calendar, session_times
-from execution import AlpacaBroker, settle_stuck_orders, unsettled_orders
+from execution import AlpacaBroker, SettleWatch, settle_stuck_orders, unsettled_orders
 from storage.connections import get_connection
 
 TRADES_NEED_SECONDS = 10 * 60
@@ -154,8 +154,9 @@ def audit_part(trading_client, report) -> int:
     sent = Collected()
     conn = get_connection()
     try:
-        settle_stuck_orders(conn, broker, now)
-        stuck = unsettled_orders(conn, now)
+        watch = SettleWatch()
+        settle_stuck_orders(conn, broker, now, watch=watch)
+        stuck = unsettled_orders(conn, now, watch=watch)
         report.check("audit", "no bot order is left stuck before the audit (as the bot's AUDIT job requires)",
                      not stuck, f"{len(stuck)} still stuck")
         if stuck:

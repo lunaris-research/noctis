@@ -122,7 +122,7 @@ def test_startup_settles_orders_then_catches_up_fills(bot_conn):
         calls.append("catch_up")
         return type("Result", (), {"alerts": [Alert("critical", "missed fill")]})()
 
-    run = services(bot_conn, notes=notes, settle=lambda conn, broker, now: calls.append("settle") or [],
+    run = services(bot_conn, notes=notes, settle=lambda conn, broker, now, **kwargs: calls.append("settle") or [],
                    catch_up=catch_up)
 
     run_startup(bot_state(), run, at("09:00"))
@@ -134,7 +134,7 @@ def test_failed_startup_step_is_alerted_recorded_and_the_next_still_runs(bot_con
     """Alert and record a settle that fails, and still run the catch-up"""
     calls, notes = [], Notes()
 
-    def settle(conn, broker, now):
+    def settle(conn, broker, now, **kwargs):
         raise RuntimeError("boom")
 
     run = services(bot_conn, notes=notes, settle=settle, catch_up=lambda conn, broker, now: calls.append(1))
@@ -154,7 +154,7 @@ def test_bot_runs_startup_then_ticks_until_stopped_and_records_the_stop(bot_conn
         clock[0] += timedelta(seconds=seconds)
         stop.request("SIGTERM")
 
-    run = services(bot_conn, notes=notes, cycle=cycle, settle=lambda conn, broker, now: order.append("settle") or [])
+    run = services(bot_conn, notes=notes, cycle=cycle, settle=lambda conn, broker, now, **kwargs: order.append("settle") or [])
     settings = bot_state().settings
 
     state = run_bot(run, settings, stop=stop, now=lambda: clock[0], sleep=sleep, install=lambda flag: None)
@@ -166,7 +166,7 @@ def test_bot_runs_startup_then_ticks_until_stopped_and_records_the_stop(bot_conn
 def test_stop_during_startup_skips_the_loop(bot_conn):
     """Run no tick when the stop came during the startup steps, and still record the stop"""
     stop, cycle = StopFlag(), CycleRecorder()
-    run = services(bot_conn, cycle=cycle, settle=lambda conn, broker, now: stop.request("SIGINT") or [])
+    run = services(bot_conn, cycle=cycle, settle=lambda conn, broker, now, **kwargs: stop.request("SIGINT") or [])
 
     run_bot(run, bot_state().settings, stop=stop, now=lambda: at("10:00"), sleep=lambda seconds: None,
             install=lambda flag: None)

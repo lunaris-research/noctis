@@ -93,6 +93,54 @@ def insert_probe_order(conn, now: datetime, time_in_force: str) -> int | None:
                         order_type="market", time_in_force=time_in_force, submitted_at=now, status=PROBE_STATUS,
                         strategy_id=strategy_id, ticker_id=ticker_id)
 
+def link_to_buy(conn, order_id: int, parent_order_id: int):
+    """Link an order saved on its own to the buy it's a leg of, changing nothing else
+
+    Doesn't commit.
+
+    Parameters:
+        conn (Connection): An open database connection
+        order_id (int): The leg's row
+        parent_order_id (int): The buy's row
+
+    Raises:
+        LookupError if no order has that order_id
+    """
+    cursor = conn.cursor()
+    cursor.execute("UPDATE orders SET parent_order_id = ? WHERE order_id = ?", (parent_order_id, order_id))
+    _check_one_row(cursor, order_id)
+    db_log.debug(f"orders updated: order_id {order_id} linked to its buy {parent_order_id}")
+
+def adopt_leg(conn, order_id: int, *, parent_order_id: int, strategy_id: int, signal_id: int | None,
+              position_id: int | None, exit_reason: str | None, request_price: Decimal | None) -> bool:
+    """Turn an order saved as manual into the bracket leg it really is
+
+    Only for an order with no position, so none of its fills is booked yet; any other is left alone. Doesn't commit.
+
+    Parameters:
+        conn (Connection): An open database connection
+        order_id (int): The order's row
+        parent_order_id (int): The buy it's a leg of
+        strategy_id (int): The buy's strategy
+        signal_id (int | None): The signal that produced the buy, if any
+        position_id (int | None): The buy's position, None while it has none
+        exit_reason (str | None): "stop_loss" or "take_profit"
+        request_price (Decimal | None): The leg's stop or limit price
+
+    Returns:
+        False if the order got a position meanwhile, so nothing changed
+    """
+    cursor = conn.cursor()
+    cursor.execute(
+        "UPDATE orders SET parent_order_id = ?, strategy_id = ?, signal_id = ?, position_id = ?, exit_reason = ?, "
+        "request_price = ? WHERE order_id = ? AND position_id IS NULL",
+        (parent_order_id, strategy_id, signal_id, position_id, exit_reason, request_price, order_id),
+    )
+    if cursor.rowcount == 0:
+        return False
+    db_log.debug(f"orders updated: manual order_id {order_id} is a leg of {parent_order_id}")
+    return True
+
 def save_broker_answer(conn, order_id: int, alpaca_order_id: str, status: str, filled_quantity: int,
                        filled_price: Decimal | None):
     """Copy Alpaca's version of an order onto its row
@@ -142,8 +190,7 @@ def save_rejection(conn, order_id: int, reject_reason: str):
 def set_order_status(conn, order_id: int, status: str):
     """Change only an order's status
 
-    For the bot's own statuses: "unknown" (every retry failed) and "not_sent" (Alpaca never got it).
-    Doesn't commit.
+    For the bot's own "unknown" (every retry failed); mark_not_sent saves "not_sent". Doesn't commit.
 
     Parameters:
         conn (Connection): An open database connection
@@ -160,6 +207,29 @@ def set_order_status(conn, order_id: int, status: str):
     )
     _check_one_row(cursor, order_id)
     db_log.debug(f"orders updated: order_id {order_id} is {status}")
+
+def mark_not_sent(conn, order_id: int, read_status: str) -> bool:
+    """Mark an order Alpaca has no record of as "not_sent", unless the fill stream changed it since it was read
+
+    Doesn't commit.
+
+    Parameters:
+        conn (Connection): An open database connection
+        order_id (int): The order's row
+        read_status (str): Its status when it was read, before Alpaca was asked
+
+    Returns:
+        False if its status changed or something filled meanwhile, so nothing was saved
+    """
+    cursor = conn.cursor()
+    cursor.execute(
+        "UPDATE orders SET [status] = 'not_sent' WHERE order_id = ? AND [status] = ? AND filled_quantity = 0",
+        (order_id, read_status),
+    )
+    if cursor.rowcount == 0:
+        return False
+    db_log.debug(f"orders updated: order_id {order_id} is not_sent")
+    return True
 
 def get_stuck_orders(conn, before: datetime) -> list:
     """Return orders still "submitting" or "unknown" that were saved before a time
@@ -180,6 +250,36 @@ def get_stuck_orders(conn, before: datetime) -> list:
     return [{"order_id": row.order_id, "client_order_id": row.client_order_id, "status": row.status,
              "strategy_id": row.strategy_id, "ticker_id": row.ticker_id, "signal_id": row.signal_id}
             for row in cursor.fetchall()]
+
+def get_buys_without_legs(conn) -> list:
+    """Return the bot's buys at Alpaca that have no leg rows while they still work or hold shares
+
+    Left out: manual buys, buys still "submitting" or "unknown" (settling saves their legs), buys done with nothing
+    bought, and buys whose position is closed.
+
+    Parameters:
+        conn (Connection): An open database connection
+
+    Returns:
+        A list of get_stuck_orders' dicts plus "position_id", "filled_quantity", "submitted_at" and "asset_class"
+        ("stock" for every order until options are traded), oldest first
+    """
+    done = ", ".join("?" * len(DONE_STATUSES))
+    rows = conn.cursor().execute(
+        "SELECT o.order_id, o.client_order_id, o.[status], o.strategy_id, o.ticker_id, o.signal_id, o.position_id, "
+        "o.filled_quantity, o.submitted_at FROM orders o "
+        "JOIN strategies s ON s.strategy_id = o.strategy_id LEFT JOIN positions p ON p.position_id = o.position_id "
+        "WHERE o.side = 'buy' AND o.parent_order_id IS NULL AND s.strategy <> 'manual' "
+        f"AND o.[status] NOT IN ({', '.join('?' * len(STUCK_STATUSES))}) "
+        "AND NOT EXISTS (SELECT 1 FROM orders l WHERE l.parent_order_id = o.order_id) "
+        f"AND (p.[status] = 'open' OR (p.position_id IS NULL AND (o.[status] NOT IN ({done}) "
+        "OR o.filled_quantity > 0))) ORDER BY o.order_id",
+        (*STUCK_STATUSES, *DONE_STATUSES),
+    ).fetchall()
+    return [{"order_id": row.order_id, "client_order_id": row.client_order_id, "status": row.status,
+             "strategy_id": row.strategy_id, "ticker_id": row.ticker_id, "signal_id": row.signal_id,
+             "position_id": row.position_id, "filled_quantity": row.filled_quantity,
+             "submitted_at": row.submitted_at, "asset_class": "stock"} for row in rows]
 
 def get_open_orders(conn) -> list:
     """Return every order that isn't done yet, leaving out bracket legs

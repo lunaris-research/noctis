@@ -88,8 +88,10 @@ def _positions_to_close(conn, watch, due_types: list, session_open: datetime) ->
     return plan
 
 def _protected(conn, position_id: int) -> bool:
-    """Return True when the position has exit legs and every one of them is still working at Alpaca"""
-    legs = [order for order in get_position_orders(conn, position_id) if order["parent_order_id"] is not None]
+    """Return True when the position's own buys have exit legs and every one of them still works at Alpaca"""
+    orders = get_position_orders(conn, position_id)
+    own = {order["order_id"] for order in orders}
+    legs = [order for order in orders if order["parent_order_id"] in own]
     return bool(legs) and all(leg["status"] not in DONE_STATUSES for leg in legs)
 
 def _drop_if_stale(conn, watch, position: dict, session_open: datetime) -> bool:
