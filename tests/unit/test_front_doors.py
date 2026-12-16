@@ -1,6 +1,6 @@
 """
 test_front_doors.py
-Unit tests for the package structure: code outside data, strategies and watchlist imports only their front doors,
+Unit tests for the package structure: code outside data, patterns, strategies and watchlist imports only their front doors,
 and every package and entry point imports from scratch without an import loop
 """
 
@@ -17,7 +17,7 @@ import pytest
 #Local Imports
 from tests.unit.src_modules import SRC, packages
 
-FRONT_DOOR_PACKAGES = ("data", "strategies", "watchlist")
+FRONT_DOOR_PACKAGES = ("data", "patterns", "strategies", "watchlist")
 ENTRY_POINTS = ("main", "fill_stream", "watchdog")
 
 def import_fresh(name: str, src: Path) -> str | None:
@@ -63,7 +63,7 @@ def reaches_inside(path: Path, src: Path = SRC) -> list:
     return found
 
 def test_code_outside_a_package_imports_only_its_front_door():
-    """Import data, strategies and watchlist only through their __init__.py from anywhere else in src/"""
+    """Import data, patterns, strategies and watchlist only through their __init__.py from anywhere else in src/"""
     found = [line for path in sorted(SRC.rglob("*.py")) for line in reaches_inside(path)]
 
     assert found == []

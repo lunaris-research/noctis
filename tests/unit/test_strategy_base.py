@@ -170,6 +170,52 @@ def test_sell_has_no_stop_or_target():
     assert signal.stop_price is None
     assert signal.target_price is None
 
+def test_buy_uses_the_prices_the_strategy_gives():
+    """Use a given stop and target instead of the percent settings"""
+    strategy = CompleteStrategy()
+
+    signal = strategy.make_signal(ticker="AAPL", side="buy", reason="test", entry_price=100, features={},
+                                  stop_price=95, target_price=110)
+
+    assert signal.stop_price == pytest.approx(95)
+    assert signal.target_price == pytest.approx(110)
+
+def test_buy_given_only_a_stop_keeps_the_percent_target():
+    """Fill in the price the strategy left out from its percent setting"""
+    strategy = CompleteStrategy()
+
+    signal = strategy.make_signal(ticker="AAPL", side="buy", reason="test", entry_price=100, features={},
+                                  stop_price=95)
+
+    assert signal.stop_price == pytest.approx(95)
+    assert signal.target_price == pytest.approx(104)
+
+def test_buy_given_a_stop_of_zero_is_rejected():
+    """Reject a stop of 0 instead of quietly using the percent setting"""
+    strategy = CompleteStrategy()
+
+    with pytest.raises(ValueError, match="stop_price 0 isn't valid"):
+        strategy.make_signal(ticker="AAPL", side="buy", reason="test", entry_price=100, features={}, stop_price=0)
+
+@pytest.mark.parametrize("prices", [{"stop_price": 100}, {"stop_price": 101}, {"target_price": 100},
+                                    {"target_price": 99}])
+def test_buy_with_a_price_on_the_wrong_side_is_rejected(prices):
+    """Reject a buy whose stop isn't below its entry or whose target isn't above it"""
+    strategy = CompleteStrategy()
+
+    with pytest.raises(ValueError, match="Expected stop < entry < target"):
+        strategy.make_signal(ticker="AAPL", side="buy", reason="test", entry_price=100, features={}, **prices)
+
+def test_sell_ignores_a_given_stop_and_target():
+    """Leave a sell's stop and target empty even when the strategy gives them"""
+    strategy = CompleteStrategy()
+
+    signal = strategy.make_signal(ticker="AAPL", side="sell", reason="test", entry_price=100, features={},
+                                  stop_price=95, target_price=110)
+
+    assert signal.stop_price is None
+    assert signal.target_price is None
+
 def test_signal_keeps_the_entry_price_it_was_built_from():
     """Carry the strategy's entry price on the signal so risk sizes at the price the strategy decided on"""
     strategy = CompleteStrategy()

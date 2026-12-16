@@ -15,12 +15,36 @@ from data import NEW_YORK
 
 WINDOW_COUNTS = {"sma": 1, "ema": 1, "rsi": 1, "average_volume": 1, "volatility": 1, "macd": 3}
 
-def _check_window(window, name: str) -> None:
-    """Raise ValueError unless window is a whole number of 1 or more"""
+def check_window(window, name: str) -> None:
+    """Check that a window is a whole number of 1 or more
+
+    Parameters:
+        window (int): The window to check
+        name (str): What the error calls it, e.g. "fast_window"
+
+    Raises:
+        ValueError if window isn't a whole number of 1 or more
+    """
     if (not isinstance(window, int)
         or isinstance(window, bool)
         or window < 1):
         raise ValueError(f"Invalid {name} {window!r}. Expected a whole number of 1 or more")
+
+def check_number(value, name: str, above: float, below: float = math.inf) -> None:
+    """Check that a setting is a number between two limits, neither included
+
+    Parameters:
+        value (float): The setting to check
+        name (str): What the error calls it, e.g. "tolerance"
+        above (float): The value must be above this
+        below (float): The value must be below this
+
+    Raises:
+        ValueError if value isn't a number, is NaN or infinite, or isn't between the limits
+    """
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not above < value < below:
+        limit = "" if below == math.inf else f" and below {below}"
+        raise ValueError(f"Invalid {name} {value!r}. Expected a number above {above}{limit}")
 
 def _ema(values: pd.Series, window: int) -> pd.Series:
     """Return the EMA of values, NaN until window values exist"""
@@ -65,7 +89,7 @@ def candles_needed(indicator: tuple, tolerance: float) -> int:
     if len(windows) != WINDOW_COUNTS[name]:
         raise ValueError(f"{name} takes {WINDOW_COUNTS[name]} window(s), got {len(windows)}: {indicator!r}")
     for window in windows:
-        _check_window(window=window, name=f"{name} window")
+        check_window(window=window, name=f"{name} window")
     if not 0 < tolerance < 1:
         raise ValueError(f"Invalid tolerance {tolerance!r}. Expected a number between 0 and 1")
 
@@ -98,7 +122,7 @@ def calculate_sma(candles: pd.DataFrame, window: int) -> pd.Series:
     Raises:
         ValueError if window isn't a whole number of 1 or more
     """
-    _check_window(window=window, name="window")
+    check_window(window=window, name="window")
 
     sma = _sma(values=candles["close"], window=window)
     return sma
@@ -116,7 +140,7 @@ def calculate_ema(candles: pd.DataFrame, window: int) -> pd.Series:
     Raises:
         ValueError if window isn't a whole number of 1 or more
     """
-    _check_window(window=window, name="window")
+    check_window(window=window, name="window")
 
     ema = _ema(values=candles["close"], window=window)
     return ema
@@ -137,7 +161,7 @@ def calculate_rsi(candles: pd.DataFrame, window: int) -> pd.Series:
     Raises:
         ValueError if window isn't a whole number of 1 or more
     """
-    _check_window(window=window, name="window")
+    check_window(window=window, name="window")
 
     delta = candles['close'].diff()
     gain = delta.clip(lower=0)
@@ -166,9 +190,9 @@ def calculate_macd(candles: pd.DataFrame, fast_window: int, slow_window: int, si
         ValueError if any window isn't a whole number of 1 or more,
         or if fast_window isn't less than slow_window
     """
-    _check_window(window=fast_window, name="fast_window")
-    _check_window(window=slow_window, name="slow_window")
-    _check_window(window=signal_window, name="signal_window")
+    check_window(window=fast_window, name="fast_window")
+    check_window(window=slow_window, name="slow_window")
+    check_window(window=signal_window, name="signal_window")
     if fast_window >= slow_window:
         raise ValueError(f"The fast_window {fast_window!r} must be less than the slow_window {slow_window!r}")
     macd = _ema(candles["close"], fast_window) - _ema(candles["close"], slow_window)
@@ -192,7 +216,7 @@ def calculate_average_volume(candles: pd.DataFrame, window: int) -> pd.Series:
     Raises:
         ValueError if window isn't a whole number of 1 or more
     """
-    _check_window(window=window, name="window")
+    check_window(window=window, name="window")
     avg_volume = _sma(values=candles["volume"], window=window)
     return avg_volume
 
@@ -209,7 +233,7 @@ def calculate_volatility(candles: pd.DataFrame, window: int) -> pd.Series:
     Raises:
         ValueError if window isn't a whole number of 2 or more
     """
-    _check_window(window=window, name="window")
+    check_window(window=window, name="window")
     if window < 2:
         raise ValueError(f"Invalid window {window!r}. Expected a whole number of 2 or more")
 

@@ -48,12 +48,14 @@ Strategies get the whole lookback every cycle (`docs/guides/strategies.md`), so 
 | Name | What it does | Called by |
 |---|---|---|
 | `calculate_sma(candles, window)` | Simple moving average of the close (section 3a) | no strategy yet |
-| `calculate_ema(candles, window)` | Exponential moving average of the close (section 3a) | no strategy yet |
+| `calculate_ema(candles, window)` | Exponential moving average of the close (section 3a) | `strategies/momentum.py` |
 | `calculate_rsi(candles, window)` | Relative strength index, 0 to 100 (section 3a) | no strategy yet |
 | `calculate_macd(candles, fast_window, slow_window, signal_window)` | MACD line, signal line and histogram (section 3a) | no strategy yet |
-| `calculate_average_volume(candles, window)` | Average volume (section 3a) | `ml/features.py` (`relative_volume_20`) |
+| `calculate_average_volume(candles, window)` | Average volume (section 3a) | `ml/features.py` (`relative_volume_20`), `patterns/patterns.py` |
 | `calculate_volatility(candles, window)` | Historical volatility (section 3a) | `ml/features.py` (`volatility_20`) |
 | `calculate_vwap(candles)` | Volume-weighted average price of each New York day (section 3a) | no strategy yet |
+| `check_window(window, name)` | Raises `ValueError` unless a window is a whole number of 1 or more | every indicator with a window, `patterns/patterns.py` |
+| `check_number(value, name, above, below)` | Raises `ValueError` unless a setting is a number between two limits | `patterns/patterns.py`, `strategies/momentum.py` |
 | `candles_needed(indicator, tolerance)` | How many candles an indicator needs before it can be trusted (section 3b) | `strategies/base.py` (`check_settings`) |
 
 A strategy names the indicators it uses in `INDICATORS`, for example `[("ema", 9), ("rsi", 14)]` (`docs/guides/strategies.md` section 2).
@@ -245,11 +247,10 @@ Nothing. Indicators are worked out in memory every cycle. A strategy's indicator
 
 ## 7. Known limits
 
-- **No front door:** `__init__.py` exports nothing, so `ml/features.py` and `strategies/base.py` import from `indicators.indicators`, and `tests/unit/test_front_doors.py` doesn't cover the package.
+- **No front door:** `__init__.py` exports nothing, so `ml/features.py`, `patterns/patterns.py`, `strategies/base.py` and `strategies/momentum.py` import from `indicators.indicators`, and `tests/unit/test_front_doors.py` doesn't cover the package.
 - **Recalculated every cycle:** each call works through the whole lookback. Cheap at today's lookbacks; there's no update-one-candle version.
 - **Volatility is per candle and not annualized**, so values from different time frames can't be compared directly.
 - **VWAP on daily candles** is only the typical price.
-- **No candlestick patterns yet.** When they come, patterns may use indicators, never the other way round.
 
 ---
 
