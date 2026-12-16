@@ -19,6 +19,7 @@ from engine_samples import (CALENDAR, LIVE_PROFILE, Buyer, Faulty, FakeDataClien
 from fill_samples import CommitCounter, FailingConnection
 from logger import ChangeLog, api_log
 from risk_samples import add_strategy
+from strategies.momentum import Momentum
 from watchlist import Watchlist
 
 NOW = ny("2026-11-25 10:20").to_pydatetime()
@@ -76,6 +77,36 @@ def test_due_strategy_signal_becomes_a_candidate(bot_conn):
     assert (candidate.strategy, candidate.strategy_id, candidate.signal.ticker, candidate.signal.side) == \
         ("buyer", strategy_id, "AAPL", "buy")
     assert set(result.fetched) == {"buyer"}
+
+def momentum_bars(last):
+    """Return 48 Alpaca-shaped 15Min bars across three days: flat at 10, then this open, high, low, close, volume"""
+    starts = [start for day in CALENDAR.values()
+              for start in pd.date_range(day["open"], day["close"], freq="15min", inclusive="left")]
+    frame = pd.DataFrame([[10.0, 10.02, 9.98, 10.0, 1000.0]] * 47 + [last],
+                         columns=["open", "high", "low", "close", "volume"])
+    frame["timestamp"] = [start for start in starts if start <= ny("2026-11-25 10:00")][-48:]
+    frame["symbol"], frame["trade_count"], frame["vwap"] = "AAPL", 1.0, 10.0
+    return frame.set_index(["symbol", "timestamp"])
+
+def test_momentum_buys_a_breakout_through_the_engine(bot_conn):
+    """Run the real momentum strategy on fetched candles: one buy, with the stop under the pattern"""
+    client = client_with(momentum_bars([10.0, 10.35, 10.0, 10.3, 2000.0]))
+
+    result = run(bot_conn, client, [(Momentum(), add_strategy(bot_conn, name="momentum"))])
+
+    [candidate] = result.candidates
+    assert (candidate.strategy, candidate.signal.side, result.errors) == ("momentum", "buy", 0)
+    assert candidate.signal.stop_price == pytest.approx(9.98)
+    assert candidate.signal.target_price == pytest.approx(10.94)
+
+def test_momentum_sells_a_held_ticker_through_the_engine(bot_conn):
+    """Run the real momentum strategy on a held ticker whose last candle is red: one sell"""
+    strategy_id = add_strategy(bot_conn, name="momentum")
+    client = client_with(momentum_bars([10.0, 10.1, 9.8, 9.9, 1000.0]))
+
+    result = run(bot_conn, client, [(Momentum(), strategy_id)], positions={(strategy_id, "AAPL"): 5})
+
+    assert [(c.signal.ticker, c.signal.side) for c in result.candidates] == [("AAPL", "sell")]
 
 def test_strategies_on_one_time_frame_share_one_request_with_their_own_lookback(bot_conn):
     """Ask Alpaca once for two 15Min strategies, and cut each one's candles to its own lookback"""

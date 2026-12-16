@@ -12,7 +12,7 @@ import re
 
 #Local Imports
 from indicators.indicators import (
-    _check_window, calculate_sma, calculate_ema, 
+    check_window, calculate_sma, calculate_ema, 
     calculate_rsi, calculate_macd, calculate_average_volume,
     calculate_volatility, calculate_vwap,
     candles_needed)
@@ -45,23 +45,23 @@ def indicator(request):
 
 def test_check_window_accepts_positive_int():
     """Accept a whole number of 1 or more"""
-    _check_window(14, "accepted_window")
+    check_window(14, "accepted_window")
 
 @pytest.mark.parametrize("bad_window", [0, -1])
 def test_check_window_rejects_zero_and_negative(bad_window):
     """Reject a window below 1"""
     with pytest.raises(ValueError, match="window"):
-        _check_window(bad_window, "window")
+        check_window(bad_window, "window")
 
 def test_check_window_rejects_float():
     """Reject a float window"""
     with pytest.raises(ValueError, match=re.escape("Invalid window 2.5")):
-        _check_window(2.5, "window")
+        check_window(2.5, "window")
 
 def test_check_window_rejects_bool():
     """Reject a bool window, even though bool is a kind of int"""
     with pytest.raises(ValueError, match="Invalid slow_window"):
-        _check_window(True, "slow_window")
+        check_window(True, "slow_window")
 
 def test_sma_matches_hand_calculation():
     """Match hand-calculated SMA values"""

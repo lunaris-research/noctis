@@ -17,10 +17,12 @@ A guide to the Strategy base class: what a strategy declares, how `check_setting
 |---|---|
 | `strategies/__init__.py` | The front door. The rest of the bot imports only from here. |
 | `strategies/base.py` | `Strategy`: the base class and `check_settings`. |
+| `strategies/momentum.py` | `Momentum`: the example strategy (section 3e). |
 | `strategies/signals.py` | `Signal`: what a strategy returns. |
 | `strategies/registry.py` | `check_classes`, `check_strategies`, `load_strategies`, `skip_alert`: startup (section 3c) and the pre-deploy check (section 3d). |
 | `scripts/tools/predeploy_check.py` | The pre-deploy check (section 3d). |
 | `storage/strategies.py`, `storage/events.py` | Database reads and writes for startup. |
+| `patterns/patterns.py` | The chart patterns `Momentum` trades (`docs/guides/patterns.md`). |
 | `indicators/indicators.py` | `candles_needed` (`docs/guides/indicators.md`). |
 | `config/constants.py` | The settings in section 4. |
 
@@ -61,6 +63,7 @@ Other code imports only from `strategies`:
 | `check_classes(strategies, profile)` | Checks every class on its own, without the database; returns one `StrategyCheck` each | `check_strategies`; the pre-deploy check when the database is down |
 | `check_strategies(conn, strategies, profile)` | Checks every class and matches it with its `strategies` row, writing nothing (section 3c) | `load_strategies`, the pre-deploy check |
 | `load_strategies(conn, strategies, profile)` | At startup: `check_strategies`, then registers new strategies and saves the skips (section 3c) | the `STRATEGIES` job |
+| `ALL` | Every strategy class the bot runs. A class that isn't listed here never runs | `main.py`, the pre-deploy check |
 | `skip_alert(skipped)` | The one message listing every strategy skipped at startup | the `STRATEGIES` job |
 
 The rest of this section is what a strategy class declares and returns.
@@ -81,6 +84,8 @@ The rest of this section is what a strategy class declares and returns.
 | `TARGET_PERCENT_FROM_ENTRY` | no (default `0.04`) | `0.04` | target 4% above a buy's entry; above 0 |
 
 **What a strategy returns:** a `Signal` from `make_signal`, which keeps the `entry_price` it was built from (risk sizes at it; buys save it as `order_reviews.signal_price`). A `Signal` checks itself when it's made: an unknown side, an entry / stop / target that's NaN, infinite, 0 or negative, or a ticker over 10, `reason` over 256 or `strategy_version` over 20 characters raises `ValueError` (the column sizes; `TICKER_LENGTH`, `REASON_LENGTH`, `VERSION_LENGTH`). The engine catches it as that strategy's error on that ticker (one alert), never as a failed database write. A missing stop or target is allowed (sells have none); a buy without them is skipped by the pre-order review. **A sell needs no price:** one whose `entry_price` is missing, NaN, infinite, 0 or negative is kept with `entry_price = None` (one `signals.log` warning) instead of raised, so a bad last candle can never lose a sell. A sell's `reason` longer than 256 characters is cut to fit (logged); a buy's still raises.
+
+**Stop and target:** a buy gets them from the two percent settings, unless the strategy passes its own: `make_signal(..., stop_price=10.60, target_price=12.40)`. `Momentum` does, because its stop belongs under the pattern. A sell ignores both. A buy must have stop < entry < target, or `make_signal` raises `ValueError`.
 
 **Features:** `make_signal(..., features={...})` takes the values the strategy used to decide (an EMA, a pattern's levels). They're saved with the signal as `strategy.<name>` rows; numbers and True / False only, names up to 41 lowercase letters, digits and `_`. A bad one is dropped with one alert and never costs the signal. The shared features every signal gets (stop distance, time of day, ...) are built outside the strategy, in `ml/` (`docs/guides/ml.md`).
 
@@ -337,6 +342,45 @@ It never prints a budget. It doesn't check the Alpaca or Discord connection yet.
 
 ---
 
+## 3e. The momentum strategy (`strategies/momentum.py`)
+
+An example strategy: buy a rising stock when it breaks out, and leave at the first sign of weakness.
+
+| When | Rule |
+|---|---|
+| **Buy** | It holds nothing in the ticker, the last candle rose (closed above its open) and closed above its EMA 20, and that candle broke out of a bull flag or a flat top (`docs/guides/patterns.md`). The bull flag is checked first |
+| **Stop** | The pattern's low (`flag_low` or `window_low`), but never more than 10% below the entry (`MAX_STOP_PERCENT`) |
+| **Target** | Entry + 2 × (entry − stop) |
+| **Sell** | It holds the ticker and the last candle closed below its open (a **red candle**), at any time of day |
+
+It can buy all day (`TRADING_WINDOW = None`), but the pre-order check refuses a day trade's buy in the last 30 minutes before the close (`LAST_BUY_MINUTES_BEFORE_CLOSE`).
+
+The stop and target are orders at Alpaca, so the strategy doesn't watch them.
+
+**Example** (a bull flag): the breakout closes at 11.20 and the flag's low is 10.60. The risk is 0.60 per share, so the stop is 10.60 and the target is 11.20 + 2 × 0.60 = 12.40.
+
+**Example of the 10% limit** (an overnight jump): the buy is at 8.20 and the pattern's low is 4.98, from the day before. The stop is 8.20 × 0.90 = 7.38 instead, and the target is 8.20 + 2 × 0.82 = 9.84. The low itself is still saved as `window_low`.
+
+| Setting | Value | What it changes |
+|---|---|---|
+| `TIME_FRAME` | `"15Min"` | The candle size: the shortest the delayed data plan allows |
+| `LOOKBACK_WINDOW` | `48` | Enough for EMA 20; the patterns need 16 and 11 |
+| `EMA_WINDOW` | `20` | The average the close must be above |
+| `POLE_WINDOW`, `MIN_POLE_GAIN` | `10`, `0.08` | The bull flag's pole: 10 candles, rising 8% or more |
+| `FLAG_WINDOW`, `MAX_PULLBACK` | `5`, `0.5` | The flag: 5 candles, giving back half the pole at most |
+| `FLAT_TOP_WINDOW`, `FLAT_TOP_TOLERANCE`, `MIN_TOUCHES` | `10`, `0.005`, `2` | The flat top: 2 highs within 0.5% of the highest, in 10 candles |
+| `VOLUME_MULTIPLIER` | `1.5` | The breakout's volume against the average before it |
+| `MAX_STOP_PERCENT` | `0.10` | The furthest the stop may be below the entry |
+| `REWARD_TO_RISK` | `2` | How many times the risk the target is away |
+
+Each buy saves `close`, `ema_20`, `bull_flag` and `flat_top` (which ones matched), and the levels of the pattern it used. Each sell saves `open` and `close`.
+
+The sell is checked before anything else and reads only the last candle, so an indicator or a pattern that fails on a ticker can't stop it. If that candle has no open or close, the strategy raises an error and you get a critical alert, because it can't tell whether to sell.
+
+**Its startup check** (`check_settings`) also covers these settings: a mistyped one, or a lookback too short for a pattern, skips the strategy with an alert. A skipped strategy's own sells stop too (section 2).
+
+---
+
 ## 4. Settings
 
 All in `config/constants.py`:
@@ -382,6 +426,8 @@ Each signal is saved by the engine (`docs/guides/engine.md`) with the strategy's
 - **Skips are checked once, at startup:** a strategy that starts holding a position after it was skipped isn't alerted again until a restart.
 - **A class that disagrees with its row** is fixed by hand: the bot can't UPDATE `strategies`.
 - **The lookback check is a minimum:** a strategy that compares with the previous candle needs one more than its indicators (section 2).
+- **Momentum's patterns reach into the day before until the early afternoon.** On 15-minute candles a flat top fits inside one day from the candle closing at 12:15, and a bull flag from 13:30. Before that, a stock that opens far above the day before's highs, on enough volume, can therefore count as a flat top breakout on its first candle. `MAX_STOP_PERCENT` limits the loss, not the buy. Shorter candles fix it, and they need the live data plan.
+- **Momentum acts late on delayed data.** Every candle arrives 15 minutes after it closed. A buy fills after the move, and the first candle that can trigger the sell had traded entirely before the buy filled.
 - **Swing isn't enabled yet** (`ENABLED_HOLDING_TYPES`), and neither are options (`ENABLED_ASSET_CLASSES`).
 
 ---
@@ -389,5 +435,6 @@ Each signal is saved by the engine (`docs/guides/engine.md`) with the strategy's
 ## 8. Checking it
 
 - `pytest tests/unit/test_strategy_base.py tests/unit/test_strategy_signals.py tests/unit/test_indicators.py`: `check_settings`, `Signal`'s checks, `candles_needed`.
+- `pytest tests/unit/test_momentum.py tests/unit/test_patterns.py`: when momentum buys and sells, its stop and target, and the patterns behind it.
 - `pytest tests/integration/test_strategy_registry.py tests/integration/test_strategy_storage.py` (SQL Express): registering, matching and skipping at startup.
 - `pytest tests/unit/test_predeploy_check.py tests/integration/test_predeploy_rows.py` (the second needs SQL Express): the pre-deploy check's exit codes and output, and that it writes nothing.

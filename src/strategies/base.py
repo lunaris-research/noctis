@@ -159,11 +159,12 @@ class Strategy(ABC):
         closed_at = candles["timestamp"].iloc[-1] + pd.Timedelta(minutes=to_minutes(self.TIME_FRAME))
         return start <= closed_at.tz_convert(NEW_YORK).time() <= end
 
-    def make_signal(self, ticker: str, side: str, reason: str, entry_price: float, features: dict) -> Signal:
+    def make_signal(self, ticker: str, side: str, reason: str, entry_price: float, features: dict,
+                    stop_price: float | None = None, target_price: float | None = None) -> Signal:
         """Build a Signal from this strategy's settings
 
-        Buys get a stop and target from STOP_PERCENT_FROM_ENTRY and TARGET_PERCENT_FROM_ENTRY.
-        Sells close a position, so they get neither.
+        A buy given no stop or target gets it from STOP_PERCENT_FROM_ENTRY or TARGET_PERCENT_FROM_ENTRY.
+        Sells close a position, so they get neither, even when given.
 
         Parameters:
             ticker (str): The stock symbol
@@ -171,21 +172,29 @@ class Strategy(ABC):
             reason (str): Why the strategy fired
             entry_price (float | None): The price the signal is based on; a sell needs none
             features (dict): Inputs known at decision time
+            stop_price (float | None): A buy's stop, e.g. a pattern's low; None uses the percent setting
+            target_price (float | None): A buy's target; None uses the percent setting
 
         Returns:
             A Signal
 
         Raises:
-            ValueError if side isn't "buy" or "sell"
+            ValueError if side isn't "buy" or "sell", or a buy's entry isn't between its stop and its target
         """
         if side == "buy":
-            stop_price = entry_price * (1 - self.STOP_PERCENT_FROM_ENTRY)
-            target_price = entry_price * (1 + self.TARGET_PERCENT_FROM_ENTRY)
+            if stop_price is None:
+                stop_price = entry_price * (1 - self.STOP_PERCENT_FROM_ENTRY)
+            if target_price is None:
+                target_price = entry_price * (1 + self.TARGET_PERCENT_FROM_ENTRY)
         elif side == "sell":
             stop_price = None
             target_price = None
         else:
             raise ValueError(f"Unknown side {side!r}. Expected 'buy' or 'sell'")
-        return Signal(side=side, time_frame=self.TIME_FRAME, holding_type=self.DEFAULT_HOLDING_TYPE,
-                      entry_price=entry_price, stop_price=stop_price, target_price=target_price, reason=reason,
-                      strategy_version=self.VERSION, ticker=ticker, features=features)
+        signal = Signal(side=side, time_frame=self.TIME_FRAME, holding_type=self.DEFAULT_HOLDING_TYPE,
+                        entry_price=entry_price, stop_price=stop_price, target_price=target_price, reason=reason,
+                        strategy_version=self.VERSION, ticker=ticker, features=features)
+        if side == "buy" and not stop_price < entry_price < target_price:
+            raise ValueError(f"{ticker} buy has stop {stop_price}, entry {entry_price} and target {target_price}. "
+                             "Expected stop < entry < target")
+        return signal
