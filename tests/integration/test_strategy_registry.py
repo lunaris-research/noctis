@@ -8,7 +8,7 @@ from datetime import date, datetime
 
 #Local Imports
 from strategies.base import Strategy
-from strategies.registry import load_strategies, skip_alert
+from strategies.registry import check_strategies, load_strategies, skip_alert
 from storage.orders import insert_order
 from storage.strategies import get_strategy_rows, register_strategy
 from storage.watchlist import get_or_create_ticker
@@ -42,8 +42,34 @@ class CrashingCheckStrategy(RsiStrategy):
     def check_settings(self, profile):
         raise KeyError("lookback")
 
+class SilentRefusalStrategy(RsiStrategy):
+    """Fake strategy whose check_settings refuses without a message"""
+
+    def check_settings(self, profile):
+        raise ValueError
+
+class NamelessStrategy(RsiStrategy):
+    """Fake strategy with no NAME"""
+    NAME = None
+
 class CopiedNameStrategy(RsiStrategy):
     """Fake strategy that reuses RsiStrategy's NAME"""
+
+class LongNameStrategy(RsiStrategy):
+    """Fake strategy whose NAME is longer than its column"""
+    NAME = "r" * 51
+
+class LongestNameStrategy(RsiStrategy):
+    """Fake strategy whose NAME just fits its column"""
+    NAME = "r" * 50
+
+class ListNameStrategy(RsiStrategy):
+    """Fake strategy whose NAME is a list"""
+    NAME = ["rsi_test"]
+
+class CapitalNameStrategy(RsiStrategy):
+    """Fake strategy whose NAME is RsiStrategy's in capitals"""
+    NAME = "RSI_TEST"
 
 def as_admin(conn, sql, params=()):
     """Run one statement as the admin (the bot has no UPDATE on strategies), then switch back"""
@@ -286,3 +312,124 @@ def test_strategy_whose_check_raises_a_bug_is_skipped_and_the_others_load(bot_co
     assert list(runnable) == ["rsi_test"]
     assert [(skip["name"], skip["reason"]) for skip in skipped] == [
         ("crashing_test", "check_settings raised KeyError: 'lookback'")]
+
+def test_name_too_long_for_its_column_skips_only_that_strategy(bot_conn):
+    """Skip a strategy whose NAME doesn't fit the strategies table and load the others"""
+    runnable, skipped = load_strategies(bot_conn, [LongNameStrategy(), RsiStrategy()], DELAYED_PROFILE)
+
+    assert list(runnable) == ["rsi_test"]
+    assert [skip["name"] for skip in skipped] == [LongNameStrategy.NAME]
+
+def test_name_that_is_not_text_skips_only_that_strategy(bot_conn):
+    """Skip a strategy whose NAME is a list, under its class name, and load the others"""
+    runnable, skipped = load_strategies(bot_conn, [ListNameStrategy(), RsiStrategy()], DELAYED_PROFILE)
+
+    assert list(runnable) == ["rsi_test"]
+    assert [skip["name"] for skip in skipped] == ["ListNameStrategy"]
+
+def test_name_in_other_capitals_than_its_row_is_not_runnable(bot_conn):
+    """Skip a class whose NAME differs from its row only in capitals: the cycle could never find it"""
+    load_strategies(bot_conn, [RsiStrategy()], DELAYED_PROFILE)
+
+    runnable, skipped = load_strategies(bot_conn, [CapitalNameStrategy()], DELAYED_PROFILE)
+
+    assert runnable == {}
+    assert [skip["name"] for skip in skipped] == ["RSI_TEST"]
+    assert "NAME 'RSI_TEST' is invalid" in skipped[0]["reason"]
+
+def test_longest_allowed_name_fits_its_column(bot_conn):
+    """Register a strategy whose NAME is as long as check_settings allows"""
+    runnable, skipped = load_strategies(bot_conn, [LongestNameStrategy()], DELAYED_PROFILE)
+
+    assert list(runnable) == [LongestNameStrategy.NAME] and skipped == []
+    assert LongestNameStrategy.NAME in get_strategy_rows(bot_conn)
+
+def test_row_in_other_capitals_is_one_skip_naming_both(bot_conn):
+    """Skip a class whose row was made by hand in capitals once, saying how each spells the name"""
+    register_strategy(bot_conn, "RSI_TEST", "15Min", "day")
+
+    runnable, skipped = load_strategies(bot_conn, [RsiStrategy()], DELAYED_PROFILE)
+
+    assert runnable == {}
+    assert [(skip["name"], skip["reason"]) for skip in skipped] == [
+        ("rsi_test", "NAME is 'rsi_test' in the class but 'RSI_TEST' in the strategies table")]
+
+def test_class_in_other_capitals_counts_its_rows_positions(bot_conn):
+    """Count the open positions of the row a class in other capitals belongs to, so its skip is alerted as critical"""
+    register_strategy(bot_conn, "rsi_test", "15Min", "day")
+    held_position(bot_conn, get_strategy_rows(bot_conn)["rsi_test"]["strategy_id"])
+
+    _, skipped = load_strategies(bot_conn, [CapitalNameStrategy()], DELAYED_PROFILE)
+
+    assert [(skip["name"], skip["open_positions"]) for skip in skipped] == [("RSI_TEST", 1)]
+
+MIXED_STRATEGIES = [RsiStrategy, EmaStrategy, BrokenStrategy, CrashingCheckStrategy, LongNameStrategy]
+
+def mixed_rows(conn):
+    """Save a row that disagrees with RsiStrategy and holds a position, and a shadow row with no class"""
+    register_strategy(conn, "rsi_test", "30Min", "day")
+    register_strategy(conn, "deleted_test", "15Min", "day")
+    held_position(conn, get_strategy_rows(conn)["rsi_test"]["strategy_id"])
+
+def test_check_strategies_writes_nothing(bot_conn):
+    """Leave the strategies and bot_events tables as they were, whatever the check finds"""
+    mixed_rows(bot_conn)
+    before = get_strategy_rows(bot_conn)
+
+    check_strategies(bot_conn, [strategy() for strategy in MIXED_STRATEGIES], DELAYED_PROFILE)
+
+    assert get_strategy_rows(bot_conn) == before
+    assert skip_events(bot_conn) == []
+
+def test_startup_skips_exactly_what_check_strategies_finds(bot_conn):
+    """Find the same skips and the same runnable strategies before a deploy as startup does"""
+    mixed_rows(bot_conn)
+    strategies = [strategy() for strategy in MIXED_STRATEGIES]
+
+    checks = check_strategies(bot_conn, strategies, DELAYED_PROFILE)
+    runnable, skipped = load_strategies(bot_conn, strategies, DELAYED_PROFILE)
+
+    assert [check.name for check in checks if check.can_run] == list(runnable) == ["ema_test"]
+    assert [(check.name, check.reason, check.open_positions, check.working_buys)
+            for check in checks if not check.can_run] == [
+        (skip["name"], skip["reason"], skip["open_positions"], skip["working_buys"]) for skip in skipped]
+    assert [skip["name"] for skip in skipped] == ["rsi_test", "broken_test", "crashing_test", "r" * 51, "deleted_test"]
+
+def test_check_strategies_says_which_strategies_are_new(bot_conn):
+    """Mark a strategy with no row as new, and one with a row with its mode"""
+    register_strategy(bot_conn, "rsi_test", "15Min", "day")
+
+    checks = check_strategies(bot_conn, [RsiStrategy(), EmaStrategy()], DELAYED_PROFILE)
+
+    assert [(check.name, check.is_new, check.mode) for check in checks] == [
+        ("rsi_test", False, "shadow"), ("ema_test", True, None)]
+
+def test_refusal_without_a_message_still_skips_a_strategy_with_a_row(bot_conn):
+    """Skip a strategy whose check_settings raises an empty ValueError, even when its row matches"""
+    register_strategy(bot_conn, "rsi_test", "15Min", "day")
+
+    runnable, skipped = load_strategies(bot_conn, [SilentRefusalStrategy()], DELAYED_PROFILE)
+
+    assert runnable == {}
+    assert [(skip["name"], skip["reason"]) for skip in skipped] == [
+        ("rsi_test", "check_settings raised ValueError with no message")]
+
+def test_broken_copy_never_takes_a_running_strategys_positions(bot_conn):
+    """Count no positions for a broken copy in capitals: they belong to the strategy that runs and sells them"""
+    register_strategy(bot_conn, "rsi_test", "15Min", "day")
+    held_position(bot_conn, get_strategy_rows(bot_conn)["rsi_test"]["strategy_id"])
+
+    runnable, skipped = load_strategies(bot_conn, [CapitalNameStrategy(), RsiStrategy()], DELAYED_PROFILE)
+
+    assert list(runnable) == ["rsi_test"]
+    assert [(skip["name"], skip["open_positions"]) for skip in skipped] == [("RSI_TEST", 0)]
+    assert skip_events(bot_conn)[0].strategy_id is None
+
+def test_class_without_a_name_is_never_matched_by_its_class_name(bot_conn):
+    """Report a nameless class and the row spelled like its class name as two problems, not as a pair"""
+    register_strategy(bot_conn, "namelessstrategy", "15Min", "day")
+
+    _, skipped = load_strategies(bot_conn, [NamelessStrategy()], DELAYED_PROFILE)
+
+    assert [skip["name"] for skip in skipped] == ["NamelessStrategy", "namelessstrategy"]
+    assert skip_events(bot_conn)[0].strategy_id is None

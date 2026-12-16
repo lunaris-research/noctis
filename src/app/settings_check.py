@@ -7,11 +7,11 @@ Check the app-wide settings once at startup: a bad one falls back to a safe valu
 from dataclasses import dataclass, field
 from datetime import datetime, time
 import math
-import re
 
 #Local Imports
 from config import constants
 from config.constants import MARKET_DATA_PROFILES, ORDERS_PROBE_MAX_SECONDS
+from config.settings import VERSION_FORMAT
 from engine.ordering import BUY_ORDERS
 from logger import health_log
 from ml import ENTRY_MODELS, PassAll
@@ -26,7 +26,6 @@ FALLBACKS = {"BUY_ORDER": BUY_ORDERS[0], "STRATEGY_PRIORITY": (), "MARKET_DATA_P
              "SUMMARY_LATEST_TIME": "18:00", "SCREEN_RUN_MINUTES": (0, 15), "SCREEN_RETRY_MINUTES": 15,
              "SCREENER_MAX_SECONDS": 30, "SCREENER_VERSION": "1.0.0"}
 DATA_MAX_CALLS_FALLBACK = constants.MAX_CALLS
-VERSION_FORMAT = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+")
 MINUTES_PER_DAY = 24 * 60
 DIGEST_MIN_MINUTES = 5
 TIME_FORMAT = "%H:%M"

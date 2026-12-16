@@ -6,20 +6,31 @@ Define the Strategy base class every strategy inherits from
 #Standard Library
 from abc import ABC, abstractmethod
 from datetime import time
+import math
+import re
 
 #Third Party Libraries
 import pandas as pd
 
 #Local Imports
-from strategies.signals import Signal
+from strategies.signals import VERSION_LENGTH, Signal
 from data import NEW_YORK, TIME_FRAMES, is_allowed, kind, to_minutes
 from config.constants import (ENABLED_ASSET_CLASSES, ENABLED_HOLDING_TYPES, MARKET_OPEN_TIME, MARKET_CLOSE_TIME,
                               SEED_TOLERANCE)
+from config.settings import VERSION_FORMAT
 from indicators.indicators import candles_needed
 
 REQUIRED_SETTINGS = ["NAME", "TIME_FRAME", "DEFAULT_HOLDING_TYPE", "LOOKBACK_WINDOW", "VERSION"]
+NAME_LENGTH = 50
+"""The size of strategies.strategy"""
+NAME_FORMAT = re.compile(rf"[a-z0-9_]{{1,{NAME_LENGTH}}}")
+"""The database sees RSI_TEST, rsi_test and "rsi_test " as one name, so only one spelling is allowed"""
 market_open = time.fromisoformat(MARKET_OPEN_TIME)
 market_close = time.fromisoformat(MARKET_CLOSE_TIME)
+
+def _is_number(value) -> bool:
+    """Return True for a finite int or float that isn't a bool"""
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
 
 class Strategy(ABC):
     """Parent of every strategy"""
@@ -70,6 +81,20 @@ class Strategy(ABC):
                 missing.append(setting)
         if missing:
             raise ValueError(f"{type(self).__name__} is missing required settings: {', '.join(missing)}")
+
+        if not isinstance(self.NAME, str) or NAME_FORMAT.fullmatch(self.NAME) is None:
+            problems.append(f"NAME {self.NAME!r} is invalid. Expected 1 to {NAME_LENGTH} lowercase letters, digits and _")
+        if (not isinstance(self.VERSION, str)
+                or len(self.VERSION) > VERSION_LENGTH
+                or VERSION_FORMAT.fullmatch(self.VERSION) is None):
+            problems.append(f"VERSION {self.VERSION!r} is invalid. Expected three parts like '1.0.0', "
+                            f"{VERSION_LENGTH} characters at most")
+        if not _is_number(self.STOP_PERCENT_FROM_ENTRY) or not 0 < self.STOP_PERCENT_FROM_ENTRY < 1:
+            problems.append(f"STOP_PERCENT_FROM_ENTRY {self.STOP_PERCENT_FROM_ENTRY!r} is invalid. "
+                            "Expected a number above 0 and below 1 (0.02 is 2%)")
+        if not _is_number(self.TARGET_PERCENT_FROM_ENTRY) or self.TARGET_PERCENT_FROM_ENTRY <= 0:
+            problems.append(f"TARGET_PERCENT_FROM_ENTRY {self.TARGET_PERCENT_FROM_ENTRY!r} is invalid. "
+                            "Expected a number above 0 (0.04 is 4%)")
 
         for indicator in self.INDICATORS:
             if not isinstance(indicator, tuple):
