@@ -21,6 +21,7 @@ EXITS_REVIEWED = {"check_rate_limiter.py": "exits 1 when no call shows a remaini
                   "paper_audit_check.py": "exits with its part's code, 1 when a check fails",
                   "paper_cycle_check.py": "exits 1 when a check fails",
                   "paper_helpers.py": "shared helpers, not a check",
+                  "predeploy_check.py": "exits 1 on a problem, 3 when not fully checked, 78 when refused",
                   "risk_snapshot_check.py": "only prints; it fails by raising",
                   "screener_check.py": "exits 1 when the screen finds nothing",
                   "set_secrets.py": "never scheduled"}

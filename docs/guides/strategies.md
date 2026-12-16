@@ -18,7 +18,8 @@ A guide to the Strategy base class: what a strategy declares, how `check_setting
 | `strategies/__init__.py` | The front door. The rest of the bot imports only from here. |
 | `strategies/base.py` | `Strategy`: the base class and `check_settings`. |
 | `strategies/signals.py` | `Signal`: what a strategy returns. |
-| `strategies/registry.py` | `load_strategies`, `skip_alert`: startup (section 3c). |
+| `strategies/registry.py` | `check_classes`, `check_strategies`, `load_strategies`, `skip_alert`: startup (section 3c) and the pre-deploy check (section 3d). |
+| `scripts/tools/predeploy_check.py` | The pre-deploy check (section 3d). |
 | `storage/strategies.py`, `storage/events.py` | Database reads and writes for startup. |
 | `indicators/indicators.py` | `candles_needed` (`docs/guides/indicators.md`). |
 | `config/constants.py` | The settings in section 4. |
@@ -57,7 +58,9 @@ Other code imports only from `strategies`:
 |---|---|---|
 | `Strategy` | The base class every strategy extends: its settings, `check_settings`, `make_signal`, and the `generate_signal` it must write | each strategy |
 | `Signal` | What `generate_signal` returns; checks itself when it's made | the engine, `ml`, `risk` |
-| `load_strategies(conn, strategies, profile)` | At startup: checks every strategy and matches it with its `strategies` row (section 3c) | the `STRATEGIES` job |
+| `check_classes(strategies, profile)` | Checks every class on its own, without the database; returns one `StrategyCheck` each | `check_strategies`; the pre-deploy check when the database is down |
+| `check_strategies(conn, strategies, profile)` | Checks every class and matches it with its `strategies` row, writing nothing (section 3c) | `load_strategies`, the pre-deploy check |
+| `load_strategies(conn, strategies, profile)` | At startup: `check_strategies`, then registers new strategies and saves the skips (section 3c) | the `STRATEGIES` job |
 | `skip_alert(skipped)` | The one message listing every strategy skipped at startup | the `STRATEGIES` job |
 
 The rest of this section is what a strategy class declares and returns.
@@ -66,16 +69,16 @@ The rest of this section is what a strategy class declares and returns.
 
 | setting | required | example | meaning |
 |---|---|---|---|
-| `NAME` | yes | `"rsi_reversal"` | unique name; matches the `strategies.strategy` column |
+| `NAME` | yes | `"rsi_reversal"` | unique name; matches the `strategies.strategy` column. 1 to 50 lowercase letters, digits and `_` |
 | `TIME_FRAME` | yes | `"15Min"` | candle size, a key in `TIME_FRAMES` |
 | `DEFAULT_HOLDING_TYPE` | yes | `"day"` | `"day"` or `"swing"`; must be in `ENABLED_HOLDING_TYPES` |
 | `LOOKBACK_WINDOW` | yes | `65` | how many closed candles the strategy gets each cycle |
-| `VERSION` | yes | `"1.0.0"` | bump it whenever a setting or rule changes (which part: below) |
+| `VERSION` | yes | `"1.0.0"` | three parts, 20 characters at most; bump it whenever a setting or rule changes (which part: below) |
 | `INDICATORS` | no (default `()`) | `[("ema", 9), ("rsi", 14)]` | every indicator the strategy uses, with its windows |
 | `TRADING_WINDOW` | no (default `None`) | `(time(9, 45), time(11, 30))` | New York hours when the strategy may **buy** |
 | `ASSET_CLASS` | no (default `"stock"`) | `"stock"` | what it trades; must be in `ENABLED_ASSET_CLASSES` (`["stock"]` until options are supported) |
-| `STOP_PERCENT_FROM_ENTRY` | no (default `0.02`) | `0.02` | stop 2% below a buy's entry |
-| `TARGET_PERCENT_FROM_ENTRY` | no (default `0.04`) | `0.04` | target 4% above a buy's entry |
+| `STOP_PERCENT_FROM_ENTRY` | no (default `0.02`) | `0.02` | stop 2% below a buy's entry; above 0 and below 1 |
+| `TARGET_PERCENT_FROM_ENTRY` | no (default `0.04`) | `0.04` | target 4% above a buy's entry; above 0 |
 
 **What a strategy returns:** a `Signal` from `make_signal`, which keeps the `entry_price` it was built from (risk sizes at it; buys save it as `order_reviews.signal_price`). A `Signal` checks itself when it's made: an unknown side, an entry / stop / target that's NaN, infinite, 0 or negative, or a ticker over 10, `reason` over 256 or `strategy_version` over 20 characters raises `ValueError` (the column sizes; `TICKER_LENGTH`, `REASON_LENGTH`, `VERSION_LENGTH`). The engine catches it as that strategy's error on that ticker (one alert), never as a failed database write. A missing stop or target is allowed (sells have none); a buy without them is skipped by the pre-order review. **A sell needs no price:** one whose `entry_price` is missing, NaN, infinite, 0 or negative is kept with `entry_price = None` (one `signals.log` warning) instead of raised, so a bad last candle can never lose a sell. A sell's `reason` longer than 256 characters is cut to fit (logged); a buy's still raises.
 
@@ -116,6 +119,7 @@ class RsiReversal(Strategy):
 - **`TRADING_WINDOW` is New York time** and limits buys only. Sells can happen any time, so a position is never stuck.
 - **Bump `VERSION`** when any setting changes. Signals store it, so results can be traced to the exact settings. Which part (`docs/code_style.md`, "Versions"): **major** when the signals mean something else (a rule, an indicator, a stop or target formula); **minor** when only something is added that leaves every earlier signal the same (a new strategy feature in `features`); **patch** for a bug fix (a signal its own rules shouldn't have made). A changed number (a window, a threshold) changes which signals fire, so it's a major.
 - **A failed check skips only that strategy.** The bot keeps running the others.
+- **A skipped strategy stops selling too.** Even a mistake in a setting only buys use (the stop or target percent) keeps the whole strategy off until it's fixed and the bot restarted, so its own sell signals don't run. Its stop and target orders at Alpaca and the end-of-day close still do, and the alert is critical when it holds a position. Run the pre-deploy check (section 3d) after every change to a strategy.
 
 ---
 
@@ -145,6 +149,9 @@ Messy has invalid settings: INDICATORS entry ('vwap',) is invalid: Unknown indic
 
 | check | fails when | why |
 |---|---|---|
+| name | `NAME` isn't 1 to 50 lowercase letters, digits and `_` | a longer one doesn't fit its column; the database treats `RSI_TEST` and `rsi_test` as one name but Python doesn't, so the cycle would never find the strategy |
+| version | `VERSION` isn't three parts like `1.0.0`, or is over 20 characters | a longer one would make every signal fail, sells included |
+| stop and target | the stop percent isn't above 0 and below 1, or the target percent isn't above 0 | typing `2` for 2% would put the stop below 0, so every buy would fail |
 | indicators | an entry isn't a tuple, or `candles_needed` rejects it | catches typos like a missing outer `[ ]` |
 | lookback | `LOOKBACK_WINDOW` isn't a whole number ≥ 1, or is smaller than the largest indicator need | otherwise indicators are still warming up when the strategy reads them |
 | trading window shape | not exactly two `time` objects | strings like `"09:45"` can't be compared with times |
@@ -212,6 +219,8 @@ The logic is in `strategies/registry.py`; the database reads and writes in `stor
 
 ### What `load_strategies(conn, strategies, profile)` does
 
+`check_strategies` makes every decision below and writes nothing; `load_strategies` then registers the new strategies and saves the skips. The pre-deploy check (section 3d) calls the same `check_strategies`, so the two can't disagree.
+
 ```
  for each strategy class instance:
    check_settings(profile)  ── fails ──────────────────────────► skip
@@ -220,7 +229,7 @@ The logic is in `strategies/registry.py`; the database reads and writes in `stor
         │ no
    has a strategies row?
         ├── no  → register_strategy (shadow, budget = 0) ──────► runnable
-        └── yes → compare TIME_FRAME / DEFAULT_HOLDING_TYPE
+        └── yes → compare NAME's spelling / TIME_FRAME / DEFAULT_HOLDING_TYPE
                      ├── same      ────────────────────────────► runnable
                      └── different ────────────────────────────► skip
 
@@ -262,7 +271,7 @@ Fix the strategy class or its strategies row, then restart.
 |---|---|---|
 | `check_settings` failed | `TIME_FRAME '5Min' is shorter than ...` | fix the class (it never got a row, so its event has no `strategy_id`) |
 | `check_settings` raised a bug | `check_settings raised KeyError: 'lookback'` | fix the strategy's code (it's skipped and its traceback is in `health.log`; the others run) |
-| class and row disagree | `TIME_FRAME is '15Min' in the class but '30Min' in the strategies table` | the bot can't UPDATE `strategies`: change the row by hand if the class is right, or fix the class |
+| class and row disagree | `TIME_FRAME is '15Min' in the class but '30Min' in the strategies table` | the bot can't UPDATE `strategies`: change the row by hand if the class is right, or fix the class. A row made by hand in other capitals (`RSI_TEST` for `rsi_test`) counts as a disagreement too. A broken class never takes a row spelled exactly like another class's `NAME`, so a healthy strategy's positions are never reported as stuck |
 | two classes share a `NAME` | `NAME 'rsi_test' is used by more than one strategy class` | rename one (both are skipped, so they can never share a budget or mix their signals) |
 | a row with no class | `is in shadow mode in the strategies table but no strategy class has this name` | set the row's `mode = 'off'` (e.g. you deleted the strategy's code); an off one is skipped only while it still holds a position or has a buy working |
 
@@ -289,6 +298,42 @@ A new strategy starts in `shadow`. Once its shadow results convince you, set it 
 ```sql
 UPDATE strategies SET mode = 'live', budget = 5000 WHERE strategy = 'rsi_reversal';
 ```
+
+---
+
+## 3d. The pre-deploy check (`scripts/tools/predeploy_check.py`)
+
+Startup finds a broken strategy only after it's deployed. This script finds it before. It runs the same checks, prints the result and changes nothing.
+
+| Command | When |
+|---|---|
+| `python scripts/tools/predeploy_check.py --env dev` | On your computer, before deploying |
+| `python scripts/tools/predeploy_check.py --env prod` | On the server, before the bot starts (the prod password is only there) |
+
+It checks the app settings first (`check_app_settings`), because the market data plan decides which time frames are allowed, then that every secret the bot and the fill stream need is set (never showing one), then every strategy:
+
+```
+Pre-deploy check: dev (paper)
+
+Settings and secrets
+OK       data plan delayed
+
+Strategies
+OK       rsi_reversal  15Min  live
+OK       ema_cross  15Min  new: will be registered in shadow mode
+PROBLEM  gap_fill  15Min  shadow: TIME_FRAME is '15Min' in the class but '30Min' in the strategies table
+
+Result: fix the problems above before deploying
+```
+
+| Exit code | Meaning |
+|---|---|
+| `0` | Everything was checked and passed |
+| `1` | A bad setting, a missing secret, a strategy startup would skip, or a database that refuses a read (a missing grant or table: no strategy would load) |
+| `3` | No problem found, but not everything could be checked: the database didn't answer (the settings and classes still are; a class that passes shows `CLASS OK`), `strategies.ALL` is empty, or the check itself broke (`logs/health.log` has the details) |
+| `78` | The environment didn't load, so nothing was checked |
+
+It never prints a budget. It doesn't check the Alpaca or Discord connection yet.
 
 ---
 
@@ -345,3 +390,4 @@ Each signal is saved by the engine (`docs/guides/engine.md`) with the strategy's
 
 - `pytest tests/unit/test_strategy_base.py tests/unit/test_strategy_signals.py tests/unit/test_indicators.py`: `check_settings`, `Signal`'s checks, `candles_needed`.
 - `pytest tests/integration/test_strategy_registry.py tests/integration/test_strategy_storage.py` (SQL Express): registering, matching and skipping at startup.
+- `pytest tests/unit/test_predeploy_check.py tests/integration/test_predeploy_rows.py` (the second needs SQL Express): the pre-deploy check's exit codes and output, and that it writes nothing.

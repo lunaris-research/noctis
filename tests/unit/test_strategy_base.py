@@ -185,6 +185,60 @@ def test_unknown_side_raises_value_error():
     with pytest.raises(ValueError, match="Unknown side 'bleh'"):
         strategy.make_signal(ticker="AAPL", side="bleh", reason="test", entry_price=100, features={})
 
+def strategy_with(**settings) -> Strategy:
+    """Return a complete strategy with these settings changed"""
+    return type("ChangedStrategy", (CompleteStrategy,), settings)()
+
+@pytest.mark.parametrize("name", ["Rsi_Test", "rsi test", "rsi-test", "rsi_test\n", "", "r" * 51, 7, ["rsi_test"]])
+def test_name_the_database_cannot_match_fails_check_settings(name):
+    """Reject a NAME that isn't 1 to 50 lowercase letters, digits and _, the size and spelling of its row"""
+    strategy = strategy_with(NAME=name)
+
+    with pytest.raises(ValueError, match="NAME .* is invalid"):
+        strategy.check_settings(DELAYED_PROFILE)
+
+def test_longest_name_passes_check_settings():
+    """Accept a NAME of exactly 50 characters"""
+    strategy = strategy_with(NAME="rsi_14_" + "r" * 43)
+
+    strategy.check_settings(DELAYED_PROFILE)
+
+@pytest.mark.parametrize("version", ["1.0", "1.0.0.0", "v1.0.0", "1.0.x", "", "1.0.00000000000000000", 1.0])
+def test_version_without_three_parts_or_too_long_fails_check_settings(version):
+    """Reject a VERSION that isn't three parts or is over 20 characters, which would fail every signal, sells too"""
+    strategy = strategy_with(VERSION=version)
+
+    with pytest.raises(ValueError, match="VERSION .* is invalid"):
+        strategy.check_settings(DELAYED_PROFILE)
+
+def test_longest_version_passes_check_settings():
+    """Accept a VERSION of exactly 20 characters"""
+    strategy = strategy_with(VERSION="1.0.0000000000000000")
+
+    strategy.check_settings(DELAYED_PROFILE)
+
+@pytest.mark.parametrize("percent", [0, 1, 2, -0.02, float("nan"), "0.02", True, None])
+def test_stop_percent_outside_0_to_1_fails_check_settings(percent):
+    """Reject a stop percent that would put the stop at or below 0, or at or above the entry"""
+    strategy = strategy_with(STOP_PERCENT_FROM_ENTRY=percent)
+
+    with pytest.raises(ValueError, match="STOP_PERCENT_FROM_ENTRY .* is invalid"):
+        strategy.check_settings(DELAYED_PROFILE)
+
+@pytest.mark.parametrize("percent", [0, -0.04, float("nan"), float("inf"), "0.04", True, None])
+def test_target_percent_not_above_0_fails_check_settings(percent):
+    """Reject a target percent that would put the target at or below the entry, or isn't a number"""
+    strategy = strategy_with(TARGET_PERCENT_FROM_ENTRY=percent)
+
+    with pytest.raises(ValueError, match="TARGET_PERCENT_FROM_ENTRY .* is invalid"):
+        strategy.check_settings(DELAYED_PROFILE)
+
+def test_target_percent_above_1_passes_check_settings():
+    """Accept a target more than double the entry: only the stop has an upper limit"""
+    strategy = strategy_with(TARGET_PERCENT_FROM_ENTRY=1.5)
+
+    strategy.check_settings(DELAYED_PROFILE)
+
 def test_unknown_time_frame_fails_check_settings():
     """Reject an unkown TIME_FRAME value at check_settings()"""
     strategy = WrongTimeFrameStrategy()
