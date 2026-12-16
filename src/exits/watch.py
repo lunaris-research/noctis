@@ -32,6 +32,8 @@ class ExitWatch:
     def __init__(self):
         self.closing = {}
         self.failing_closes = set()
+        self.unsaved_cancels = set()
+        """Positions whose cancels started and aren't all saved yet, so their orders' rows may not match Alpaca"""
         self._sent = set()
 
     def start(self, position_id: int, exit_reason: str, now: datetime, signal_id: int | None = None):
@@ -93,6 +95,7 @@ class ExitWatch:
         """
         self.closing.pop(position_id, None)
         self.failing_closes.discard(position_id)
+        self.unsaved_cancels.discard(position_id)
 
     def close_failed(self, position_id: int) -> bool:
         """Record that a position's close failed (a bug or a database error); return True when it starts failing

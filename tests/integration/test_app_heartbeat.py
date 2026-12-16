@@ -42,8 +42,8 @@ def test_tick_without_a_cycle_saves_a_heartbeat_with_no_cycle_values(bot_conn):
                                                                  (None, None, None, 0)]
 
 def write_alerts(notes: Notes) -> list:
-    """Every critical message about failing saves"""
-    return [message for message in criticals(notes) if "saves" in message]
+    """Every critical message about failing saves, or saved orders that may not match Alpaca"""
+    return [message for message in criticals(notes) if "saves" in message or "order_answers" in message]
 
 def test_failing_save_is_alerted_once_and_its_recovery_once(bot_conn):
     """Alert critical when a save starts failing, stay quiet while it keeps failing, and alert when it works again"""
@@ -69,17 +69,21 @@ def test_each_failing_save_is_alerted_on_its_own(bot_conn):
                                    "Buys blocked: `orders` saves are failing; exits still run.",
                                    "`signals` saves work again; they no longer block buys."]
 
-def test_failing_order_answer_save_says_what_clears_it(bot_conn):
-    """Say Alpaca may hold an unsaved order, only a full order save clears it, and check Alpaca before a restart"""
+def test_orders_that_may_not_match_alpaca_say_what_clears_them(bot_conn):
+    """Say why buys stop, that the bot repairs it itself and what a restart forgets; then say once that it matches"""
     notes, state = Notes(), bot_state()
-    run = services(bot_conn, notes=notes, cycle=CycleRecorder(failed_writes=[{"order_answers"}]))
+    run = services(bot_conn, notes=notes, cycle=CycleRecorder(failed_writes=[{"order_answers"}, set()]))
 
     tick(state, run, at("10:00"))
+    tick(state, run, at("10:01"))
 
-    assert write_alerts(notes) == ["Buys blocked: `order_answers` saves are failing; exits still run. Alpaca may "
-                                   "hold an order the database doesn't show in full; buys stay blocked until an "
-                                   "order saves in full. Check Alpaca before restarting: a restart clears this but "
-                                   "forgets a close in progress."]
+    assert write_alerts(notes) == ["Buys blocked: the saved orders may not match Alpaca (`order_answers`); exits "
+                                   "still run. The bot copies them from Alpaca every cycle, and buys stay blocked "
+                                   "until they match, or until the position closes when Alpaca has no stop or "
+                                   "target for it. Check Alpaca before restarting: a restart forgets a close in "
+                                   "progress.",
+                                   "No saved order is in doubt any more (`order_answers`); they no longer block "
+                                   "buys."]
 
 def test_failing_save_is_alerted_even_when_the_heartbeat_cant_be_saved(bot_conn):
     """Alert a failing save although the heartbeat itself fails (the database may be the problem)"""

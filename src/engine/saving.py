@@ -22,10 +22,8 @@ ORDER_WRITE = "orders"
 """The failed_writes name of an order row the bot couldn't save while the database still matched Alpaca (no order
 sent; any cancels already saved)"""
 ANSWER_WRITE = "order_answers"
-"""The failed_writes name of what Alpaca answered that couldn't be saved after something was done there; only a full
-order save or a restart clears it, never the orders probe"""
-ORDER_SAVES = (ORDER_WRITE, ANSWER_WRITE)
-"""Both order save names: an order saved in full clears them"""
+"""The failed_writes name of orders whose saved record may not match Alpaca (an answer, legs or cancels not saved);
+the cycle adds and clears it from the database after settling, never a later order's save or the orders probe"""
 
 class FailedWrites(set):
     """The names of the bot's own saves that are failing; a name added this cycle isn't cleared until the next"""

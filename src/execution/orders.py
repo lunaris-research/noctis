@@ -8,26 +8,25 @@ import secrets
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from decimal import ROUND_HALF_UP, Decimal
 
 #Third Party Libraries
 import pyodbc
 
 #Local Imports
-from config.constants import ORDER_RETRY_WAITS, STUCK_ORDER_SECONDS, TIME_IN_FORCE
+from config.constants import ORDER_RETRY_WAITS, TIME_IN_FORCE
 from execution.broker import BrokerUnavailable, DuplicateOrder, OrderRejected
+from execution.legs import save_legs
 from logger import trades_log
 from notifications import send
 from storage.connections import is_connection_error
-from storage.orders import (get_stuck_orders, insert_order, save_broker_answer, save_rejection,
-                            set_order_status)
+from storage.orders import insert_order, save_broker_answer, save_rejection, set_order_status
 from watchlist import is_not_tradable_rejection, mark_not_tradable
 
 CENT = Decimal("0.01")
 SUB_PENNY = Decimal("0.0001")
 CLIENT_ORDER_ID_LENGTH = 128
-LEG_EXIT_REASONS = {"stop": "stop_loss", "limit": "take_profit"}
 
 class AnswerNotSaved(pyodbc.Error):
     """What Alpaca answered couldn't be saved after something was done there: the database may not match Alpaca
@@ -197,17 +196,6 @@ def _submit_with_retries(submit, broker, client_order_id: str, waits: list, slee
             trades_log.warning(f"Send {attempt} of {client_order_id} got no answer: {error}")
     return None
 
-def _save_legs(conn, answer, order_id: int, strategy_id: int, ticker_id: int, signal_id: int | None,
-               now: datetime):
-    """Save each bracket leg as its own row, linked to its buy"""
-    for leg in answer.legs:
-        insert_order(conn, client_order_id=leg.client_order_id, alpaca_order_id=leg.alpaca_order_id,
-                     side=leg.side, quantity=leg.quantity, order_type=leg.order_type,
-                     time_in_force=leg.time_in_force, submitted_at=now, status=leg.status,
-                     request_price=leg.stop_price if leg.stop_price is not None else leg.limit_price,
-                     strategy_id=strategy_id, ticker_id=ticker_id, signal_id=signal_id, parent_order_id=order_id,
-                     exit_reason=LEG_EXIT_REASONS.get(leg.order_type))
-
 def _utc_now() -> datetime:
     """Return the current UTC time without a time zone, as the database stores it"""
     return datetime.now(timezone.utc).replace(tzinfo=None)
@@ -289,63 +277,9 @@ def place_order(request: OrderRequest, conn, broker, now: datetime | None = None
     with saving_the_answer():
         save_broker_answer(conn, order_id, answer.alpaca_order_id, answer.status, answer.filled_quantity,
                            answer.filled_price)
-        _save_legs(conn, answer, order_id, request.strategy_id, request.ticker_id, request.signal_id, now)
+        booked = save_legs(conn, answer, order_id, request.strategy_id, request.ticker_id, request.signal_id, now)
         conn.commit()
+    for message in booked:
+        send("critical", message)
     return OrderResult(status=answer.status, order_id=order_id, client_order_id=client_order_id,
                        alpaca_order_id=answer.alpaca_order_id)
-
-def unsettled_orders(conn, now: datetime, stuck_seconds: int = STUCK_ORDER_SECONDS) -> list:
-    """Return the orders still stuck at "submitting" or "unknown"
-
-    Parameters:
-        conn (Connection): An open database connection
-        now (datetime): The UTC time now
-        stuck_seconds (int): How old a row must be before it counts as stuck
-
-    Returns:
-        Their client_order_ids, oldest first
-    """
-    return [row["client_order_id"] for row in get_stuck_orders(conn, before=now - timedelta(seconds=stuck_seconds))]
-
-def settle_stuck_orders(conn, broker, now: datetime | None = None,
-                        stuck_seconds: int = STUCK_ORDER_SECONDS) -> list:
-    """Look up orders left at "submitting" or "unknown" and copy Alpaca's version onto them
-
-    An order Alpaca has gets its ID, status and legs saved; one Alpaca never got becomes "not_sent". If Alpaca can't
-    be asked, the order stays as it is for the next cycle. Settling an "unknown" order sends one alert, closing the
-    alert place_order sent.
-
-    Parameters:
-        conn (Connection): An open database connection; this function commits after each order
-        broker (AlpacaBroker): The broker to look orders up with
-        now (datetime | None): The UTC time now; the clock if None
-        stuck_seconds (int): How old a row must be before it counts as stuck
-
-    Returns:
-        A list of (order_id, new status) for every order settled
-    """
-    now = now or _utc_now()
-    settled = []
-    for row in get_stuck_orders(conn, before=now - timedelta(seconds=stuck_seconds)):
-        client_order_id = row["client_order_id"]
-        try:
-            found = broker.find_order(client_order_id)
-        except BrokerUnavailable as error:
-            trades_log.warning(f"Couldn't settle {client_order_id} ({row['status']}) yet: {error}")
-            continue
-
-        if found is None:
-            new_status = "not_sent"
-            set_order_status(conn, row["order_id"], new_status)
-        else:
-            new_status = found.status
-            save_broker_answer(conn, row["order_id"], found.alpaca_order_id, found.status, found.filled_quantity,
-                               found.filled_price)
-            _save_legs(conn, found, row["order_id"], row["strategy_id"], row["ticker_id"], row["signal_id"], now)
-        conn.commit()
-
-        trades_log.info(f"Settled {client_order_id}: {row['status']} → {new_status}")
-        if row["status"] == "unknown":
-            send("critical", f"Order {client_order_id} settled: it was unknown, Alpaca's answer is {new_status}.")
-        settled.append((row["order_id"], new_status))
-    return settled

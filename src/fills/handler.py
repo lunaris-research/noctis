@@ -191,7 +191,8 @@ def handle_update(conn, update, now: datetime, wait_seconds: int = UNKNOWN_ORDER
 
     update_order_from_broker(conn, order["order_id"], update.alpaca_order_id, update.status,
                              update.filled_quantity, update.filled_price)
-    order["position_id"] = get_order_position(conn, order["order_id"])
+    # Read again now the row is locked: settling may have turned a manual order into a bracket leg meanwhile
+    order = find_order_row(conn, update.alpaca_order_id, order["client_order_id"])
     _link_leg(conn, order)
 
     outcome = "handled"

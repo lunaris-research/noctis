@@ -12,7 +12,7 @@ from decimal import Decimal
 from pathlib import Path
 
 #Local Imports
-from execution.orders import LEG_EXIT_REASONS
+from execution.legs import LEG_EXIT_REASONS
 from fills.events import from_stream
 from storage.orders import insert_order
 from storage.watchlist import get_or_create_ticker

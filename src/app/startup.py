@@ -200,7 +200,8 @@ def run_startup(state: BotState, services: Services, now):
         now (datetime): The time now, timezone-aware
     """
     _startup_step(services, "settle", "Couldn't settle stuck orders at startup", "The first cycle tries again.",
-                  lambda: with_connection(services, lambda conn: services.settle(conn, services.broker, now)))
+                  lambda: with_connection(services, lambda conn: services.settle(
+                      conn, services.broker, now, watch=state.cycle_state.settle_watch)))
     result = _startup_step(services, "catch_up", "Couldn't catch up on missed fills at startup",
                            "The fill stream catches up every minute.",
                            lambda: with_connection(services, lambda conn: services.catch_up(conn, services.broker,

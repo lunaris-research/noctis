@@ -553,3 +553,22 @@ def test_two_failing_closes_alert_once_each(conn, alerts, monkeypatch):
         sweep(conn, broker, CLOSE_START + timedelta(minutes=minute), watch)
 
     assert len([alert for alert in alerts if "hit a bug" in alert]) == len(three_holders_sample)
+
+@pytest.mark.parametrize("own_status, foreign_status, kept", [("held", "canceled", False), ("canceled", "new", True)])
+def test_old_handoff_is_judged_by_the_positions_own_legs(conn, alerts, health, own_status, foreign_status, kept):
+    """Ignore a leg of another position's buy when deciding whether an old handoff's stop and target still work"""
+    sample = swing_from_friday(conn)
+    position_id = sample["position"]["position_id"]
+    foreign = bracket_position(conn, add_strategy(conn, "other", "swing"), number=2, holding_type="swing",
+                               opened_at=datetime(2026, 11, 6, 15, 0))
+    conn.execute("UPDATE orders SET [status] = ? WHERE position_id = ? AND parent_order_id IS NOT NULL",
+                 own_status, position_id)
+    conn.execute("UPDATE orders SET [status] = ?, position_id = ? WHERE alpaca_order_id = 'target-2'",
+                 foreign_status, position_id)
+    watch = ExitWatch()
+    watch.start(position_id, "signal", FRIDAY_AFTERNOON)
+
+    sweep(conn, FakeExitBroker((*sample["orders"], *foreign["orders"]), positions={"AAPL": 20}),
+          OPEN + timedelta(minutes=1), watch)
+
+    assert (position_id in watch.closing, len(health)) == (kept, 0 if kept else 1)

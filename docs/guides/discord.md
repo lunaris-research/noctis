@@ -97,6 +97,7 @@ One row per alert the redesigned bot sends. "Recovery" says whether a matching "
 | Kill switch on, scale-down started, drawdown limit | `risk` events | critical | scale-down stopped (health) |
 | Daily halt, budget full / room again | `risk` events | health | yes |
 | A save failing blocks buys | `app` heartbeat job | critical | yes |
+| An order that can't be settled, a buy with no stop or target at Alpaca (one alert each, one when it's over); a leg booked as a manual sell | `execution.settle_stuck_orders` | critical | yes |
 | Order rejected / status unknown / settled | `execution.place_order`, `settle_stuck_orders` | critical | no (one per order) |
 | A close hit a bug or a database error | `exits.run_exits` | critical | yes (per position, once its close goes through; closed silently when the position is gone) |
 | Stuck sell, end-of-day close can't run, a short at Alpaca | `exits` | critical | no (one per position) |

@@ -176,8 +176,8 @@ Every bot sell order carries its reason in `orders.exit_reason` (migration `007`
 
 | sell order | `exit_reason` | written by |
 |---|---|---|
-| stop leg | `stop_loss` | `place_order` (`_save_legs`) |
-| target leg | `take_profit` | `place_order` (`_save_legs`) |
+| stop leg | `stop_loss` | `place_order` or settling (`save_legs`) |
+| target leg | `take_profit` | `place_order` or settling (`save_legs`) |
 | market sell | `signal`, `end_of_day`, `kill_switch` | the engine and exits (required on every sell `OrderRequest`) |
 | an order the bot didn't make | `manual` | the fill stream (section 3e) |
 
@@ -372,7 +372,7 @@ Alpaca not answering a catch-up is only logged: the next minute tries again.
 ## 7. Known limits
 
 - **`place_order` can briefly move a status back.** `place_order` saves Alpaca's answer as it was when sent (e.g. `accepted`, 0 filled). If the stream already saved the fill, the row shows `accepted` until the next catch-up (within a minute) looks it up and puts back `filled`. Trades and positions are not affected.
-- **A long bot outage right after a buy.** If the bot dies before saving the legs, stays down over 3 minutes, and a leg fills meanwhile, that fill is recorded as `manual`. systemd restarts the bot in seconds, so this needs two failures at once; reconciliation and the end-of-day audit would flag it.
+- **A long bot outage right after a buy.** If the bot dies before saving the legs, stays down over 3 minutes, and a leg fills meanwhile, that fill is recorded as `manual`. systemd restarts the bot in seconds, so this needs two failures at once. If the buy's position is still open, settling links the leg to its buy and alerts (`docs/guides/execution.md` section 3f); reconciliation and the end-of-day audit would flag it too.
 - **The first catch-up on a database only reads today's fills.** Older missed fills are the end-of-day audit's job: its catch-up records them as `audit_fill`.
 - **This PC's clock runs behind Alpaca's** by at least 0.56 s (measured Nov 2), so the stream delay query in section 5 comes out negative here. Only that query is affected; it needs a server with a synced clock to mean anything.
 - **Unresolved fills are retried every minute until fixed by hand**: one alert per run, an info log line each minute.

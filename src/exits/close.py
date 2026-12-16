@@ -16,7 +16,7 @@ from execution.orders import OrderRequest, OrderResult, place_order, saving_the_
 from exits.shares import ShareBook
 from logger import trades_log
 from notifications import send
-from storage.exits import get_position_orders
+from storage.exits import get_legs_booked_elsewhere, get_position_orders
 from storage.fills import FINAL_STATUSES, update_order_from_broker
 from storage.orders import DONE_STATUSES
 
@@ -57,6 +57,28 @@ def remaining_shares(orders: list, answers: dict) -> int:
         total += filled if order["side"] == "buy" else -filled
     return total
 
+def oversold_elsewhere(legs: list, answers: dict) -> int:
+    """Return how many of a position's shares its legs sold while booked to another position
+
+    Such a leg sells the other position's shares first, as its trades say; only what it sold beyond them came out of
+    this position's.
+
+    Parameters:
+        legs (list): The legs from get_legs_booked_elsewhere
+        answers (dict): {alpaca_order_id: BrokerOrder} just read from Alpaca
+
+    Returns:
+        The shares to subtract as an int, 0 or more
+    """
+    sold, unbooked, held = {}, {}, {}
+    for leg in legs:
+        answer, there = answers.get(leg["alpaca_order_id"]), leg["position_id"]
+        filled = max(leg["filled_quantity"], answer.filled_quantity if answer is not None else 0)
+        sold[there] = sold.get(there, 0) + filled
+        unbooked[there] = unbooked.get(there, 0) + max(filled - leg["booked"], 0)
+        held[there] = leg["held_there"]
+    return sum(min(max(unbooked[there] - held[there], 0), sold[there]) for there in sold)
+
 def _utc_now() -> datetime:
     """Return the current UTC time without a time zone, as the database stores it"""
     return datetime.now(timezone.utc).replace(tzinfo=None)
@@ -96,11 +118,13 @@ def close_position(position: dict, exit_reason: str, conn, broker, *, book: Shar
                    sleep=time.sleep, signal_id: int | None = None) -> ExitResult:
     """Close one position with a market sell, safely: never two sells for the same shares, never a short
 
-    Returns "order_pending" while a sell or an unanswered order of it is still out. When the cycle's share count
-    can't be used for its ticker, it only starts the close in the watch, touching nothing else, so the next sweep
-    sells it. On a short at Alpaca it alerts and stops, the stop and target still working.
-    Otherwise it cancels every order still working on it, waits up to wait_seconds for the cancels, and sells the
-    smaller of what its own orders hold and what Alpaca holds of the ticker. A failure while the sell may be out
+    Starts the close in the watch first, so the next sweep retries whatever has to wait. Returns "order_pending"
+    while a sell or an unanswered order of it is still out (a leg of another position's buy counts as a sell: it's
+    never cancelled here). When the cycle's share count can't be used for its ticker, it touches nothing. On a short
+    at Alpaca it alerts and stops, the stop and target still working.
+    Otherwise it cancels every order still working on it (a leg of its own buy that's booked to another position
+    too), waits up to wait_seconds for the cancels, and sells the smaller of what its own orders hold, less what such
+    a leg oversold, and what Alpaca holds of the ticker. A failure while the sell may be out
     leaves the ticker spent for the cycle; a failure before that leaves the count right. Never raises for something
     Alpaca did; each outcome comes back as the result's status. Commits.
 
@@ -126,8 +150,11 @@ def close_position(position: dict, exit_reason: str, conn, broker, *, book: Shar
     """
     now = now or _utc_now()
     position_id, ticker = position["position_id"], position["ticker"]
+    if watch is not None:
+        watch.start(position_id, exit_reason, now, signal_id)
     orders = get_position_orders(conn, position_id)
-    open_sells = [o for o in orders if o["side"] == "sell" and o["parent_order_id"] is None
+    own = {o["order_id"] for o in orders}
+    open_sells = [o for o in orders if o["side"] == "sell" and o["parent_order_id"] not in own
                   and o["status"] not in DONE_STATUSES]
     working = [o for o in orders if o["status"] not in DONE_STATUSES and o not in open_sells]
     unanswered = [o for o in working if o["alpaca_order_id"] is None]
@@ -135,9 +162,9 @@ def close_position(position: dict, exit_reason: str, conn, broker, *, book: Shar
         waiting = (open_sells or unanswered)[-1]
         return ExitResult(position_id, "order_pending",
                           detail=f"{waiting['client_order_id']} is still {waiting['status']}")
+    elsewhere = get_legs_booked_elsewhere(conn, position_id)
+    working += [leg for leg in elsewhere if leg["status"] not in DONE_STATUSES]
 
-    if watch is not None:
-        watch.start(position_id, exit_reason, now, signal_id)
     book = ShareBook(broker) if book is None else book
     unusable = book.unusable(ticker)
     if unusable is not None:
@@ -151,19 +178,22 @@ def close_position(position: dict, exit_reason: str, conn, broker, *, book: Shar
         return ExitResult(position_id, "short", detail=f"Alpaca shows {held} {ticker}")
     if watch is not None:
         watch.touch(position_id)
+        watch.unsaved_cancels.add(position_id)
     try:
         answers, unsettled = _cancel_and_wait(broker, working, wait_seconds, sleep)
     except BrokerUnavailable as error:
         trades_log.warning(f"Close of position {position_id} ({ticker}) waits: {error}")
         return ExitResult(position_id, "broker_unavailable", detail=str(error))
     _save_answers(conn, working, answers)
+    if watch is not None and all(order["alpaca_order_id"] in answers for order in working):
+        watch.unsaved_cancels.discard(position_id)
     if unsettled:
         statuses = ", ".join(answers[i].status if i in answers else "not found" for i in unsettled)
         trades_log.warning(f"Close of position {position_id} ({ticker}) waits: {len(unsettled)} order(s) not "
                            f"final after {wait_seconds} s ({statuses})")
         return ExitResult(position_id, "cancel_pending", detail=f"not final after {wait_seconds} s: {statuses}")
 
-    remaining = remaining_shares(orders, answers)
+    remaining = remaining_shares(orders, answers) - oversold_elsewhere(elsewhere, answers)
     quantity = min(remaining, held)
     trades_log.info(f"Closing position {position_id} ({position['strategy']} {ticker}, {exit_reason}): "
                     f"database {position['shares_held']}, its orders {remaining}, Alpaca {held}, "

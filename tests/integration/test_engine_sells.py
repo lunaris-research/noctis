@@ -36,17 +36,6 @@ def test_approved_sell_closes_the_position_with_its_signal_and_clears_a_failed_o
 
     assert (broker.sells(), sell_order(bot_conn), state.failed_writes) == ([("AAPL", 10)], (True, "signal", 10), set())
 
-def test_sell_that_saves_in_full_clears_a_failed_order_answer_write(bot_conn):
-    """Clear "order_answers" (and "orders") once a sell's order and answer both save"""
-    sample = held_by_seller(bot_conn)
-    broker, state = TradingBroker(sample["orders"], positions={"AAPL": 10}), seen_before()
-    state.failed_writes.update({"orders", "order_answers"})
-
-    run_cycle(inputs(CycleConnection(bot_conn), {"seller": Seller()}, data_client=priced("AAPL"), broker=broker,
-                     probe_error=PROBE_DENIED), state)
-
-    assert (broker.sells(), state.failed_writes) == ([("AAPL", 10)], set())
-
 class FailsOnce(CycleConnection):
     """A CycleConnection whose failing statement fails only the first time"""
 
@@ -198,17 +187,6 @@ def test_exit_sell_that_saves_its_order_clears_a_failed_order_write(bot_conn):
     leftover = bracket_position(bot_conn, other_id, shares=10, number=1, opened_at=datetime(2026, 11, 24, 15, 0))
     broker, state = TradingBroker(leftover["orders"], positions={"AAPL": 10}), seen_before()
     state.failed_writes.add("orders")
-
-    run_cycle(inputs(CycleConnection(bot_conn), {}, broker=broker, probe_error=PROBE_DENIED), state)
-
-    assert (broker.sells(), state.failed_writes) == ([("AAPL", 10)], set())
-
-def test_exit_sell_that_saves_in_full_clears_a_failed_order_answer_write(bot_conn):
-    """Clear "order_answers" and "orders" once the sweep saves a sell in full: only a sell clears order_answers"""
-    other_id = add_strategy(bot_conn, name="other", mode="live")
-    leftover = bracket_position(bot_conn, other_id, shares=10, number=1, opened_at=datetime(2026, 11, 24, 15, 0))
-    broker, state = TradingBroker(leftover["orders"], positions={"AAPL": 10}), seen_before()
-    state.failed_writes.update({"orders", "order_answers"})
 
     run_cycle(inputs(CycleConnection(bot_conn), {}, broker=broker, probe_error=PROBE_DENIED), state)
 

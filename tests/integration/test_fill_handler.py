@@ -313,7 +313,8 @@ def test_second_fill_read_before_the_first_committed_adds_to_its_position(bot_co
     real_find = fills.handler.find_order_row
     stale = real_find(bot_conn, "alpaca-buy-1", None)
     handle_update(bot_conn, fill("alpaca-buy-1", 4, Decimal("5.00"), "exec-1", filled=4), NOW)
-    monkeypatch.setattr("fills.handler.find_order_row", lambda *args: dict(stale))
+    reads = [dict(stale)]
+    monkeypatch.setattr("fills.handler.find_order_row", lambda *args: reads.pop() if reads else real_find(*args))
 
     handle_update(bot_conn, fill("alpaca-buy-1", 6, Decimal("5.10"), "exec-2", filled=10, average="5.06"), NOW)
 
