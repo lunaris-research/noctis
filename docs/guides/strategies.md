@@ -315,7 +315,7 @@ Startup finds a broken strategy only after it's deployed. This script finds it b
 | `python scripts/tools/predeploy_check.py --env dev` | On your computer, before deploying |
 | `python scripts/tools/predeploy_check.py --env prod` | On the server, before the bot starts (the prod password is only there) |
 
-It checks the app settings first (`check_app_settings`), because the market data plan decides which time frames are allowed, then that every secret the bot and the fill stream need is set (never showing one), then every strategy:
+It checks the app settings first (`check_app_settings`), because the market data plan decides which time frames are allowed, then that every secret the bot and the fill stream need is set (never showing one), then every strategy. It also compares the database with the SQL files: a table or column of `sql/schema.sql`, a view of `sql/views.sql` or a skip reason that's missing (or that the bot isn't allowed to see) means a file wasn't run, and exits 1. It doesn't see a missing constraint or an old version of a view. If the comparison itself fails, one line says so and the script exits 3:
 
 ```
 Pre-deploy check: dev (paper)
@@ -334,8 +334,8 @@ Result: fix the problems above before deploying
 | Exit code | Meaning |
 |---|---|
 | `0` | Everything was checked and passed |
-| `1` | A bad setting, a missing secret, a strategy startup would skip, or a database that refuses a read (a missing grant or table: no strategy would load) |
-| `3` | No problem found, but not everything could be checked: the database didn't answer (the settings and classes still are; a class that passes shows `CLASS OK`), `strategies.ALL` is empty, or the check itself broke (`logs/health.log` has the details) |
+| `1` | A bad setting, a missing secret, a strategy startup would skip, a missing table, column, view or skip reason, or a database that refuses a read (a missing grant or table: no strategy would load) |
+| `3` | No problem found, but not everything could be checked: the database didn't answer (the settings and classes still are; a class that passes shows `CLASS OK`), its tables couldn't be compared with the SQL files, `strategies.ALL` is empty, or the check itself broke (`logs/health.log` has the details) |
 | `78` | The environment didn't load, so nothing was checked |
 
 It never prints a budget. It doesn't check the Alpaca or Discord connection yet.

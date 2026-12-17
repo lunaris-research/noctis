@@ -21,7 +21,7 @@ from execution.legs import save_legs
 from logger import trades_log
 from notifications import send
 from storage.connections import is_connection_error
-from storage.orders import insert_order, save_broker_answer, save_rejection, set_order_status
+from storage.orders import insert_order, mark_unknown, save_broker_answer, save_rejection
 from watchlist import is_not_tradable_rejection, mark_not_tradable
 
 CENT = Decimal("0.01")
@@ -172,7 +172,7 @@ def _lookup(broker, client_order_id: str):
         return None
 
 def _submit_with_retries(submit, broker, client_order_id: str, waits: list, sleep):
-    """Send until Alpaca answers, never placing it twice; None if every try failed, OrderRejected if Alpaca refuses"""
+    """Send until Alpaca answers, never placing it twice; None if that can't be told, OrderRejected if it refuses"""
     for attempt, wait in enumerate([None, *waits], start=1):
         if wait is not None:
             sleep(wait)
@@ -187,14 +187,27 @@ def _submit_with_retries(submit, broker, client_order_id: str, waits: list, slee
             if found is not None:
                 return found
         except OrderRejected:
+            if attempt == 1:
+                raise
             # A retry can be refused because of the earlier send it repeats (e.g. its buying power is used)
-            found = _lookup(broker, client_order_id) if attempt > 1 else None
+            try:
+                found = broker.find_order(client_order_id)
+            except BrokerUnavailable as error:
+                trades_log.warning(f"A retry of {client_order_id} was refused and its lookup failed: {error}")
+                return None
             if found is not None:
                 return found
             raise
         except BrokerUnavailable as error:
             trades_log.warning(f"Send {attempt} of {client_order_id} got no answer: {error}")
     return None
+
+def _kept(request: OrderRequest, order_id: int, client_order_id: str) -> OrderResult:
+    """Alert that the fill stream saved the order meanwhile, so it is at Alpaca; its shares count as out"""
+    trades_log.warning(f"{client_order_id} is at Alpaca after all: the fill stream saved it")
+    send("critical", f"{client_order_id} ({request.side} {request.quantity} {request.ticker}): Alpaca has it after "
+                     "all. The fill stream saved it, so its row is kept.")
+    return OrderResult(status="unknown", order_id=order_id, client_order_id=client_order_id)
 
 def _utc_now() -> datetime:
     """Return the current UTC time without a time zone, as the database stores it"""
@@ -209,7 +222,8 @@ def place_order(request: OrderRequest, conn, broker, now: datetime | None = None
     Never raises for something Alpaca did: a rejection or no answer comes back as the result's status. A database
     error saving the row before the send is raised as it is (nothing was sent); one saving what Alpaca answered is
     raised as AnswerNotSaved (the order may be at Alpaca); a lost connection is always raised as it is. What Alpaca
-    answered is logged (and a rejection or no answer alerted) before it's saved, so a failed save never hides it.
+    answered is logged before it's saved, and a rejection or no answer is alerted even when its save fails. A
+    rejection of an order the fill stream already saved isn't one: the row, and the ticker, stay as they are.
 
     Parameters:
         request (OrderRequest): The order to place
@@ -221,7 +235,8 @@ def place_order(request: OrderRequest, conn, broker, now: datetime | None = None
 
     Returns:
         An OrderResult whose status is Alpaca's status (e.g. "accepted"), "rejected", "unknown" (no answer
-        after every retry; settled later by client_order_id) or "skipped" (invalid_exit_prices, nothing saved)
+        after every retry, a refused retry that can't be looked up, or an order the fill stream saved meanwhile;
+        settled later by client_order_id) or "skipped" (invalid_exit_prices, nothing saved)
     """
     time_in_force = TIME_IN_FORCE[request.holding_type]
     stop_price = target_price = None
@@ -253,13 +268,19 @@ def place_order(request: OrderRequest, conn, broker, now: datetime | None = None
         answer = _submit_with_retries(submit, broker, client_order_id, waits, sleep)
     except OrderRejected as error:
         trades_log.warning(f"Rejected {client_order_id}: {error}")
-        send("critical", f"Order rejected: {request.strategy} {request.side} {request.quantity} {request.ticker}. "
-                      f"Alpaca said: {error}")
-        with saving_the_answer():
-            save_rejection(conn, order_id, str(error))
-            if is_not_tradable_rejection(str(error)):
-                mark_not_tradable(conn, request.ticker, str(error))
-            conn.commit()
+        rejected = True
+        try:
+            with saving_the_answer():
+                rejected = save_rejection(conn, order_id, str(error))
+                if rejected and is_not_tradable_rejection(str(error)):
+                    mark_not_tradable(conn, request.ticker, str(error))
+                conn.commit()
+        finally:
+            if rejected:
+                send("critical", f"Order rejected: {request.strategy} {request.side} {request.quantity} "
+                                 f"{request.ticker}. Alpaca said: {error}")
+        if not rejected:
+            return _kept(request, order_id, client_order_id)
         return OrderResult(status="rejected", order_id=order_id, client_order_id=client_order_id,
                            reject_reason=str(error))
 
@@ -268,8 +289,10 @@ def place_order(request: OrderRequest, conn, broker, now: datetime | None = None
         send("critical", f"Order status unknown: {request.strategy} {request.side} {request.quantity} {request.ticker} "
                       f"({client_order_id}). Alpaca didn't answer; the bot will look it up next cycle.")
         with saving_the_answer():
-            set_order_status(conn, order_id, "unknown")
+            unknown = mark_unknown(conn, order_id)
             conn.commit()
+        if not unknown:
+            return _kept(request, order_id, client_order_id)
         return OrderResult(status="unknown", order_id=order_id, client_order_id=client_order_id)
 
     trades_log.info(f"Alpaca has {client_order_id}: {answer.status} ({answer.alpaca_order_id}, "

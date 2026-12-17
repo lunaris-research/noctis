@@ -62,6 +62,11 @@ def _naive_utc(moment: datetime) -> datetime:
 def _positions_to_close(conn, watch, due_types: list, session_open: datetime) -> list:
     """Return [(position, exit_reason, is_leftover)] in order: earlier-day leftovers, due day positions, the rest"""
     plan, seen = [], set()
+    closing = get_closing_positions(conn)
+    for position in closing:
+        if position["closing_started_at"] is not None:
+            watch.restore(position["position_id"], position["closing_reason"], position["closing_started_at"],
+                          position["closing_signal_id"])
 
     def add(position, exit_reason, leftover=False):
         if position["position_id"] not in seen:
@@ -75,17 +80,23 @@ def _positions_to_close(conn, watch, due_types: list, session_open: datetime) ->
     for position in end_of_day:
         if position["holding_type"] in due_types:
             add(position, "end_of_day")
-    for position in get_closing_positions(conn):
+    for position in closing:
         add(position, position["last_exit_reason"])
     for position_id in list(watch.closing):
         if position_id not in seen:
             position = get_open_position(conn, position_id)
             exit_reason = watch.reason(position_id)
             if position is None:
+                watch.unsaved_starts.recovered(position_id, f"The start of closing position {position_id} no longer "
+                                               "matters: the position is closed.", _critical)
                 watch.forget(position_id)
             elif not _drop_if_stale(conn, watch, position, session_open):
                 add(position, exit_reason)
     return plan
+
+def _critical(message: str):
+    """Send one critical alert"""
+    send("critical", message)
 
 def _protected(conn, position_id: int) -> bool:
     """Return True when the position's own buys have exit legs and every one of them still works at Alpaca"""
@@ -159,13 +170,14 @@ def run_exits(conn, broker, calendar: dict, now: datetime, watch, book: ShareBoo
 
     Runs only in regular hours. Closes, in this order: day positions opened on an earlier trading day (one
     critical alert each), day positions once END_OF_DAY_CLOSE_MINUTES before the close is reached (after
-    cancelling day buys still waiting), and positions whose close was started but hasn't finished (a signal sell is
-    retried with its signal_id; an untouched handoff from an earlier session, its stop and target all still working,
-    is dropped with a health alert). Every close draws from the cycle's one share count (book). A close that fails
-    on the database or hits a bug is rolled back and the other positions still close; one that failed while its sell
-    may be out leaves its ticker spent, so that ticker's other positions wait for the next cycle. A failing close
-    ("error" or "database_down") is alerted once per position, with one recovery alert when its close reaches Alpaca
-    (none when the position is gone). Every result gets the stuck-close check. A lost connection stops the sweep.
+    cancelling day buys still waiting), and positions whose close was started but hasn't finished (a saved start
+    is put back in the watch after a restart; a signal sell is retried with its signal_id; an untouched handoff from
+    an earlier session, its stop and target all still working, is dropped with a health alert). Every close draws
+    from the cycle's one share count (book). A close that fails on the database or hits a bug is rolled back and the
+    other positions still close; one that failed while its sell may be out leaves its ticker spent, so that ticker's
+    other positions wait for the next cycle. A failing close ("error" or "database_down") is alerted once per
+    position, with one recovery alert when its close reaches Alpaca (none when the position is gone). Every result
+    gets the stuck-close check. A lost connection stops the sweep.
 
     Parameters:
         conn (Connection): An open database connection

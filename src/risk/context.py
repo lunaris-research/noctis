@@ -234,7 +234,9 @@ class RiskContext:
         return len(self.positions(strategy_id, ticker)) + on_the_way
 
     def with_pending_buy(self, strategy_id: int, ticker: str, quantity: int, price: float) -> "RiskContext":
-        """Return a copy of this snapshot with one more pending buy, for the next signal in the same cycle
+        """Return a copy of this snapshot with one more pending buy and its cost taken off the buying power
+
+        For the next signal in the same cycle.
 
         Parameters:
             strategy_id (int): The strategy that was approved
@@ -246,7 +248,7 @@ class RiskContext:
             A new RiskContext; this one doesn't change
         """
         added = PendingBuy(strategy_id=strategy_id, ticker=ticker, quantity=quantity, price=price)
-        return replace(self, pending_buys=self.pending_buys + (added,))
+        return replace(self, pending_buys=self.pending_buys + (added,), buying_power=self.buying_power - added.cost)
 
     def with_failed_write(self, name: str) -> "RiskContext":
         """Return a copy of this snapshot with one more failing save, so every buy left in the cycle is blocked

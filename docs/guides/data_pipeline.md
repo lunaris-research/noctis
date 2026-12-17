@@ -74,7 +74,7 @@ Code outside `data` imports only from `data` (`tests/unit/test_front_doors.py` c
 - Strategies receive `{ticker: table}` and must work on a **copy** (`df.copy()`), so no strategy can change another's data.
 - Columns are always `COLUMNS`; rows are oldest first; the last row is the newest **closed** candle.
 - An empty table means no data: skip the ticker; the quality check has already flagged it.
-- Don't trade a ticker whose data_health status is `bad`.
+- The engine skips a buy on a ticker whose data_health status is `bad` (saved with the skip code `bad_data`); sells still go through.
 - Need a longer history? Raise the strategy's lookback; `request_start` and the calendar handle the rest.
 
 ---
@@ -315,7 +315,7 @@ Friday's last candle isn't stale on Monday morning: staleness counts *expected* 
 
 | status | when |
 |---|---|
-| `bad` | no candles, any duplicates, any empty values, or stale. A strategy must not trade on it. |
+| `bad` | no candles, any duplicates, any empty values, or stale. The engine skips buys on it (`bad_data`). |
 | `warn` | more missing than `max_missing_candles` (2), or more zero-volume than `max_zero_volume` (0) |
 | `ok` | everything else |
 

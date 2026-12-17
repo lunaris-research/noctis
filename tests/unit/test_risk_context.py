@@ -265,6 +265,14 @@ def test_with_pending_buy_returns_a_new_snapshot():
 
     assert (len(added.pending(MOMENTUM, "AMD")), len(CONTEXT.pending_buys)) == (1, 0)
 
+def test_approved_buy_uses_up_buying_power():
+    """Lower a copy's buying power by the approved buy's cost, so the cycle's next buy can't spend it again"""
+    context = replace(CONTEXT, buying_power=100.0)
+
+    added = context.with_pending_buy(MOMENTUM, "AMD", 4, 12.5)
+
+    assert (added.buying_power, context.buying_power) == (50.0, 100.0)
+
 def test_failed_write_blocks_buys_in_a_copy():
     """Add a failing save to a copy of the snapshot, so the rest of the cycle's buys see it; the original stays"""
 

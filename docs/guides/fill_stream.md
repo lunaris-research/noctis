@@ -220,6 +220,7 @@ Every event carries the full order, so the stream copies Alpaca's `status`, `fil
 |---|---|---|
 | `filled`, 10 @ 5.02 | `new`, 0 | `filled`, 10 @ 5.02 (final statuses are kept) |
 | `partially_filled`, 10 | `partially_filled`, 4 | 10 (filled quantity never goes down) |
+| `partially_filled`, 4 | `new`, 0 | `partially_filled`, 4 (fewer filled shares means the event is older, so its status is ignored) |
 | filled @ 5.02 | price unknown (a catch-up activity) | 5.02 (a missing price keeps the saved one) |
 
 Final statuses: `filled`, `canceled`, `expired`, `rejected`, `replaced`.
@@ -229,7 +230,7 @@ Final statuses: `filled`, `canceled`, `expired`, `rejected`, `replaced`.
 | event | alert |
 |---|---|
 | target canceled because the stop filled (or the reverse) | none, it's normal |
-| `rejected` after Alpaca had accepted the order | critical, plus `reject_reason` saved |
+| `rejected` after Alpaca had accepted the order | critical, plus `reject_reason` saved; once (not when the row already has a reason) |
 | a leg `expired` while its position is still open | critical: it names what's gone, the stop or the target, at Alpaca overnight |
 | anything else | none, just saved |
 
@@ -240,12 +241,14 @@ Final statuses: `filled`, `canceled`, `expired`, `rejected`, `replaced`.
 The stream **never replays**. Anything sent while the process is down, or during a silent reconnect, is gone from the stream. So every 60 seconds (and right after startup) the second thread runs `catch_up`:
 
 ```
-1. fills     ask Alpaca for FILL activities since (newest saved event − 5 min)
+1. fills     ask Alpaca for FILL activities since (start of the last finished catch-up − 5 min)
              each fill not yet in broker_events → save raw as "catch_up_fill" → handle (same code as the stream)
 2. statuses  look up every order not in a final status (mostly stop legs)
              changed? → save raw as "catch_up_status" → handle
 3. retry     every saved fill with no trades row yet → handle again
 ```
+
+**Where it starts.** The fill stream saves when its last catch-up that ran to the end started, in the one-row table `fill_catch_up` (migration 021). The next one starts 5 minutes before that. A catch-up that fails doesn't move it, so a fill missed during an outage is still found after the stream has saved newer events. If the newest saved event is older than that time, it starts from the event: a fill Alpaca lists late is then still found in a quiet hour. Until one has finished, it starts from the newest saved event. A time later than now (the clock ran ahead) counts as now, and the next save corrects it. If the time can't be saved, that's alerted once; the next catch-up only asks for more fills again, so none is lost.
 
 **Why the IDs line up:** an activity's ID is `<timestamp>::<execution_id>`, so the part after `::` is the same fill ID the stream sends (checked on paper):
 
@@ -270,9 +273,21 @@ WHERE e.event_type IN ('fill', 'partial_fill', 'catch_up_fill', 'audit_fill')
 
 No "handled" flag is needed (and `broker_events` can't be updated anyway: it's append-only).
 
-**Unreadable input never stops a catch-up:** an activity the catch-up can't read is logged and skipped (the end-of-day audit saves it as an `unreadable_activity` failure and alerts it), and the retry pass skips a saved fill it can't rebuild (missing fields, not a record, a garbled number) and goes on to the next.
+**Unreadable input never stops a catch-up:** an activity the catch-up can't read is skipped and alerted once, with one more alert when that ends. It also holds the saved time back, so every catch-up asks for it again for a day (`CATCH_UP_HOLD_HOURS`); the end-of-day audit saves it as an `unreadable_activity` failure. Likewise the retry pass skips a saved fill it can't rebuild (missing fields, not a record, a garbled number) and goes on to the next. An order Alpaca answers unreadably is alerted once, and once when it's over; the orders after it are still checked.
 
-**An option.** The bot trades stocks; an option's symbol (OCC format, e.g. `AAPL261120C00150000`) is longer than the 10-character ticker columns. `process_update` keeps any update for such a symbol (or an empty one) raw only, with no ticker: a fill as `untracked_` + its own type (`untracked_fill`, `untracked_partial_fill`, `untracked_catch_up_fill`, so the row says which message shape it holds), any other event (new, canceled) under its own type with no alert (only fills change the records; an option order that never fills isn't alerted). Nothing else is recorded: no order, trade or position. The fill's critical alert names the side, quantity, symbol, price, time, order ID and fill ID, so each fill alerts once and can be found in `broker_events`; a fill saved again (a redelivery, the catch-up after the stream) is saved raw again with no second alert. `fill_seen` counts every `untracked_...` type, so the catch-up doesn't find it again every minute, and the retry pass never handles it. The catch-up counts these fills separately ("option fills kept raw only"), not as missed fills. A symbol that's missing (`None`) still takes the normal path. **This gate is by symbol length, not asset class:** it's replaced when options are supported.
+**An option.** The bot trades stocks; an option's symbol (OCC format, e.g. `AAPL261120C00150000`) is longer than the 10-character ticker columns. `process_update` keeps any update for such a symbol (or an empty one) raw only, with no ticker: a fill as `untracked_` + its own type (`untracked_fill`, `untracked_partial_fill`, `untracked_catch_up_fill`, so the row says which message shape it holds), any other event (new, canceled) under its own type with no alert (only fills change the records; an option order that never fills isn't alerted). Nothing else is recorded: no order, trade or position. The fill's critical alert names the side, quantity, symbol, price, time, order ID and fill ID, so each fill alerts once and can be found in `broker_events`; a fill saved again (a redelivery, the catch-up after the stream) is saved raw again with no second alert. `fill_seen` counts every `untracked_...` type, so the catch-up doesn't find it again every minute, and the retry pass never handles it. The catch-up counts these fills separately ("fills kept raw only"), not as missed fills. A symbol that's missing (`None`) still takes the normal path. **This gate is by symbol length, not asset class:** it's replaced when options are supported.
+
+**Part of a share** (only from manual dashboard trades). The records hold whole shares. A fill counts as the whole shares it adds to its **order's** total, so the parts of one order add up:
+
+| fill | order's total | whole shares so far | recorded |
+|---|---|---|---|
+| 0.75 | 0.75 | 0 | nothing: kept raw only |
+| 0.75 | 1.50 | 1 | 1 share |
+| 0.50 | 2.00 | 2 | 1 share |
+
+A fill recorded as another number than it was gets a critical alert. A fill that completes no whole share is kept raw only, as `untracked_` + its own type with its ticker, and alerted once. The end-of-day audit reports both (`quantity_mismatch`, `missing_in_db`) until you resolve them by hand.
+
+**A buy fill handled after the sell.** Fills can arrive out of order. If a late buy fill brings an open position to 0 shares, the position closes with its last sell's reason. If it leaves shares in a position that already closed, the position is opened again with a critical alert: those shares may have no stop at Alpaca. If the bot's close of it had a saved start, that start moves to now and the bot sells the shares in its next cycle; otherwise only the next close does (the alert says which).
 
 **A message the stream couldn't read** is saved raw with no `alpaca_order_id`. The retry pass and `fill_seen` leave such rows out, so the catch-up doesn't count that fill as seen: it records it from Alpaca's FILL activity (saved as `catch_up_fill`), and the end-of-day audit does the same if the catch-up missed it.
 
@@ -304,7 +319,8 @@ All in `config/constants.py`:
 | setting | value | why |
 |---|---|---|
 | `CATCH_UP_SECONDS` | 60 | the cycle runs each minute, so the database is stale for at most about one cycle |
-| `CATCH_UP_MARGIN_SECONDS` | 300 | the catch-up starts 5 minutes before the newest saved event, so nothing near the edge is missed |
+| `CATCH_UP_MARGIN_SECONDS` | 300 | the catch-up starts 5 minutes before the last finished one, so nothing near the edge is missed |
+| `CATCH_UP_HOLD_HOURS` | 24 | how long a fill the catch-up can't read keeps being asked for; by then an end-of-day audit has saved it |
 | `UNKNOWN_ORDER_WAIT_SECONDS` | 180 | how long a fill waits for its order row before it's called manual |
 | `ACTIVITY_PAGE_SIZE` | 100 | Alpaca's maximum page of activities |
 
@@ -320,7 +336,7 @@ Every row keeps what's needed to rebuild what happened later, which is what mode
 |---|---|---|
 | `broker_events` | message from Alpaca | `event_type`, `event_at` (Alpaca's time) vs `received_at` (ours) = stream delay, `raw_json` |
 | `trades` | fill | `fill_price`, `quantity`, `filled_at`, `exit_reason`, `position_id`, `order_id` |
-| `positions` | buy order | `opened_at`, `closed_at`, `avg_entry_price`, `realized_pnl`, `exit_reason`, `signal_id` |
+| `positions` | buy order | `opened_at`, `closed_at`, `avg_entry_price`, `realized_pnl`, `exit_reason`, `signal_id`; `closing_started_at`, `closing_reason`, `closing_signal_id` = a close the bot started (written by exits) |
 | `orders` | order (buy, leg, sell) | `request_price` vs `filled_price` = slippage, `exit_reason` |
 
 Some queries to practice on:
@@ -361,6 +377,10 @@ GROUP BY CAST(received_at AS DATE);
 | A fill for an order with no row yet | Waits up to `UNKNOWN_ORDER_WAIT_SECONDS`, then recorded as manual (section 3e) | the manual trade note | The row appears, or the wait ends |
 | A case that needs a person (a manual sell spanning two positions, a sell with no position) | Left unhandled (`unresolved`); reconciliation blocks the ticker's buys | critical, once per run | It's fixed by hand |
 | A fill for an option | Kept raw only, with no ticker (section 3g) | critical, once per fill | Options are supported |
+| A fill with part of a share | The whole shares it adds to its order are recorded; one that completes none is kept raw only (section 3g) | critical, once per fill | Fixed by hand |
+| A fill or an order the catch-up can't read | Skipped; asked for again every minute, a fill for a day (section 3g) | critical, once, and once when it's over | It can be read, or the day is over |
+| Where the catch-up got to can't be saved | The next one asks for the same fills again | critical, once, and once when it's saved again | It's saved |
+| A buy fill that arrives after its position closed | The position is opened again (section 3g) | critical | It closes again |
 | The database can't be reached | The event is alerted; the stream keeps listening; the catch-up finds it later | critical, once, and once when it works again | A catch-up runs to the end |
 | A catch-up fails on anything else | Logged; tried again every minute | critical, once, and once when it works again | A catch-up runs to the end |
 | The listener stops | A `bot_crashed` row, then exit code 1 so the process is restarted | critical | The process restarts |
@@ -371,13 +391,12 @@ Alpaca not answering a catch-up is only logged: the next minute tries again.
 
 ## 7. Known limits
 
-- **`place_order` can briefly move a status back.** `place_order` saves Alpaca's answer as it was when sent (e.g. `accepted`, 0 filled). If the stream already saved the fill, the row shows `accepted` until the next catch-up (within a minute) looks it up and puts back `filled`. Trades and positions are not affected.
 - **A long bot outage right after a buy.** If the bot dies before saving the legs, stays down over 3 minutes, and a leg fills meanwhile, that fill is recorded as `manual`. systemd restarts the bot in seconds, so this needs two failures at once. If the buy's position is still open, settling links the leg to its buy and alerts (`docs/guides/execution.md` section 3f); reconciliation and the end-of-day audit would flag it too.
 - **The first catch-up on a database only reads today's fills.** Older missed fills are the end-of-day audit's job: its catch-up records them as `audit_fill`.
 - **This PC's clock runs behind Alpaca's** by at least 0.56 s (measured Nov 2), so the stream delay query in section 5 comes out negative here. Only that query is affected; it needs a server with a synced clock to mean anything.
 - **Unresolved fills are retried every minute until fixed by hand**: one alert per run, an info log line each minute.
-- **Fractional shares** (only possible from manual dashboard trades) don't fit the INT quantity columns; that fill fails and alerts.
-- **`max_gain` / `max_loss`** on positions stay empty (they need price tracking). **Fees** are saved by the end-of-day audit in `account_activities` and counted in its cash check; `realized_pnl` stays fill prices only (a fees view comes later).
+- **Fractional shares** (only possible from manual dashboard trades) don't fit the whole-number quantity columns: the parts of one order add up to whole shares, and what's left over is alerted, never recorded (section 3g).
+- **`max_gain` / `max_loss`** on positions stay empty (they need price tracking). **Fees** are saved by the end-of-day audit in `account_activities` and counted in its cash check; `realized_pnl` stays fill prices only (a fees view comes later). The column keeps the profit as it was when the position closed; the profit views and risk read `v_position_pnl`, which follows corrected trades. When a closed position's fills don't add up (bought and sold shares differ), the view falls back to the stored value and shows `from_fills = 0`: check those trades.
 
 ---
 

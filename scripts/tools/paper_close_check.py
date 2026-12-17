@@ -137,7 +137,8 @@ def full_run(trading_client, data_client):
         report.note("\nPart 1: a signal close")
         position_id = buy(conn, broker, base, report, 1)
         partner_test(conn, broker, report, position_id)
-        result = close_position(get_open_position(conn, position_id), "signal", conn, broker, price=price)
+        result = close_position(get_open_position(conn, position_id), "signal", conn, broker, price=price,
+                                watch=ExitWatch())
         report.check(1, "close_position sent a 1-share sell", (result.status, result.quantity) == ("sent", 1),
                      f"{result.status} {result.quantity} {result.detail}")
         check_closed(conn, trading_client, report, 1, position_id, "signal")

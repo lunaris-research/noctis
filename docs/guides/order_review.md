@@ -102,7 +102,7 @@ Every check uses the **real clock** (`as_of = now`), never the data clock: order
 | `stale_price` | ✓ | | no trade, or the latest trade is older than `max_price_age_seconds` | no current price to check against (thin ticker, trading halt, or prices down) |
 | `price_moved` | ✓ | | the fresh price moved more than half the way to the stop, up or down | the trade no longer looks like what the strategy saw |
 
-They rank after every risk code, broadest cause first. The order lives in one place, `SKIP_PRIORITY` in `config/constants.py`, and a test checks `skip_reasons.priority` in the database matches it.
+They rank after every risk code, broadest cause first. `bad_data` (the candles behind the buy were bad; set by the engine before the review) ranks before all of them, `shadow` included. The order lives in one place, `SKIP_PRIORITY` in `config/constants.py`, and a test checks `skip_reasons.priority` in the database matches it.
 
 **Why sells get only two checks** (`market_closed`, `open_order`): the worst sell isn't a loss, it's an accidental short. A sell is never stopped by price or tradability: skipping an exit because the price moved would trap the position exactly when we want out, and a delisted stock you hold still has to be sold.
 

@@ -205,9 +205,10 @@ strategy ─Signal─▶ build_features ─▶ signals step: sells reviewed + se
 | the entry model says yes | True | its guess | `<name> <version>` | none |
 | the entry model says no | False | its guess | `<name> <version>` | `entry_model` (after `shadow`, so a shadow buy stays shadow first) |
 | the model raises, or answers something that can't be saved | True | None | **NULL** | none; one alert, one when it scores a buy again |
+| a buy on **bad candles** | never asked | None | NULL | `bad_data`, from the engine |
 | a **sell** | never asked | None | NULL | none: sells are never blocked |
 
-So a **buy** with an empty `model_version` means "the entry model failed". The `model_version` and `probability` columns on `signals` are the entry model's. A rejected buy keeps its risk decision and doesn't hold back the next buy.
+So a **buy** with an empty `model_version` means "the entry model failed", unless it was skipped as `bad_data`. The `model_version` and `probability` columns on `signals` are the entry model's. A rejected buy keeps its risk decision and doesn't hold back the next buy.
 
 An entry model is any class in `ml.ENTRY_MODELS` with a `NAME`, a `VERSION` (together at most 20 characters, the column; **major** when it's retrained on other features or labels, **minor** when retrained on more of the same rows, **patch** for a bug fix around the model) and `predict(signal, features) -> (passed, probability)`, where `features` is the saved `{name: value}`. An answer that isn't `(True/False, a number from 0 to 1 or None)` counts as a failure. What it will predict: the probability that the buy's whole trade ends with `label_pnl > 0` (a classifier trained on `v_training_signals`, see `docs/guides/labels.md`). Because that label includes the exit, a change to how positions exit (new stop / target rules, an exit model) means retraining the entry model on labels made under the new exits.
 

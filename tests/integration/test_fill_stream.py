@@ -7,7 +7,6 @@ Integration tests for fills.stream.FillStream: one message in, rows and alerts o
 from datetime import datetime, timezone
 from decimal import Decimal
 import threading
-from types import SimpleNamespace
 
 #Third Party Libraries
 import pyodbc
@@ -17,12 +16,21 @@ import pytest
 from app_samples import lifecycle
 from credentials import MissingSecret
 from execution.broker import BrokerOrder, BrokerUnavailable
-from fill_samples import CommitCounter, add_bracket, add_strategy, message, positions
+from fill_samples import CommitCounter, FailingConnection, add_bracket, add_strategy, message, positions
+from fills.catch_up import CatchUpResult
+from fills.handler import Alert
 from fills.stream import FillStream
 from storage.connections import DatabaseNotConfigured
+from storage.fills import get_catch_up_time
 
 class KeepOpen(CommitCounter):
     """The test connection, which the stream may 'close' without ending the test's transaction"""
+
+    def close(self):
+        pass
+
+class FailingKeepOpen(FailingConnection):
+    """A FailingConnection that stays open when the stream closes it"""
 
     def close(self):
         pass
@@ -200,7 +208,7 @@ def test_failing_catch_up_is_alerted_once_and_its_recovery_once(bot_conn, sent, 
         answer = answers.pop(0)
         if answer is not None:
             raise answer
-        return SimpleNamespace(found_anything=False, alerts=[])
+        return CatchUpResult(complete_to=datetime(2026, 11, 2, 15, 0))
 
     monkeypatch.setattr("fills.stream.catch_up", flaky)
     stream = make_stream(KeepOpen(bot_conn), sent)
@@ -219,7 +227,7 @@ def scripted(monkeypatch, *answers):
         answer = answers.pop(0)
         if answer is not None:
             raise answer
-        return SimpleNamespace(found_anything=False, alerts=[])
+        return CatchUpResult(complete_to=datetime(2026, 11, 2, 15, 0))
 
     monkeypatch.setattr("fills.stream.catch_up", catch_up)
 
@@ -285,6 +293,67 @@ def test_catch_up_whose_connection_wont_close_logs_and_goes_on(bot_conn, sent, c
 
     assert sent == []
     assert "Couldn't close the catch-up's connection" in caplog.text
+
+def test_only_a_finished_catch_up_moves_the_next_ones_start(bot_conn, sent):
+    """Save the time of a catch-up that ran to the end, never of one Alpaca didn't answer"""
+    make_stream(KeepOpen(bot_conn), sent, DownBroker()).catch_up_once()
+    after_failure = get_catch_up_time(bot_conn)
+
+    make_stream(KeepOpen(bot_conn), sent).catch_up_once()
+
+    assert after_failure is None and get_catch_up_time(bot_conn) is not None
+
+def test_catch_up_time_that_cannot_be_saved_has_its_own_alert_and_recovery(bot_conn, sent, monkeypatch, caplog):
+    """Send what the catch-up found, then say once that only its time couldn't be saved, and once when it can"""
+    def found(*args, send, **kwargs):
+        send(Alert("critical", "found a fill"))
+        return CatchUpResult(complete_to=datetime(2026, 11, 2, 15, 0))
+
+    monkeypatch.setattr("fills.stream.catch_up", found)
+    denied = pyodbc.ProgrammingError("42000", "The UPDATE permission was denied on the object 'fill_catch_up'")
+    conns = [FailingKeepOpen(bot_conn, "UPDATE fill_catch_up", denied)] * 2 + [KeepOpen(bot_conn)]
+    stream = make_stream(None, sent, connect=connections(*conns))
+
+    for _ in range(3):
+        stream.catch_up_once()
+
+    assert [text for _, text in sent] == [
+        "found a fill",
+        f"The fill stream's catch-up works, but where it got to couldn't be saved (ProgrammingError: {denied}). The "
+        "next one asks Alpaca for the same fills again; no fill is lost.",
+        "Where the fill stream's catch-up got to is saved again."]
+    assert "Traceback" in caplog.text
+
+def test_fills_found_before_alpaca_stops_answering_are_still_alerted(bot_conn, sent, monkeypatch):
+    """Send the alerts of what a catch-up recorded before it stopped partway"""
+    def partway(*args, send, **kwargs):
+        send(Alert("trades", "Manual trade recorded"))
+        raise BrokerUnavailable("timeout")
+
+    monkeypatch.setattr("fills.stream.catch_up", partway)
+
+    make_stream(KeepOpen(bot_conn), sent).catch_up_once()
+
+    assert (sent, get_catch_up_time(bot_conn)) == ([("trades", "Manual trade recorded")], None)
+
+def test_unreadable_order_is_alerted_again_after_it_recovered(bot_conn, sent):
+    """Alert an order the catch-up can't read once each time it breaks, and once each time it can be read again"""
+    add_bracket(bot_conn, add_strategy(bot_conn), legs=False)
+    broker = SilentBroker()
+    answers = [TypeError("no quantity"), TypeError("no quantity"), None, TypeError("no quantity")]
+
+    def get_order(alpaca_order_id):
+        answer = answers.pop(0)
+        if answer is not None:
+            raise answer
+
+    broker.get_order = get_order
+    stream = make_stream(KeepOpen(bot_conn), sent, broker)
+
+    for _ in range(4):
+        stream.catch_up_once()
+
+    assert ["can't read order" in text for _, text in sent] == [True, False, True]
 
 def test_catch_up_with_alpaca_down_only_logs(bot_conn, sent):
     """Skip the catch-up quietly when Alpaca doesn't answer; the next one tries again"""

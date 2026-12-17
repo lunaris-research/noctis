@@ -23,7 +23,7 @@ from logger import ChangeLog, trades_log
 from notifications import send
 from storage.connections import CONNECT_ERRORS, get_connection, rollback_quietly
 from storage.events import BOT_CRASHED, insert_bot_event
-from storage.fills import save_broker_event
+from storage.fills import save_broker_event, save_catch_up_time
 
 def _utc_now() -> datetime:
     """Return the current UTC time without a time zone, as the database stores it"""
@@ -32,6 +32,7 @@ def _utc_now() -> datetime:
 LISTENER_STOPPED = "the trade-updates listener stopped"
 CATCH_UP_DATABASE = "database"
 CATCH_UP_RUN = "catch_up"
+CATCH_UP_TIME = "catch_up_time"
 
 def _aware_now() -> datetime:
     """Return the current time in UTC, timezone-aware"""
@@ -63,6 +64,8 @@ class FillStream:
         self.notify = notify
         self.alerted = set()
         self.catch_up_problems = ChangeLog(trades_log)
+        self.unreadable = ChangeLog(trades_log)
+        """The fills and orders the catch-up can't read"""
         self.stream_conn = None
         self.stream = None
         if api_key is not None:
@@ -148,10 +151,26 @@ class FillStream:
         except pyodbc.Error as error:
             trades_log.warning(f"Couldn't close the catch-up's connection ({type(error).__name__}: {error})")
 
+    def _save_catch_up_time(self, conn, complete_to: datetime, now: datetime):
+        """Save where the catch-up got to; a failure is alerted once, since the next one only asks again"""
+        try:
+            save_catch_up_time(conn, complete_to, now)
+            conn.commit()
+        except Exception as error:
+            rollback_quietly(conn, "the catch-up's time")
+            trades_log.error("Couldn't save where the catch-up got to", exc_info=error)
+            self.catch_up_problems.failed(CATCH_UP_TIME, "The fill stream's catch-up works, but where it got to "
+                                          f"couldn't be saved ({type(error).__name__}: {error}). The next one asks "
+                                          "Alpaca for the same fills again; no fill is lost.", self._alert_critical)
+            return
+        self.catch_up_problems.recovered(CATCH_UP_TIME, "Where the fill stream's catch-up got to is saved again.",
+                                         self._alert_critical)
+
     def catch_up_once(self):
         """Run one catch-up with a fresh connection; log instead of raising
 
-        Alerts once when the database or the catch-up stops working, and once when a catch-up runs to the end again.
+        One that ran to the end saves up to when it found every fill, where the next one starts. Alerts once when the
+        database, the catch-up or that save stops working, and once when it works again.
         """
         try:
             conn = self.connect()
@@ -161,13 +180,15 @@ class FillStream:
                                           self._alert_critical)
             return
         try:
-            result = catch_up(conn, self.broker, _utc_now())
+            started = _utc_now()
+            result = catch_up(conn, self.broker, started, watch=self.unreadable, alert=self._alert_critical,
+                              send=lambda found: self.send_alerts([found]))
             if result.found_anything:
                 insert_bot_event(conn, "fill_catch_up", f"{result.fills} missed fills, {result.status_changes} "
                                                         f"status changes, {result.retried} fills retried, "
-                                                        f"{result.untracked} option fills kept raw only")
+                                                        f"{result.untracked} fills kept raw only")
                 conn.commit()
-            self.send_alerts(result.alerts)
+            self._save_catch_up_time(conn, result.complete_to, started)
             self.catch_up_problems.recovered(CATCH_UP_DATABASE, "The fill stream's catch-up reaches the database "
                                              "again.", self._alert_critical)
             self.catch_up_problems.recovered(CATCH_UP_RUN, "The fill stream's catch-up runs to the end again.",
@@ -176,7 +197,7 @@ class FillStream:
             trades_log.warning(f"Catch-up skipped, Alpaca didn't answer: {error}")
         except Exception as error:
             rollback_quietly(conn, "the fill stream's catch-up")
-            trades_log.error(f"Catch-up failed: {type(error).__name__}: {error}")
+            trades_log.error(f"Catch-up failed: {type(error).__name__}: {error}", exc_info=error)
             self.catch_up_problems.failed(CATCH_UP_RUN, f"The fill stream's catch-up failed ({type(error).__name__}: "
                                           f"{error}). It tries again every minute.", self._alert_critical)
         finally:

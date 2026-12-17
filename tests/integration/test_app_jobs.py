@@ -25,6 +25,7 @@ from engine_samples import CALENDAR, Buyer, ny
 from execution import BrokerUnavailable, settle_stuck_orders, unsettled_orders
 from execution.broker import BrokerOrder
 from exit_samples import bracket_position
+from fills.handler import Alert
 from risk_samples import add_strategy, as_admin, ticker_id
 from storage.connections import to_db_time
 from storage.orders import insert_order
@@ -878,7 +879,7 @@ def test_audit_settles_and_catches_up_first_on_the_first_tick_with_a_calendar(bo
     order = []
     audit = audit_recorder(order)
     run = services(bot_conn, audit=audit, settle=lambda conn, broker, now, **kwargs: order.append("settle") or [],
-                   catch_up=lambda conn, broker, now: order.append("catch_up"))
+                   catch_up=lambda conn, broker, now, **kwargs: order.append("catch_up"))
 
     tick(bot_state(), run, at("08:00"))
 
@@ -930,7 +931,7 @@ def test_audit_is_skipped_when_the_fill_catch_up_fails(bot_conn):
     """Skip the audit and alert once while missed fills can't be caught up, and audit once a tick catches up"""
     audit, notes, failures = audit_recorder(), Notes(), [DOWN]
 
-    def catch_up(conn, broker, now):
+    def catch_up(conn, broker, now, **kwargs):
         if failures:
             raise failures.pop()
 
@@ -944,11 +945,13 @@ def test_audit_is_skipped_when_the_fill_catch_up_fails(bot_conn):
     assert sum(message.startswith("The end-of-day audit job failed") for message in criticals(notes)) == 1
 
 def test_audit_passes_on_the_fill_catch_ups_alerts(bot_conn):
-    """Send the alerts the fill catch-up returns, as the startup step does"""
+    """Send the alerts of what the fill catch-up recorded, also when it then stops partway"""
     notes = Notes()
 
-    def catch_up(conn, broker, now):
-        return type("Result", (), {"alerts": [("critical", "missed fill", None), ("trades", "manual buy", "day")]})()
+    def catch_up(conn, broker, now, send, **kwargs):
+        send(Alert("critical", "missed fill"))
+        send(Alert("trades", "manual buy", "day"))
+        raise DOWN
 
     tick(bot_state(), services(bot_conn, notes=notes, catch_up=catch_up), at("08:00"))
 
@@ -959,7 +962,7 @@ def test_audit_runs_after_the_cycle_and_reminders_after_the_audit(bot_conn):
     order = []
     run = services(bot_conn, cycle=lambda inputs, state: order.append("cycle"), audit=audit_recorder(order),
                    reminders=reminder_recorder(order), settle=lambda conn, broker, now, **kwargs: [],
-                   catch_up=lambda conn, broker, now: None)
+                   catch_up=lambda conn, broker, now, **kwargs: None)
 
     tick(bot_state(), run, at("10:00"))
 

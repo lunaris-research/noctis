@@ -26,9 +26,9 @@ def score(candidate: Candidate, entry_model, result) -> Candidate:
         result (ReviewRun): The review's counts; updated in place
 
     Returns:
-        The Candidate with its verdict, or as it was when entry_model is None
+        The Candidate with its verdict, or as it was when entry_model is None or the buy is already skipped
     """
-    if entry_model is None:
+    if entry_model is None or candidate.skips:
         return candidate
     verdict = ml.screen_entry(candidate.signal, candidate.features, entry_model)
     result.scored += 1

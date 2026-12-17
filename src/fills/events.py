@@ -22,7 +22,10 @@ class TradeUpdate:
     """One thing Alpaca reported about one order, whichever way it arrived
 
     Order-level fields (status, filled_quantity, filled_price) describe the whole order after this event;
-    fill fields (execution_id, fill_quantity, fill_price) describe this one fill and are set only on fills.
+    fill fields (execution_id, fill_quantity, fill_price, exact_quantity) describe this one fill and are set only on
+    fills. Quantities are whole shares: the order's are cut, and fill_quantity is how many whole shares this fill
+    brought the order's total up by, so the fills of one order add up to its filled_quantity. exact_quantity is the
+    fill's as Alpaca sent it.
     """
     event_type: str
     alpaca_order_id: str
@@ -40,6 +43,7 @@ class TradeUpdate:
     execution_id: str | None = None
     fill_quantity: int | None = None
     fill_price: Decimal | None = None
+    exact_quantity: Decimal | None = None
 
     @property
     def is_fill(self) -> bool:
@@ -50,17 +54,48 @@ class TradeUpdate:
         """
         return self.event_type in FILL_EVENT_TYPES
 
+    @property
+    def is_cut(self) -> bool:
+        """Check whether the fill has part of a share, which the records can't hold
+
+        Returns:
+            True when fill_quantity isn't exactly what Alpaca filled
+        """
+        return self.exact_quantity is not None and self.exact_quantity != self.fill_quantity
+
 def _decimal(value) -> Decimal | None:
     """Turn one of Alpaca's number strings into a Decimal, keeping None"""
     return None if value is None else Decimal(str(value))
 
 def _shares(value) -> int | None:
-    """Turn one of Alpaca's quantity strings ("5") into an int, keeping None"""
+    """Turn one of Alpaca's quantity strings ("5") into an int, cutting a part of a share, keeping None"""
     return None if value is None else int(Decimal(str(value)))
+
+def _fill_shares(value, filled_after) -> int | None:
+    """Return how many whole shares a fill brought its order's total up by; its own cut count without a usable total"""
+    if value is None:
+        return None
+    quantity, total = Decimal(str(value)), Decimal(str(filled_after or 0))
+    return int(quantity) if total < quantity else int(total) - int(total - quantity)
 
 def _utc(text: str) -> datetime:
     """Turn one of Alpaca's timestamps (nanoseconds, "Z") into naive UTC for the database"""
     return to_db_time(pd.Timestamp(text).floor("us"))
+
+def activity_time(activity) -> datetime | None:
+    """Return when an activity happened, even one that can't be read otherwise
+
+    Parameters:
+        activity (dict): One account activity from Alpaca
+
+    Returns:
+        Its transaction time in naive UTC, or None if that can't be read either
+    """
+    try:
+        moment = _utc(activity["transaction_time"])
+        return None if pd.isna(moment) else moment
+    except UNREADABLE_ERRORS:
+        return None
 
 def from_stream(data: dict) -> TradeUpdate:
     """Read one trade-updates stream message
@@ -87,8 +122,9 @@ def from_stream(data: dict) -> TradeUpdate:
         event_at=_utc(data["timestamp"]),
         raw_json=json.dumps(data),
         execution_id=data.get("execution_id"),
-        fill_quantity=_shares(data.get("qty")),
+        fill_quantity=_fill_shares(data.get("qty"), order.get("filled_qty")),
         fill_price=_decimal(data.get("price")),
+        exact_quantity=_decimal(data.get("qty")),
     )
 
 def from_activity(activity: dict, event_type: str = "catch_up_fill") -> TradeUpdate:
@@ -120,8 +156,9 @@ def from_activity(activity: dict, event_type: str = "catch_up_fill") -> TradeUpd
         event_at=_utc(activity["transaction_time"]),
         raw_json=json.dumps(activity),
         execution_id=activity["id"].split("::")[-1],
-        fill_quantity=_shares(activity["qty"]),
+        fill_quantity=_fill_shares(activity["qty"], activity["cum_qty"]),
         fill_price=_decimal(activity["price"]),
+        exact_quantity=_decimal(activity["qty"]),
     )
 
 def from_broker_order(order, ticker: str, now: datetime) -> TradeUpdate:

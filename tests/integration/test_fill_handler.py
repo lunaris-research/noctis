@@ -4,6 +4,7 @@ Integration tests for fills.handler: how each Alpaca update changes orders, trad
 """
 
 #Standard Library
+from dataclasses import replace
 from datetime import timedelta
 from decimal import Decimal
 
@@ -12,9 +13,11 @@ import pyodbc
 import pytest
 
 #Local Imports
-from fill_samples import (FILLED_AT, NOW, CommitCounter, add_bracket, add_legs, add_sell, add_strategy, fill,
-                          leg_ids, order, positions, status_event, trades)
+from fill_samples import (FILLED_AT, NOW, CommitCounter, StatementLog, add_bracket, add_legs, add_sell, add_strategy,
+                          fill, leg_ids, order, positions, status_event, trades)
 from fills.handler import handle_update, process_update
+from storage.exits import save_close_start
+from storage.orders import save_rejection
 
 @pytest.fixture
 def strategy_id(bot_conn):
@@ -128,6 +131,139 @@ def test_partial_sell_leaves_the_position_open(bot_conn, strategy_id):
 
     position, = positions(bot_conn)
     assert (position.status, position.exit_reason, position.realized_pnl) == ("open", None, None)
+
+def sell_before_the_last_buy_fill(conn, strategy_id, sold):
+    """Fill 4 of a buy of 10, sell this many, then handle the buy's other 6; return the late fill's result"""
+    ids = add_bracket(conn, strategy_id)
+    handle_update(conn, fill("alpaca-buy-1", 4, Decimal("5.00"), "exec-buy-1", filled=4), NOW)
+    add_sell(conn, strategy_id, order(conn, ids["buy"]).position_id, quantity=sold, exit_reason="signal")
+    handle_update(conn, fill("alpaca-sell-1", sold, Decimal("5.10"), "exec-sell-1", side="sell", quantity=sold), NOW)
+    return handle_update(conn, fill("alpaca-buy-1", 6, Decimal("5.00"), "exec-buy-2", filled=10), NOW)
+
+def test_buy_fill_handled_after_the_sell_of_its_shares_closes_the_position(bot_conn, strategy_id):
+    """Close the position when the buy fill that arrives last brings it to 0 shares: 10 x (5.10 - 5.00) = 1.00"""
+    sell_before_the_last_buy_fill(bot_conn, strategy_id, sold=10)
+
+    position, = positions(bot_conn)
+    assert (position.status, position.exit_reason, position.closed_at, position.realized_pnl) == \
+           ("closed", "signal", FILLED_AT, Decimal("1.0000"))
+
+def test_late_buy_fill_reopens_the_position_its_shares_belong_to(bot_conn, strategy_id):
+    """Open a closed position again when a late buy fill leaves it holding shares, and say so"""
+    result = sell_before_the_last_buy_fill(bot_conn, strategy_id, sold=4)
+
+    position, = positions(bot_conn)
+    assert (position.status, position.closed_at, position.exit_reason, position.realized_pnl, position.entry_quantity) \
+           == ("open", None, None, None, 10)
+    (kind, message, _), = result.alerts
+    assert kind == "critical" and "open again with 6 shares" in message
+    assert "sells them when it next closes the position" in message
+
+def test_reopened_position_with_a_started_close_says_the_bot_sells_it_next(bot_conn, strategy_id):
+    """Start the saved close's clock again when its position reopens, and say the next cycle sells the rest"""
+    ids = add_bracket(bot_conn, strategy_id)
+    handle_update(bot_conn, fill("alpaca-buy-1", 4, Decimal("5.00"), "exec-buy-1", filled=4), NOW)
+    position_id = order(bot_conn, ids["buy"]).position_id
+    save_close_start(bot_conn, position_id, FILLED_AT, "signal", None)
+    add_sell(bot_conn, strategy_id, position_id, quantity=4, exit_reason="signal")
+    handle_update(bot_conn, fill("alpaca-sell-1", 4, Decimal("5.10"), "exec-sell-1", side="sell", quantity=4), NOW)
+
+    result = handle_update(bot_conn, fill("alpaca-buy-1", 6, Decimal("5.00"), "exec-buy-2", filled=10), NOW)
+
+    position, = positions(bot_conn)
+    assert (position.status, position.closing_started_at, position.closing_reason) == ("open", NOW, "signal")
+    assert "sells them in its next cycle while the market is open" in result.alerts[0].message
+
+def test_position_is_locked_before_its_sell_is_saved(bot_conn, strategy_id):
+    """Lock the position row before the sell's trade, so a buy fill handled at the same moment is counted too"""
+    _, position_id = open_position(bot_conn, strategy_id)
+    add_sell(bot_conn, strategy_id, position_id)
+    log = StatementLog(bot_conn)
+
+    handle_update(log, fill("alpaca-sell-1", 10, Decimal("5.05"), "exec-sell-1", side="sell"), NOW)
+
+    locked = next(i for i, sql in enumerate(log.statements) if "FROM positions WITH (UPDLOCK" in sql)
+    saved = next(i for i, sql in enumerate(log.statements) if sql.startswith("INSERT INTO trades"))
+    assert locked < saved
+
+def test_position_is_locked_before_a_later_buy_fill_is_saved(bot_conn, strategy_id):
+    """Update the position row before a later buy fill's trade, so a sell handled at the same moment waits for it"""
+    add_bracket(bot_conn, strategy_id)
+    handle_update(bot_conn, fill("alpaca-buy-1", 4, Decimal("5.00"), "exec-1", filled=4), NOW)
+    log = StatementLog(bot_conn)
+
+    handle_update(log, fill("alpaca-buy-1", 6, Decimal("5.00"), "exec-2", filled=10), NOW)
+
+    changed = next(i for i, sql in enumerate(log.statements) if sql.startswith("UPDATE positions"))
+    saved = next(i for i, sql in enumerate(log.statements) if sql.startswith("INSERT INTO trades"))
+    assert changed < saved
+
+def test_manual_dollar_order_records_every_fill(bot_conn):
+    """Record each fill of an order made in dollars, which has no share quantity: 2 + 3 = 5 shares"""
+    conn = CommitCounter(bot_conn)
+    first = replace(fill("alpaca-dashboard-1", 2, Decimal("5.00"), "exec-1", filled=2), requested_quantity=None)
+    second = replace(fill("alpaca-dashboard-1", 3, Decimal("5.00"), "exec-2", filled=5), requested_quantity=None)
+
+    results = [process_update(conn, update, NOW) for update in (first, second)]
+
+    saved = conn.execute("SELECT requested_quantity, filled_quantity FROM orders").fetchone()
+    assert ([result.outcome for result in results], tuple(saved)) == (["handled", "handled"], (5, 5))
+    assert (positions(conn)[0].entry_quantity, len(trades(conn))) == (5, 2)
+
+def test_manual_order_first_seen_at_its_last_fill_is_saved_whole(bot_conn):
+    """Save a manual order whose first fill to arrive already counts shares of an earlier one"""
+    update = replace(fill("alpaca-dashboard-1", 2, Decimal("5.00"), "exec-2", filled=5), requested_quantity=None)
+
+    result = process_update(CommitCounter(bot_conn), update, NOW)
+
+    saved = bot_conn.execute("SELECT requested_quantity, filled_quantity FROM orders").fetchone()
+    assert (result.outcome, tuple(saved)) == ("handled", (5, 5))
+
+def test_bot_order_keeps_the_quantity_it_asked_for(bot_conn, strategy_id):
+    """Refuse more filled shares than a bot order asked for, loudly, instead of changing what was asked"""
+    ids = add_bracket(bot_conn, strategy_id)
+
+    with pytest.raises(pyodbc.IntegrityError, match="ck_orders_filled_quantity"):
+        handle_update(bot_conn, fill("alpaca-buy-1", 11, Decimal("5.00"), "exec-1", quantity=11), NOW)
+
+    assert ids["buy"]
+
+def test_fractional_fill_records_its_whole_shares_and_alerts(bot_conn):
+    """Record 1 of a 1.5-share fill made by hand and say what was cut"""
+    update = fill("alpaca-dashboard-1", Decimal("1.5"), Decimal("5.00"), "exec-1", quantity=Decimal("1.5"))
+
+    result = process_update(CommitCounter(bot_conn), update, NOW)
+
+    assert (result.outcome, trades(bot_conn)[0].quantity) == ("handled", 1)
+    assert [a.kind for a in result.alerts if "A buy fill of 1.5 AAPL is recorded as 1 " in a.message] == ["critical"]
+
+@pytest.mark.parametrize("side", ["buy", "sell"])
+def test_part_shares_of_one_order_add_up_to_whole_ones(bot_conn, strategy_id, side):
+    """Record 1 share when an order's two fills of 0.75 reach 1.5, keeping the first raw"""
+    if side == "sell":
+        open_position(bot_conn, strategy_id)
+    conn, before = CommitCounter(bot_conn), len(trades(bot_conn))
+    halves = [fill("alpaca-dashboard-1", Decimal("0.75"), Decimal("5.00"), f"exec-{number}", side=side,
+                   quantity=Decimal("1.5"), filled=filled)
+              for number, filled in ((1, Decimal("0.75")), (2, Decimal("1.5")))]
+
+    results = [process_update(conn, update, NOW) for update in halves]
+
+    (saved,) = trades(conn)[before:]
+    assert ([result.outcome for result in results], saved.quantity, saved.side) == (["untracked", "handled"], 1, side)
+    assert [a for a in results[1].alerts if f"A {side} fill of 0.75 AAPL is recorded as 1 " in a.message]
+
+def test_fill_below_one_share_is_kept_raw_only_and_alerted_once(bot_conn):
+    """Keep half a share raw, with its ticker, instead of failing on it every minute"""
+    conn = CommitCounter(bot_conn)
+    update = fill("alpaca-dashboard-1", Decimal("0.5"), Decimal("5.00"), "exec-1", quantity=Decimal("0.5"))
+
+    first, again = process_update(conn, update, NOW), process_update(conn, update, NOW)
+
+    assert (first.outcome, trades(conn), raw_events(conn)[0]) == \
+           ("untracked", [], ("untracked_fill", "AAPL", "alpaca-dashboard-1"))
+    assert "0.5 AAPL" in first.alerts[0].message and "whole shares" in first.alerts[0].message
+    assert again.alerts == []
 
 def test_exit_sell_uses_the_orders_exit_reason(bot_conn, strategy_id):
     """Close with the reason exits saved on the sell order"""
@@ -264,6 +400,37 @@ def test_late_rejection_saves_a_reason_and_alerts(bot_conn, strategy_id):
 
     assert (order(bot_conn, ids["buy"]).status, bool(order(bot_conn, ids["buy"]).reject_reason)) == ("rejected", True)
     assert result.alerts[0][0] == "critical"
+
+def test_late_rejection_never_replaces_the_real_reason(bot_conn, strategy_id):
+    """Keep Alpaca's own reason and stay quiet when the stream reports a rejection already saved and alerted"""
+    ids = add_bracket(bot_conn, strategy_id)
+    bot_conn.execute("UPDATE orders SET [status] = 'submitting' WHERE order_id = ?", ids["buy"])
+    save_rejection(bot_conn, ids["buy"], "insufficient buying power")
+
+    result = handle_update(bot_conn, status_event("rejected", "alpaca-buy-1", side="buy", order_type="market"), NOW)
+
+    assert (order(bot_conn, ids["buy"]).reject_reason, result.alerts) == ("insufficient buying power", [])
+
+def test_late_rejection_of_a_finished_order_is_never_alerted(bot_conn, strategy_id):
+    """Say nothing about a rejection of an order that already filled: nothing changed"""
+    ids, _ = open_position(bot_conn, strategy_id)
+
+    result = handle_update(bot_conn, status_event("rejected", "alpaca-buy-1", side="buy", order_type="market"), NOW)
+
+    assert (order(bot_conn, ids["buy"]).status, order(bot_conn, ids["buy"]).reject_reason, result.alerts) == (
+        "filled", None, [])
+
+def test_older_status_never_replaces_a_partly_filled_one(bot_conn, strategy_id):
+    """Keep partially_filled when an "accepted" from before the fill arrives late, and still take a cancel"""
+    ids = add_bracket(bot_conn, strategy_id)
+    handle_update(bot_conn, fill("alpaca-buy-1", 4, Decimal("5.00"), "exec-1", filled=4), NOW)
+
+    handle_update(bot_conn, status_event("new", "alpaca-buy-1", side="buy", order_type="market"), NOW)
+    late = order(bot_conn, ids["buy"]).status
+    handle_update(bot_conn, status_event("canceled", "alpaca-buy-1", side="buy", order_type="market"), NOW)
+
+    row = order(bot_conn, ids["buy"])
+    assert (late, row.status, row.filled_quantity) == ("partially_filled", "canceled", 4)
 
 def test_process_saves_the_raw_event_before_handling(bot_conn, strategy_id):
     """Commit the broker_events row first, then the handled rows"""

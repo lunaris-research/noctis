@@ -67,7 +67,8 @@ def fill_seen(conn, fill_id: str) -> bool:
     """Check whether a fill was already saved to broker_events, handled or not
 
     A message saved unreadable (no Alpaca order ID) doesn't count, so the catch-up records that fill from Alpaca's
-    activity. A fill kept raw only as "untracked_..." (an option) counts, so the catch-up doesn't keep finding it.
+    activity. A fill kept raw only as "untracked_..." (an option, or less than a share) counts, so the catch-up
+    doesn't keep finding it.
 
     Parameters:
         conn (Connection): An open database connection
@@ -111,7 +112,7 @@ def find_order_row(conn, alpaca_order_id: str | None, client_order_id: str | Non
     """
     select = ("SELECT o.order_id, o.client_order_id, o.alpaca_order_id, o.side, o.order_type, o.[status], "
               "o.requested_quantity, o.filled_quantity, o.strategy_id, s.strategy, o.ticker_id, o.signal_id, "
-              "o.position_id, o.parent_order_id, o.exit_reason "
+              "o.position_id, o.parent_order_id, o.exit_reason, o.reject_reason "
               "FROM orders o JOIN strategies s ON s.strategy_id = o.strategy_id ")
     cursor = conn.cursor()
     row = None
@@ -124,11 +125,12 @@ def find_order_row(conn, alpaca_order_id: str | None, client_order_id: str | Non
     return {column[0]: value for column, value in zip(row.cursor_description, row)}
 
 def update_order_from_broker(conn, order_id: int, alpaca_order_id: str, status: str, filled_quantity: int,
-                             filled_price: Decimal | None):
+                             filled_price: Decimal | None) -> int:
     """Copy Alpaca's latest version onto an order, never moving it backwards
 
-    A final status (filled, canceled, expired, rejected, replaced) is never overwritten, filled_quantity never
-    goes down, and a missing price keeps the saved one. Doesn't commit.
+    A final status (filled, canceled, expired, rejected, replaced) is never overwritten. Another status that comes
+    with fewer filled shares than the row has is older, so the saved one stays. filled_quantity never goes down, and a
+    missing price keeps the saved one. Doesn't commit.
 
     Parameters:
         conn (Connection): An open database connection
@@ -137,18 +139,38 @@ def update_order_from_broker(conn, order_id: int, alpaca_order_id: str, status: 
         status (str): Alpaca's status, e.g. "filled"
         filled_quantity (int): Shares filled so far
         filled_price (Decimal | None): Alpaca's average fill price, None if unknown
+
+    Returns:
+        How many rows have that order_id (0 or 1)
     """
-    conn.cursor().execute(
+    never_older = int(status in FINAL_STATUSES)
+    cursor = conn.cursor()
+    cursor.execute(
         "UPDATE orders SET "
         "alpaca_order_id = COALESCE(alpaca_order_id, ?), "
-        f"[status] = CASE WHEN [status] IN ({', '.join('?' * len(FINAL_STATUSES))}) THEN [status] ELSE ? END, "
+        f"[status] = CASE WHEN [status] IN ({', '.join('?' * len(FINAL_STATUSES))}) THEN [status] "
+        "WHEN ? = 0 AND ? < filled_quantity THEN [status] ELSE ? END, "
         "filled_price = CASE WHEN ? >= filled_quantity AND ? IS NOT NULL THEN ? ELSE filled_price END, "
         "filled_quantity = CASE WHEN ? > filled_quantity THEN ? ELSE filled_quantity END "
         "WHERE order_id = ?",
-        (alpaca_order_id, *FINAL_STATUSES, status, filled_quantity, filled_price, filled_price,
-         filled_quantity, filled_quantity, order_id),
+        (alpaca_order_id, *FINAL_STATUSES, never_older, filled_quantity, status, filled_quantity, filled_price,
+         filled_price, filled_quantity, filled_quantity, order_id),
     )
     db_log.debug(f"orders updated from Alpaca: order_id {order_id} reported {status}, {filled_quantity} filled")
+    return cursor.rowcount
+
+def raise_requested_quantity(conn, order_id: int, quantity: int):
+    """Raise how many shares an order asked for when more have filled, for a manual order made in dollars
+
+    Such an order has no share quantity at Alpaca, so the row starts with what had filled. Doesn't commit.
+
+    Parameters:
+        conn (Connection): An open database connection
+        order_id (int): The manual order's row
+        quantity (int): Shares filled so far
+    """
+    conn.cursor().execute("UPDATE orders SET requested_quantity = ? WHERE order_id = ? AND requested_quantity < ?",
+                          (quantity, order_id, quantity))
 
 def set_order_price_from_trades(conn, order_id: int):
     """Set an order's average fill price from its trades, for a fill that arrived without one
@@ -161,7 +183,7 @@ def set_order_price_from_trades(conn, order_id: int):
     """
     conn.cursor().execute(
         "UPDATE orders SET filled_price = "
-        "(SELECT SUM(quantity * fill_price) / SUM(quantity) FROM trades WHERE order_id = ?) "
+        "(SELECT SUM(quantity * fill_price) / SUM(quantity) FROM v_trades_current WHERE order_id = ?) "
         "WHERE order_id = ?",
         (order_id, order_id),
     )
@@ -285,6 +307,19 @@ def add_to_position(conn, position_id: int, quantity: int, price: Decimal):
         (quantity, price, quantity, quantity, position_id),
     )
 
+def lock_position(conn, position_id: int):
+    """Hold a position's row until the transaction ends, so another connection's fill of it waits
+
+    Taken before a sell's trade is saved; a buy fill takes the same lock in add_to_position. Whoever comes second
+    then counts the other's shares. Doesn't commit.
+
+    Parameters:
+        conn (Connection): An open database connection
+        position_id (int): The position's row
+    """
+    conn.cursor().execute("SELECT position_id FROM positions WITH (UPDLOCK, ROWLOCK) WHERE position_id = ?",
+                          (position_id,)).fetchone()
+
 def get_position(conn, position_id: int) -> dict:
     """Return the columns of a position the fill stream needs
 
@@ -341,6 +376,8 @@ def insert_trade(conn, *, fill_id: str, side: str, quantity: int, filled_at: dat
 def get_position_totals(conn, position_id: int) -> dict:
     """Return a position's shares still held and the money in and out, calculated from its trades
 
+    A corrected trade counts once, as its correction says.
+
     Parameters:
         conn (Connection): An open database connection
         position_id (int): The position's row
@@ -352,7 +389,7 @@ def get_position_totals(conn, position_id: int) -> dict:
         "SELECT COALESCE(SUM(CASE WHEN side = 'sell' THEN -quantity ELSE quantity END), 0) AS shares_held, "
         "COALESCE(SUM(CASE WHEN side = 'buy' THEN quantity * fill_price END), 0) AS bought, "
         "COALESCE(SUM(CASE WHEN side = 'sell' THEN quantity * fill_price END), 0) AS sold "
-        "FROM trades WHERE position_id = ?",
+        "FROM v_trades_current WHERE position_id = ?",
         (position_id,),
     ).fetchone()
     return {"shares_held": row.shares_held, "bought": Decimal(row.bought), "sold": Decimal(row.sold)}
@@ -383,6 +420,53 @@ def close_position(conn, position_id: int, closed_at: datetime, exit_reason: str
                           f"closed {cursor.rowcount}")
     db_log.debug(f"positions closed: {position_id} ({exit_reason}, {realized_pnl})")
 
+def reopen_position(conn, position_id: int, reopened_at: datetime) -> bool:
+    """Mark a closed position open again, dropping when, why and its profit or loss
+
+    For a buy fill handled after the position closed. A close start saved on it stays, its time moved to reopened_at,
+    so the exits finish that close and count its minutes from now. Doesn't commit.
+
+    Parameters:
+        conn (Connection): An open database connection
+        position_id (int): The position's row
+        reopened_at (datetime): The time now, naive UTC
+
+    Returns:
+        True if a close start is saved on it, so the exits sell it
+
+    Raises:
+        LookupError if the position isn't closed
+    """
+    cursor = conn.cursor()
+    cursor.execute(
+        "UPDATE positions SET [status] = 'open', closed_at = NULL, exit_reason = NULL, realized_pnl = NULL, "
+        "closing_started_at = CASE WHEN closing_started_at IS NOT NULL THEN ? END "
+        "OUTPUT INSERTED.closing_started_at WHERE position_id = ? AND [status] = 'closed'",
+        (reopened_at, position_id),
+    )
+    row = cursor.fetchone()
+    if row is None:
+        raise LookupError(f"Expected to reopen 1 closed position with position_id {position_id}, reopened 0")
+    db_log.debug(f"positions reopened: {position_id}")
+    return row.closing_started_at is not None
+
+def get_last_sell(conn, position_id: int) -> dict | None:
+    """Return when and why a position's newest sell filled
+
+    Parameters:
+        conn (Connection): An open database connection
+        position_id (int): The position's row
+
+    Returns:
+        {"filled_at", "exit_reason"}, or None if it has no sell
+    """
+    row = conn.cursor().execute(
+        "SELECT TOP 1 filled_at, exit_reason FROM v_trades_current WHERE position_id = ? AND side = 'sell' "
+        "ORDER BY filled_at DESC, trade_id DESC",
+        (position_id,),
+    ).fetchone()
+    return None if row is None else {"filled_at": row.filled_at, "exit_reason": row.exit_reason}
+
 def get_open_positions_for_ticker(conn, ticker_id: int) -> list:
     """Return a ticker's open positions with shares held, manual positions first, then oldest first
 
@@ -400,7 +484,7 @@ def get_open_positions_for_ticker(conn, ticker_id: int) -> list:
         "COALESCE(SUM(CASE WHEN t.side = 'sell' THEN -t.quantity ELSE t.quantity END), 0) AS shares_held "
         "FROM positions p "
         "JOIN strategies s ON s.strategy_id = p.strategy_id "
-        "LEFT JOIN trades t ON t.position_id = p.position_id "
+        "LEFT JOIN v_trades_current t ON t.position_id = p.position_id "
         "WHERE p.ticker_id = ? AND p.[status] = 'open' "
         "GROUP BY p.position_id, s.strategy, p.opened_at "
         "ORDER BY CASE WHEN s.strategy = 'manual' THEN 0 ELSE 1 END, p.opened_at, p.position_id",
@@ -433,7 +517,7 @@ def get_unhandled_fills(conn) -> list:
             for row in rows]
 
 def get_last_event_time(conn) -> datetime | None:
-    """Return Alpaca's time of the newest saved event, where the next catch-up starts from
+    """Return Alpaca's time of the newest saved event, which the catch-up always looks back to
 
     Parameters:
         conn (Connection): An open database connection
@@ -442,6 +526,35 @@ def get_last_event_time(conn) -> datetime | None:
         The latest event_at (naive UTC), or None if nothing is saved yet
     """
     return conn.cursor().execute("SELECT MAX(event_at) FROM broker_events").fetchone()[0]
+
+def get_catch_up_time(conn) -> datetime | None:
+    """Return up to when a catch-up has found every fill
+
+    Parameters:
+        conn (Connection): An open database connection
+
+    Returns:
+        Naive UTC, or None if none has finished yet
+    """
+    row = conn.cursor().execute("SELECT completed_at FROM fill_catch_up").fetchone()
+    return None if row is None else row.completed_at
+
+def save_catch_up_time(conn, completed_at: datetime, now: datetime):
+    """Save up to when a catch-up found every fill; an older time never replaces a newer one
+
+    Except a saved time later than now, left by a clock that ran ahead: it would hide the fills in between. Doesn't
+    commit.
+
+    Parameters:
+        conn (Connection): An open database connection
+        completed_at (datetime): The catch-up's complete_to, naive UTC
+        now (datetime): The time now, naive UTC
+    """
+    cursor = conn.cursor()
+    cursor.execute("UPDATE fill_catch_up SET completed_at = CASE WHEN completed_at < ? OR completed_at > ? THEN ? "
+                   "ELSE completed_at END", (completed_at, now, completed_at))
+    if cursor.rowcount == 0:
+        cursor.execute("INSERT INTO fill_catch_up (completed_at) VALUES (?)", (completed_at,))
 
 def get_open_orders(conn) -> list:
     """Return orders Alpaca knows that aren't in a final status yet, for the catch-up to look up

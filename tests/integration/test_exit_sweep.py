@@ -17,9 +17,11 @@ import exits.sweep
 from execution.broker import BrokerOrder, OrderRejected
 from exits import ExitWatch, ShareBook, close_position, run_exits
 from exit_samples import (CALENDAR, MIDDAY, OPEN, CommitCounter, FakeExitBroker, add_strategy, alpaca_unavailable,
-                          bracket_position, sell_rows, strategy_id, ticker_id)
+                          bracket_position, leg, sell_rows, strategy_id, ticker_id)
+from fill_samples import FailingConnection
 from risk_samples import add_signal
-from storage.fills import update_order_from_broker
+from storage.exits import save_close_start
+from storage.fills import reopen_position, update_order_from_broker
 from storage.orders import insert_order
 
 CLOSE_START = datetime(2026, 11, 9, 20, 50)
@@ -197,7 +199,7 @@ def test_rejected_signal_sell_is_retried_next_cycle_with_its_reason(conn, alerts
     """Try a failed signal close again at the next sweep, mid-day, still as a signal sell"""
     sample = bracket_position(conn, add_strategy(conn))
     broker = FakeExitBroker(sample["orders"], positions={"AAPL": 10}, sell_error=OrderRejected("halted"))
-    close_position(sample["position"], "signal", conn, broker, now=MIDDAY, sleep=[].append)
+    close_position(sample["position"], "signal", conn, broker, now=MIDDAY, watch=ExitWatch(), sleep=[].append)
     broker.sell_error = None
 
     report = sweep(conn, broker, MIDDAY + timedelta(minutes=1), ExitWatch())
@@ -572,3 +574,114 @@ def test_old_handoff_is_judged_by_the_positions_own_legs(conn, alerts, health, o
           OPEN + timedelta(minutes=1), watch)
 
     assert (position_id in watch.closing, len(health)) == (kept, 0 if kept else 1)
+
+SELL_DENIED = pyodbc.ProgrammingError("42000", "The INSERT permission was denied on the object 'orders'")
+"""What a sell row that can't be saved raises"""
+
+def cut_off_signal_close(conn, holding_type="swing", at=MIDDAY) -> tuple:
+    """Close a position for a signal, its cancels saved and its sell row refused; return (sample, signal, broker)"""
+    strategy = add_strategy(conn, "swinger", holding_type)
+    sample, signal_id = bracket_position(conn, strategy, holding_type=holding_type), add_signal(conn, strategy, at)
+    broker = FakeExitBroker(sample["orders"], positions={"AAPL": 10})
+    with pytest.raises(pyodbc.ProgrammingError, match="INSERT permission"):
+        close_position(sample["position"], "signal", FailingConnection(conn, "INSERT INTO orders", SELL_DENIED),
+                       broker, now=at, watch=ExitWatch(), sleep=[].append, signal_id=signal_id)
+    return sample, signal_id, broker
+
+def test_close_cut_off_before_its_sell_was_saved_is_finished_after_a_restart(conn, alerts):
+    """Sell an unprotected swing position for its signal when a restart lost the watch before any sell row saved"""
+    sample, signal_id, broker = cut_off_signal_close(conn)
+
+    report = sweep(conn, broker, MIDDAY + timedelta(minutes=1), ExitWatch())
+
+    (sell,) = sell_rows(conn, sample["position"]["position_id"])
+    assert ([result.status for result in report.results], broker.sells()) == (["sent"], [("AAPL", 10)])
+    assert (sell.exit_reason, sell.signal_id) == ("signal", signal_id)
+
+def test_restarted_close_keeps_its_stuck_clock(conn, alerts):
+    """Alert a close stuck since before the restart in its first sweep, counted from its saved start"""
+    _, _, broker = cut_off_signal_close(conn)
+    broker.positions_error, restarted = alpaca_unavailable(), ExitWatch()
+
+    sweep(conn, broker, MIDDAY + timedelta(minutes=5), restarted)
+    sweep(conn, broker, MIDDAY + timedelta(minutes=6), restarted)
+
+    assert len([alert for alert in alerts if "still open 3 minutes" in alert]) == 1
+
+def test_restarted_close_keeps_its_signal_at_the_end_of_the_day(conn, alerts):
+    """Retry a day position's started signal close as a signal sell, also once the end-of-day close is due"""
+    sample, signal_id, broker = cut_off_signal_close(conn, "day", CLOSE_START - timedelta(minutes=1))
+
+    sweep(conn, broker, CLOSE_START, ExitWatch())
+
+    (sell,) = sell_rows(conn, sample["position"]["position_id"])
+    assert (sell.exit_reason, sell.signal_id) == ("signal", signal_id)
+
+def test_restarted_close_from_an_earlier_session_is_never_dropped(conn, alerts, health):
+    """Finish a close started in an earlier session, even while its legs still look alive in the database"""
+    sample = swing_from_friday(conn)
+    save_close_start(conn, sample["position"]["position_id"], FRIDAY_AFTERNOON, "signal", None)
+    broker = FakeExitBroker(sample["orders"], positions={"AAPL": 10})
+
+    report = sweep(conn, broker, OPEN + timedelta(minutes=1), ExitWatch())
+
+    assert ([result.status for result in report.results], health) == (["sent"], [])
+
+def test_close_whose_sell_row_never_saves_alerts_its_failure_and_that_it_is_stuck(conn, alerts):
+    """Alert once that a close fails on the database and once that it's stuck, its stop and target already gone"""
+    sample = bracket_position(conn, add_strategy(conn))
+    broker, watch = FakeExitBroker(sample["orders"], positions={"AAPL": 10}), ExitWatch()
+    failing = FailingConnection(conn, "INSERT INTO orders", SELL_DENIED)
+
+    reports = [sweep(failing, broker, CLOSE_START + timedelta(minutes=minute), watch) for minute in range(6)]
+
+    assert {result.status for report in reports for result in report.results} == {"database_down"}
+    assert (broker.orders["stop-1"].status, broker.sells()) == ("canceled", [])
+    assert [("failed on the database" in alert, "still open 3 minutes" in alert) for alert in alerts] == [
+        (True, False), (False, True)]
+
+def test_unsaved_start_of_a_position_that_closed_is_ended_once(conn, alerts):
+    """Say once that the unsaved start no longer matters when the position closed without the bot's sell"""
+    sample, watch = bracket_position(conn, add_strategy(conn)), ExitWatch()
+    position_id, broker = sample["position"]["position_id"], FakeExitBroker(sample["orders"])
+    watch.start(position_id, "signal", MIDDAY)
+    watch.unsaved_starts.failed(position_id, "not saved")
+    conn.execute("UPDATE positions SET [status] = 'closed', closed_at = ?, exit_reason = 'stop_loss' "
+                 "WHERE position_id = ?", MIDDAY, position_id)
+
+    sweep(conn, broker, MIDDAY + timedelta(minutes=1), watch)
+    sweep(conn, broker, MIDDAY + timedelta(minutes=2), watch)
+
+    assert alerts == [f"The start of closing position {position_id} no longer matters: the position is closed."]
+
+def test_signal_close_with_an_unsaved_start_is_finished_by_the_next_sweep(conn, alerts):
+    """Sell in the next sweep when a signal's close had to wait for a cancel and its start couldn't be saved"""
+    sample, watch = bracket_position(conn, add_strategy(conn)), ExitWatch()
+    broker = FakeExitBroker(sample["orders"], positions={"AAPL": 10})
+    broker.polls = {"target-1": [leg(sample, "target", "pending_cancel")]}
+    denied = pyodbc.ProgrammingError("42000", "The UPDATE permission was denied on the object 'positions'")
+    waiting = close_position(sample["position"], "signal",
+                             FailingConnection(conn, "UPDATE positions SET closing_started_at", denied), broker,
+                             now=MIDDAY, watch=watch, sleep=[].append)
+    broker.polls = {"target-1": [leg(sample, "target", "canceled")]}
+
+    sweep(conn, broker, MIDDAY + timedelta(minutes=1), watch)
+
+    assert (waiting.status, broker.sells(), watch.unsaved_starts.failing) == (
+        "cancel_pending", [("AAPL", 10)], set())
+
+def test_position_reopened_after_its_close_is_sold_without_a_stuck_alert(conn, alerts):
+    """Sell the shares a late buy fill left in a closed position, its close clock started again when it reopened"""
+    sample, _, broker = cut_off_signal_close(conn)
+    position_id = sample["position"]["position_id"]
+    conn.execute("UPDATE positions SET [status] = 'closed', closed_at = ?, exit_reason = 'signal', realized_pnl = 0 "
+                 "WHERE position_id = ?", (MIDDAY, position_id))
+    reopen_position(conn, position_id, MIDDAY + timedelta(hours=1))
+    broker.positions_error = alpaca_unavailable()
+
+    sweep(conn, broker, MIDDAY + timedelta(minutes=61), ExitWatch())
+    quiet = list(alerts)
+    broker.positions_error = None
+    report = sweep(conn, broker, MIDDAY + timedelta(minutes=62), ExitWatch())
+
+    assert (quiet, [result.status for result in report.results], broker.sells()) == ([], ["sent"], [("AAPL", 10)])

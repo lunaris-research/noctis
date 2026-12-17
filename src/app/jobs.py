@@ -302,18 +302,22 @@ def _open_status(state: BotState, services: Services, now: datetime) -> bool:
     state.done["open_status"] = today
     return True
 
+RESTART_KEEPS = "A restart doesn't lift this: the orders and any close in progress are read from the database."
+RESTART_FORGETS = ("Check Alpaca before restarting: the start of a close couldn't be saved, so a restart forgets that "
+                   "close.")
 ORDERS_MISMATCH = (f"Buys blocked: the saved orders may not match Alpaca (`{ANSWER_WRITE}`); exits still run. The bot "
                    "copies them from Alpaca every cycle, and buys stay blocked until they match, or until the position "
-                   "closes when Alpaca has no stop or target for it. Check Alpaca before restarting: a restart forgets "
-                   "a close in progress.")
+                   "closes when Alpaca has no stop or target for it. ")
 ORDERS_MATCH = f"No saved order is in doubt any more (`{ANSWER_WRITE}`); they no longer block buys."
 
 def _alert_failed_writes(state: BotState, services: Services):
     """Alert each save that started failing since the last cycle, and each that works again"""
     alert = lambda message: services.notify("critical", message)
     failing = set(state.cycle_state.failed_writes)
+    forgets = state.cycle_state.exit_watch.unsaved_starts.failing
+    mismatch = ORDERS_MISMATCH + (RESTART_FORGETS if forgets else RESTART_KEEPS)
     for name in sorted(failing):
-        state.write_watch.failed(name, ORDERS_MISMATCH if name == ANSWER_WRITE else
+        state.write_watch.failed(name, mismatch if name == ANSWER_WRITE else
                                  f"Buys blocked: `{name}` saves are failing; exits still run.", alert)
     for name in sorted(state.write_watch.failing - failing):
         state.write_watch.recovered(name, ORDERS_MATCH if name == ANSWER_WRITE else
@@ -374,6 +378,18 @@ def _audit_due(state: BotState, now: datetime) -> bool:
         return True
     return ready_at is not None and state.audit_ran_at < ready_at <= now
 
+def catch_up_fills(state: BotState, services: Services, now: datetime):
+    """Catch up missed fills, sending each alert of what it found at once, so none is lost if it stops partway
+
+    Parameters:
+        state (BotState): What the bot remembers
+        services (Services): Clients and functions
+        now (datetime): The time now, timezone-aware
+    """
+    with_connection(services, lambda conn: services.catch_up(conn, services.broker, to_db_time(now),
+                                                             watch=state.catch_up_watch, alert=_critical(services),
+                                                             send=lambda found: services.notify(*found)))
+
 def _audit(state: BotState, services: Services, now: datetime) -> bool:
     """Settle stuck orders, catch up fills, then audit each day that needs it; a failure skips it, retried later"""
     if not _audit_due(state, now):
@@ -384,9 +400,7 @@ def _audit(state: BotState, services: Services, now: datetime) -> bool:
     stuck = with_connection(services, lambda conn: services.unsettled(conn, now, stuck_seconds=0, watch=watch))
     if stuck:
         raise OrdersStillStuck(f"{len(stuck)} order(s) still unsettled ({', '.join(stuck)}), so the audit waits")
-    result = with_connection(services, lambda conn: services.catch_up(conn, services.broker, to_db_time(now)))
-    for kind, message, asset in getattr(result, "alerts", []):
-        services.notify(kind, message, asset)
+    catch_up_fills(state, services, now)
     reports = with_connection(services, lambda conn: services.audit(conn, services.broker, now, state.calendar,
                                                                     state.audit_watch, alert=_critical(services),
                                                                     notify=services.notify))

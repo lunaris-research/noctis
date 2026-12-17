@@ -71,6 +71,30 @@ LEFT JOIN
 WHERE p.[status] = 'open';
 GO
 
+-- A closed position's profit from its current fills, so a correction moves it everywhere. The stored value is used
+-- when the fills don't add up to a closed position (from_fills = 0: check those trades).
+CREATE OR ALTER VIEW dbo.v_position_pnl
+AS
+SELECT
+    p.position_id,
+    CAST(CASE WHEN f.shares_bought = f.shares_sold THEN f.sold - f.bought ELSE p.realized_pnl END
+         AS DECIMAL(19,4)) AS realized_pnl,
+    CAST(CASE WHEN f.shares_bought = f.shares_sold THEN 1 ELSE 0 END AS BIT) AS from_fills
+FROM dbo.positions p
+LEFT JOIN
+(
+    SELECT
+        position_id,
+        SUM(CASE WHEN side = 'buy'  THEN quantity ELSE 0 END) AS shares_bought,
+        SUM(CASE WHEN side = 'sell' THEN quantity ELSE 0 END) AS shares_sold,
+        SUM(CASE WHEN side = 'buy'  THEN quantity * fill_price ELSE 0 END) AS bought,
+        SUM(CASE WHEN side = 'sell' THEN quantity * fill_price ELSE 0 END) AS sold
+    FROM dbo.v_trades_current
+    GROUP BY position_id
+) f ON f.position_id = p.position_id
+WHERE p.[status] = 'closed';
+GO
+
 -- The trading day is an Eastern-time date, so this is the one bot view that
 -- converts from UTC.
 CREATE OR ALTER VIEW dbo.v_strategy_daily_pnl
@@ -81,11 +105,11 @@ SELECT
     p.holding_type,
     CAST(p.closed_at AT TIME ZONE 'UTC' AT TIME ZONE 'Eastern Standard Time' AS DATE) AS trade_date_et,
     COUNT(*) AS positions_closed,
-    SUM(CASE WHEN p.realized_pnl > 0 THEN 1 ELSE 0 END) AS winning_positions,
-    SUM(p.realized_pnl) AS realized_pnl
+    SUM(CASE WHEN r.realized_pnl > 0 THEN 1 ELSE 0 END) AS winning_positions,
+    SUM(r.realized_pnl) AS realized_pnl
 FROM dbo.positions p
+JOIN dbo.v_position_pnl r ON r.position_id = p.position_id
 JOIN dbo.strategies s ON s.strategy_id = p.strategy_id
-WHERE p.[status] = 'closed'
 GROUP BY
     p.strategy_id,
     s.strategy,
@@ -159,13 +183,13 @@ LEFT JOIN
 LEFT JOIN
 (
     SELECT
-        ticker_id,
+        c.ticker_id,
         COUNT(*) AS closed_positions,
-        SUM(CASE WHEN realized_pnl > 0 THEN 1 ELSE 0 END) AS profitable_trades,
-        SUM(realized_pnl) AS total_realized_pnl
-    FROM dbo.positions
-    WHERE [status] = 'closed'
-    GROUP BY ticker_id
+        SUM(CASE WHEN r.realized_pnl > 0 THEN 1 ELSE 0 END) AS profitable_trades,
+        SUM(r.realized_pnl) AS total_realized_pnl
+    FROM dbo.positions c
+    JOIN dbo.v_position_pnl r ON r.position_id = c.position_id
+    GROUP BY c.ticker_id
 ) p ON p.ticker_id = tk.ticker_id;
 GO
 
@@ -178,13 +202,14 @@ SELECT
     s.strategy_id,
     s.ticker_id,
     s.generated_at,
-    p.realized_pnl AS label_pnl,
-    CASE WHEN p.realized_pnl > 0 THEN 1 ELSE 0 END AS label,
+    r.realized_pnl AS label_pnl,
+    CASE WHEN r.realized_pnl > 0 THEN 1 ELSE 0 END AS label,
     CAST('actual' AS NVARCHAR(10)) AS label_source,
     CAST(NULL AS NVARCHAR(20)) AS label_version
 FROM dbo.signals s
 JOIN dbo.positions p ON p.signal_id = s.signal_id
-WHERE s.side = 'buy' AND p.[status] = 'closed'
+JOIN dbo.v_position_pnl r ON r.position_id = p.position_id
+WHERE s.side = 'buy'
 
 UNION ALL
 

@@ -15,7 +15,7 @@ from engine import CycleState, run_cycle
 from execution import settle_stuck_orders, unsettled_orders
 from fills import catch_up
 from labels import label_shadow_buys
-from logger import ChangeLog, health_log, signals_log
+from logger import ChangeLog, health_log, signals_log, trades_log
 from monitoring import CycleReport, EmptyReader, HealthReader
 from notifications import report_failed, retry_failed, send
 from storage.connections import get_connection
@@ -57,6 +57,7 @@ class BotState:
     when to try again after a try that didn't finish; labels_ran_at and labels_retry_at are the same for the shadow
     labeler, and label_watch the causes shadow buys fail to label with. health_reader reads the heartbeat's values;
     cycle_report is the cycle that ran since the last heartbeat; write_watch the failing saves already alerted;
+    catch_up_watch the fills and orders the fill catch-up can't read;
     digests_sent maps each digest kind to where its last window ended (None until read from bot_events);
     summaries_sent the same for each daily summary's New York date; modes each strategy's last saved mode.
     """
@@ -79,6 +80,7 @@ class BotState:
     health_reader: HealthReader | EmptyReader | None = None
     cycle_report: CycleReport | None = None
     write_watch: ChangeLog = field(default_factory=lambda: ChangeLog(health_log))
+    catch_up_watch: ChangeLog = field(default_factory=lambda: ChangeLog(trades_log))
     audit_watch: AuditWatch = field(default_factory=AuditWatch)
     audit_ran_at: datetime | None = None
     audit_retry_at: datetime | None = None

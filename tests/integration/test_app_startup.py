@@ -12,6 +12,7 @@ import pyodbc
 
 #Local Imports
 from app.environment import Environment
+from app.jobs import tick
 from app.loop import StopFlag
 from app.startup import CRASH_DETAILS_CHARS, Reporter, report_crash, run_bot, run_startup, start_process, stop_process
 from app_samples import Connector, CycleRecorder, at, bot_state, criticals, events, lifecycle, routines, services
@@ -118,9 +119,9 @@ def test_startup_settles_orders_then_catches_up_fills(bot_conn):
     """Settle stuck orders before the fill catch-up, both with the broker, and send the catch-up's alerts"""
     calls, notes = [], Notes()
 
-    def catch_up(conn, broker, now):
+    def catch_up(conn, broker, now, send, **kwargs):
         calls.append("catch_up")
-        return type("Result", (), {"alerts": [Alert("critical", "missed fill")]})()
+        send(Alert("critical", "missed fill"))
 
     run = services(bot_conn, notes=notes, settle=lambda conn, broker, now, **kwargs: calls.append("settle") or [],
                    catch_up=catch_up)
@@ -137,7 +138,7 @@ def test_failed_startup_step_is_alerted_recorded_and_the_next_still_runs(bot_con
     def settle(conn, broker, now, **kwargs):
         raise RuntimeError("boom")
 
-    run = services(bot_conn, notes=notes, settle=settle, catch_up=lambda conn, broker, now: calls.append(1))
+    run = services(bot_conn, notes=notes, settle=settle, catch_up=lambda conn, broker, now, **kwargs: calls.append(1))
 
     run_startup(bot_state(), run, at("09:00"))
 
@@ -197,11 +198,27 @@ def test_startup_catch_up_records_a_manual_fill_with_the_real_catch_up(bot_conn)
     assert [tuple(row) for row in rows] == [("manual", "open", 10)]
     assert not any(message.startswith("Couldn't") for message in criticals(notes))
 
+def test_startup_and_the_audit_share_what_the_catch_up_cannot_read(bot_conn):
+    """Give every catch-up of the bot the same memory of unreadable fills and orders, so each is alerted once"""
+    watches, state = [], bot_state()
+
+    def catch_up(conn, broker, now, watch, alert, **kwargs):
+        watches.append(watch)
+        watch.failed("order", "The catch-up can't read order X", alert)
+
+    notes = Notes()
+    run = services(bot_conn, notes=notes, catch_up=catch_up)
+    run_startup(state, run, at("08:00"))
+    tick(state, run, at("08:00"))
+
+    assert len(watches) == 2 and watches[0] is watches[1]
+    assert criticals(notes).count("The catch-up can't read order X") == 1
+
 def test_failed_catch_up_is_alerted_and_recorded(bot_conn):
     """Alert and record a startup catch-up that fails; the bot still starts"""
     notes = Notes()
 
-    def catch_up_fails(conn, broker, now):
+    def catch_up_fails(conn, broker, now, **kwargs):
         raise RuntimeError("no answer")
 
     run_startup(bot_state(), services(bot_conn, notes=notes, catch_up=catch_up_fails), at("09:00"))

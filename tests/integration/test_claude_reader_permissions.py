@@ -54,7 +54,8 @@ ALLOWED_COLUMNS = [("strategies", "strategy_id, strategy, time_frame, default_ho
                    ("order_reviews", "order_review_id, signal_id, signal_price, check_price, check_price_at, "
                                      "price_feed, price_move, max_price_move, reviewed_at"),
                    ("positions", "position_id, time_frame, holding_type, opened_at, closed_at, [status], "
-                                 "entry_quantity, avg_entry_price, exit_reason, strategy_id, ticker_id, signal_id"),
+                                 "entry_quantity, avg_entry_price, exit_reason, strategy_id, ticker_id, signal_id, "
+                                 "closing_started_at, closing_reason, closing_signal_id"),
                    ("orders", "order_id, client_order_id, alpaca_order_id, side, requested_quantity, filled_quantity, "
                               "order_type, time_in_force, submitted_at, [status], request_price, filled_price, "
                               "reject_reason, strategy_id, ticker_id, signal_id, position_id, parent_order_id, "
@@ -69,6 +70,7 @@ ALLOWED_COLUMNS = [("strategies", "strategy_id, strategy, time_frame, default_ho
                    ("bot_events", "bot_event_id, event_type, occurred_at, strategy_id, process, git_commit"),
                    ("broker_events", "broker_event_id, alpaca_order_id, client_order_id, execution_id, event_type, "
                                      "ticker, event_at, received_at, raw_json"),
+                   ("fill_catch_up", "fill_catch_up_id, completed_at"),
                    ("account_activities", "account_activity_id, alpaca_activity_id, alpaca_order_id, activity_type, "
                                           "activity_at, ticker, side, loaded_at"),
                    ("audit_log", "audit_id, audit_date, audit_type, run_at, fills_at_alpaca, fills_in_db, "
@@ -92,7 +94,7 @@ BLOCKED_TABLES = ["payment_methods", "subscriptions", "expenses"]
 READABLE_VIEWS = ["v_trades_current", "v_open_positions", "v_order_fill_mismatches", "v_open_audit_failures",
                   "v_feature_missing_rates"]
 
-BLOCKED_VIEWS = ["v_strategy_daily_pnl", "v_ticker_stats", "v_signal_labels", "v_training_signals"]
+BLOCKED_VIEWS = ["v_position_pnl", "v_strategy_daily_pnl", "v_ticker_stats", "v_signal_labels", "v_training_signals"]
 
 WRITE_STATEMENTS = ["INSERT INTO tickers (ticker, first_seen) SELECT 'TEST', '2026-01-02' WHERE 1 = 0",
                     "UPDATE tickers SET is_active = 0 WHERE 1 = 0",

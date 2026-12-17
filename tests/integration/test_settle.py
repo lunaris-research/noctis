@@ -18,13 +18,13 @@ import fills.handler
 from execution import (OrderRequest, SettleWatch, orders_blocking_buys, place_order, settle_stuck_orders,
                        unsettled_orders)
 from execution.broker import BrokerOrder, BrokerUnavailable
-from exit_samples import FakeExitBroker
+from exit_samples import OPEN, FakeExitBroker, bracket_position
 from exits import ExitWatch, close_position
 from fill_samples import (NOW, CommitCounter, add_bracket, add_sell, add_strategy, fill, order, positions, ticker_id,
                           trades)
 from fills import process_update
 from fills.catch_up import retry_unhandled
-from storage.exits import get_open_position
+from storage.exits import get_open_position, save_close_start
 from storage.orders import adopt_leg, insert_order
 
 @pytest.fixture
@@ -314,6 +314,17 @@ def test_buys_are_blocked_by_unanswered_orders_and_missing_legs_but_not_unknown_
 
     assert orders_blocking_buys(conn) == ["unanswered", "momentum-AAPL-buy-1"]
 
+def test_buys_are_blocked_by_a_started_close_until_its_cancels_are_final(conn, alerts):
+    """Name a started close's leg that isn't final yet, and nothing for a position that isn't being closed"""
+    strategy = add_strategy(conn)
+    position_id = bracket_position(conn, strategy)["position"]["position_id"]
+    bracket_position(conn, strategy, number=2)
+    untouched = orders_blocking_buys(conn)
+
+    save_close_start(conn, position_id, OPEN, "signal", None)
+
+    assert (untouched, orders_blocking_buys(conn)) == ([], ["exit-1-stop", "exit-1-target"])
+
 def test_repaired_legs_are_cancelled_before_the_position_is_sold(conn, alerts):
     """Cancel both repaired legs and then sell, instead of selling shares the legs still hold at Alpaca"""
     saved = filled_buy_without_legs(conn)
@@ -321,7 +332,8 @@ def test_repaired_legs_are_cancelled_before_the_position_is_sold(conn, alerts):
     settle(conn, Alpaca(momentum_AAPL_buy_1=buy))
     broker = FakeExitBroker(buy.legs, positions={"AAPL": 10})
 
-    result = close_position(get_open_position(conn, saved["position"]), "end_of_day", conn, broker, now=NOW)
+    result = close_position(get_open_position(conn, saved["position"]), "end_of_day", conn, broker, now=NOW,
+                            watch=ExitWatch())
 
     sent = [call[:2] for call in broker.calls if call[0] in ("cancel", "sell")]
     assert (result.status, sent) == ("sent", [("cancel", "alpaca-limit-1"), ("cancel", "alpaca-stop-1"),
@@ -359,7 +371,8 @@ def test_manual_fill_booked_while_its_leg_is_repaired_is_linked_without_a_failur
 
 def close_first_position(conn, position_id, broker, watch=None):
     """Close a position at NOW for the end of the day"""
-    return close_position(get_open_position(conn, position_id), "end_of_day", conn, broker, now=NOW, watch=watch)
+    return close_position(get_open_position(conn, position_id), "end_of_day", conn, broker, now=NOW,
+                          watch=watch or ExitWatch())
 
 @pytest.mark.parametrize("status, filled, sold", [("filled", 10, []), ("canceled", 4, [("AAPL", 6)])])
 def test_repaired_leg_that_already_sold_is_never_sold_again(conn, alerts, status, filled, sold):

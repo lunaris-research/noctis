@@ -70,7 +70,7 @@ def test_each_failing_save_is_alerted_on_its_own(bot_conn):
                                    "`signals` saves work again; they no longer block buys."]
 
 def test_orders_that_may_not_match_alpaca_say_what_clears_them(bot_conn):
-    """Say why buys stop, that the bot repairs it itself and what a restart forgets; then say once that it matches"""
+    """Say why buys stop, that the bot repairs it itself and that a restart lifts nothing; then once that it matches"""
     notes, state = Notes(), bot_state()
     run = services(bot_conn, notes=notes, cycle=CycleRecorder(failed_writes=[{"order_answers"}, set()]))
 
@@ -80,10 +80,21 @@ def test_orders_that_may_not_match_alpaca_say_what_clears_them(bot_conn):
     assert write_alerts(notes) == ["Buys blocked: the saved orders may not match Alpaca (`order_answers`); exits "
                                    "still run. The bot copies them from Alpaca every cycle, and buys stay blocked "
                                    "until they match, or until the position closes when Alpaca has no stop or "
-                                   "target for it. Check Alpaca before restarting: a restart forgets a close in "
-                                   "progress.",
+                                   "target for it. A restart doesn't lift this: the orders and any close in "
+                                   "progress are read from the database.",
                                    "No saved order is in doubt any more (`order_answers`); they no longer block "
                                    "buys."]
+
+def test_orders_alert_warns_about_a_restart_while_a_close_start_is_unsaved(bot_conn):
+    """Say a restart forgets the close, never that it's safe, while a close's start couldn't be saved"""
+    notes, state = Notes(), bot_state()
+    state.cycle_state.exit_watch.unsaved_starts.failed(42, "not saved")
+    run = services(bot_conn, notes=notes, cycle=CycleRecorder(failed_writes=[{"order_answers"}]))
+
+    tick(state, run, at("10:00"))
+
+    (alert,) = write_alerts(notes)
+    assert "Check Alpaca before restarting" in alert and "doesn't lift this" not in alert
 
 def test_failing_save_is_alerted_even_when_the_heartbeat_cant_be_saved(bot_conn):
     """Alert a failing save although the heartbeat itself fails (the database may be the problem)"""

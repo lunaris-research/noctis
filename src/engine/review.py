@@ -197,8 +197,9 @@ def _one(conn, candidate: Candidate, context: RiskContext, facts, stamp: SignalS
     signal = candidate.signal
     request = RiskRequest(signal=signal, strategy_id=candidate.strategy_id, price=signal.entry_price)
     review = review_order(request, context, facts)
-    if candidate.verdict is not None and not candidate.verdict.passed:
-        review = replace(review, decision=merge_failures(review.decision, [ENTRY_MODEL_SKIP]))
+    rejected = candidate.verdict is not None and not candidate.verdict.passed
+    skips = [*candidate.skips, *([ENTRY_MODEL_SKIP] if rejected else [])]
+    review = replace(review, decision=merge_failures(review.decision, skips))
     signal_id = save_signal(conn, candidate, review, context, stamp=stamp, failed_writes=failed_writes)
     if signal_id is None and signal.side == "buy":
         return context

@@ -105,6 +105,7 @@ One row per alert the redesigned bot sends. "Recovery" says whether a matching "
 | The exit sweep can't read open positions | `engine` exit results | critical | yes |
 | Selling from the snapshot's share count / no share count at all | `engine` share count step | health / critical | yes (on every channel that alerted; checked without a sell while open) |
 | Fill stream: unreadable message, failed save, catch-up failed, listener stopped | `fills` | critical | no (sent once per run) |
+| Catch-up: a fill or order it can't read, where it got to not saved | `fills.catch_up`, `fills.stream` | critical | yes |
 | Manual sell, sell fill without a position, position count off | `fills.handler` | critical | no |
 | Manual trade recorded | `fills.handler` | trades (its asset) | no |
 | A job failed (calendar, audit, cycle steps, heartbeat, ...) | `app.run_job` | critical | yes |

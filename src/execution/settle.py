@@ -16,7 +16,7 @@ from execution.legs import LEG_NAMES, save_legs
 from logger import ChangeLog, trades_log
 from notifications import send
 from storage.connections import is_connection_error, rollback_quietly
-from storage.exits import get_open_position
+from storage.exits import get_open_position, get_unfinished_cancels
 from storage.fills import FINAL_STATUSES, get_order_position, update_order_from_broker
 from storage.orders import DONE_STATUSES, get_buys_without_legs, get_stuck_orders, mark_not_sent
 
@@ -38,8 +38,9 @@ def _utc_now() -> datetime:
     return datetime.now(timezone.utc).replace(tzinfo=None)
 
 def orders_blocking_buys(conn) -> list:
-    """Return the orders whose record doesn't match Alpaca: still "submitting", or a buy with its legs missing
+    """Return the orders whose record may not match Alpaca
 
+    That's one still "submitting", a buy with its legs missing, or one a started close cancels that isn't final yet.
     Read right after settling, when no order is being sent. An "unknown" order isn't one: it's saved as what it is,
     and counts as a working order until it settles.
 
@@ -50,7 +51,7 @@ def orders_blocking_buys(conn) -> list:
         Their client_order_ids; empty when buys may go out
     """
     unanswered = [row for row in get_stuck_orders(conn, before=datetime.max) if row["status"] == "submitting"]
-    return [row["client_order_id"] for row in unanswered + _missing_legs(conn)]
+    return [row["client_order_id"] for row in unanswered + _missing_legs(conn)] + get_unfinished_cancels(conn)
 
 def unsettled_orders(conn, now: datetime, stuck_seconds: int = STUCK_ORDER_SECONDS,
                      watch: SettleWatch | None = None) -> list:
