@@ -181,6 +181,22 @@ def test_close_cut_off_between_its_cancels_blocks_buys_until_it_is_finished(bot_
     assert (same_cycle, next_cycle, broker.sells(), state.failed_writes) == \
         ([], {"order_answers"}, [("AAPL", 10)], set())
 
+def test_close_cut_off_between_its_cancels_still_blocks_buys_after_a_restart(bot_conn):
+    """Block buys from the database alone after a restart mid-cancel, and clear it once every cancel is saved"""
+    held = leftover(bot_conn)
+    broker = DropsMidCancel(held.orders.values(), positions={"AAPL": 10})
+    cycle(bot_conn, broker, seen_before(), [])
+    restarted = seen_before()
+
+    cycle(bot_conn, broker, restarted, [Buyer()], now=SOON, tickers=("MSFT",))
+    after_restart = (broker.buys(), set(restarted.failed_writes))
+    broker.down = False
+    cycle(bot_conn, broker, restarted, [], now=SOON + timedelta(seconds=10))
+    cycle(bot_conn, broker, restarted, [], now=SOON + timedelta(seconds=20))
+
+    assert after_restart == ([], {"order_answers"})
+    assert (broker.sells(), restarted.failed_writes) == ([("AAPL", 10)], set())
+
 def test_signal_close_cut_off_between_its_cancels_blocks_that_cycles_buys(bot_conn):
     """Skip the cycle's buys after a signal sell whose cancels Alpaca only half answered"""
     sample = held_by_seller(bot_conn)
@@ -225,7 +241,8 @@ def test_fallback_sell_cut_off_between_its_cancels_blocks_that_cycles_buys(bot_c
 def test_sweep_that_breaks_after_a_cancel_blocks_that_cycles_buys(bot_conn, monkeypatch):
     """Skip the cycle's buys when the whole sweep step failed with a close's cancels not saved"""
     def breaks_after_a_cancel(*args, **kwargs):
-        state.exit_watch.unsaved_cancels.add(1)
+        state.exit_watch.start(1, "end_of_day", NOW)
+        state.exit_watch.touch(1)
         raise RuntimeError("boom")
 
     monkeypatch.setattr("engine.cycle.run_exits", breaks_after_a_cancel)

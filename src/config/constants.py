@@ -106,6 +106,7 @@ TIME_IN_FORCE = {"day": "day", "swing": "gtc"}
 UNKNOWN_ORDER_WAIT_SECONDS = 180
 CATCH_UP_SECONDS = 60
 CATCH_UP_MARGIN_SECONDS = 300
+CATCH_UP_HOLD_HOURS = 24
 ACTIVITY_PAGE_SIZE = 100
 CYCLE_SECONDS = 60
 BUY_ORDER = "strategy_priority"
@@ -187,11 +188,11 @@ AUDIT_REPEAT_MINUTES = 60
 AUDIT_RETRY_MINUTES = 15
 AUDIT_QUIET_MINUTES_BEFORE_CLOSE = 30
 CASH_TOLERANCE = 0.01
-SKIP_PRIORITY = ("shadow", "entry_model", "strategy_off", "kill_switch", "database_write_failed", "audit_mismatch",
-                 "audit_failure", "drawdown_limit", "daily_halt", "max_leverage", "buying_power", "budget_exhausted",
-                 "max_positions", "max_per_ticker", "max_positions_per_ticker", "cooldown", "zero_quantity",
-                 "max_order_size", "invalid_exit_prices", "market_closed", "too_late_to_buy", "not_tradable",
-                 "open_order", "stale_price", "price_moved", "nothing_to_sell")
+SKIP_PRIORITY = ("bad_data", "shadow", "entry_model", "strategy_off", "kill_switch", "database_write_failed",
+                 "audit_mismatch", "audit_failure", "drawdown_limit", "daily_halt", "max_leverage", "buying_power",
+                 "budget_exhausted", "max_positions", "max_per_ticker", "max_positions_per_ticker", "cooldown",
+                 "zero_quantity", "max_order_size", "invalid_exit_prices", "market_closed", "too_late_to_buy",
+                 "not_tradable", "open_order", "stale_price", "price_moved", "nothing_to_sell")
 
 ENTRY_MODEL = "pass_all"
 LABEL_TIME_FRAME = "1Min"

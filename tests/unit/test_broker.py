@@ -211,6 +211,15 @@ def test_find_order_returns_the_order_with_its_legs():
                             ("get_order_by_id", UUID(BUY_ID), True)]
     assert (order.alpaca_order_id, len(order.legs)) == (BUY_ID, 2)
 
+def test_dollar_amount_order_is_read_by_its_filled_shares():
+    """Read an order placed for a dollar amount (no share count) instead of failing on it"""
+    raw = order_json(BUY_ID, "dashboard", "buy", "market", "filled", "2.5", "10.00")
+    client = FakeTradingClient(answer=Order(**{**raw, "qty": None, "notional": "25"}))
+
+    found = AlpacaBroker(client).get_order(BUY_ID)
+
+    assert (found.quantity, found.filled_quantity) == (2, 2)
+
 def test_find_order_returns_none_when_alpaca_has_no_such_order():
     """Return None on Alpaca's 404 so the caller knows it's safe to send"""
     client = FakeTradingClient(lookup_error=api_error(404, "order not found"))

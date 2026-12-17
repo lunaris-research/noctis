@@ -10,12 +10,15 @@ from decimal import Decimal
 from types import SimpleNamespace
 
 #Third Party Libraries
+import pandas as pd
 import pyodbc
+import pytest
 
 #Local Imports
 from cycle_samples import (NOW, PREVIOUS_CLOSE, Alpha, CycleConnection, LostOnSecond, at, buy_rows, criticals, inputs,
                            priced, saved_signals, seen_before, skip_codes)
 from engine import run_cycle
+from execution.broker import BrokerAccount
 from engine_samples import Buyer, FakeDataClient, Seller, TradingBroker, ny
 from risk_samples import FakeBroker, add_strategy, open_position
 
@@ -220,3 +223,30 @@ def test_strategy_whose_order_went_out_does_not_run_its_candle_again_after_a_los
 
     assert (len(broker.buys()), state.last_candle["alpha"], state.last_candle["buyer"]) == \
         (1, ny("2026-11-25 10:15"), PREVIOUS_CLOSE)
+
+@pytest.mark.parametrize("mode", ["live", "shadow"])
+def test_buy_on_bad_candles_is_saved_as_skipped_with_its_inputs_and_never_sent(bot_conn, mode):
+    """Save the buy with its decision and features, skipped first for bad_data so no shadow label is made from it"""
+    add_strategy(bot_conn, name="buyer", mode=mode)
+    client, broker = priced("AAPL"), TradingBroker()
+    client.bars = pd.concat([client.bars, client.bars.loc[["AAPL"]].iloc[[2]]])
+
+    run_cycle(inputs(CycleConnection(bot_conn), {"buyer": Buyer()}, data_client=client, broker=broker), seen_before())
+
+    features, model = bot_conn.execute("SELECT (SELECT COUNT(*) FROM signal_features f "
+                                       "WHERE f.signal_id = s.signal_id), s.model_version FROM signals s").fetchone()
+    assert saved_signals(bot_conn) == [("buyer", "buy", "AAPL", False, 0, "bad_data", 1, 1)]
+    assert (features > 0, model, broker.buys()) == (True, None, [])
+
+def test_second_buy_needs_the_buying_power_the_first_left(bot_conn):
+    """Skip the cycle's second buy for buying power once the first used most of it: $48 of $60"""
+    for name in ("alpha", "buyer"):
+        add_strategy(bot_conn, name=name, mode="live")
+    broker = TradingBroker()
+    broker.get_account = lambda: BrokerAccount(Decimal("1000"), Decimal("1000"), Decimal("60"))
+
+    run_cycle(inputs(CycleConnection(bot_conn), {"alpha": Alpha(), "buyer": Buyer()}, data_client=priced("AAPL"),
+                     broker=broker), seen_before())
+
+    assert [row[5] for row in saved_signals(bot_conn)] == [None, "buying_power"]
+    assert len(broker.buys()) == 1

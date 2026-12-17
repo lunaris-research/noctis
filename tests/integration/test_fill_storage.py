@@ -14,7 +14,8 @@ import pytest
 from fill_samples import FILLED_AT, add_bracket, add_strategy, order, ticker_id
 from storage.fills import (add_to_position, close_position, fill_seen, get_entry_defaults, get_open_orders,
                            get_open_positions_for_ticker, get_position_totals, get_strategy_id, get_unhandled_fills,
-                           insert_position, insert_trade, save_broker_event, update_order_from_broker)
+                           insert_position, insert_trade, save_broker_event, set_order_price_from_trades,
+                           update_order_from_broker)
 
 @pytest.fixture
 def strategy_id(bot_conn):
@@ -28,10 +29,10 @@ def new_position(conn, strategy_id, quantity=10, price=Decimal("5.00"), opened_a
                            price=price)
 
 def new_trade(conn, position_id, order_id, fill_id, side, quantity, price):
-    """Insert a trade of a position's order"""
-    insert_trade(conn, fill_id=fill_id, side=side, quantity=quantity, filled_at=FILLED_AT, fill_price=Decimal(price),
-                 time_frame="15Min", exit_reason="signal" if side == "sell" else None, position_id=position_id,
-                 order_id=order_id)
+    """Insert a trade of a position's order and return its trade_id"""
+    return insert_trade(conn, fill_id=fill_id, side=side, quantity=quantity, filled_at=FILLED_AT,
+                        fill_price=Decimal(price), time_frame="15Min",
+                        exit_reason="signal" if side == "sell" else None, position_id=position_id, order_id=order_id)
 
 def raw_fill(conn, event_type, execution_id):
     """Save a raw AAPL fill event"""
@@ -193,3 +194,24 @@ def test_untracked_fill_counts_as_seen_but_not_as_unhandled(bot_conn, event_type
     raw_fill(bot_conn, event_type, "exec-opt")
 
     assert (fill_seen(bot_conn, "exec-opt"), get_unhandled_fills(bot_conn)) == (True, [])
+
+def correct(conn, trade_id, quantity, price):
+    """Save a correction of a trade, as a person would by hand"""
+    conn.execute("INSERT INTO trades (side, quantity, filled_at, fill_price, time_frame, exit_reason, position_id, "
+                 "order_id, corrects_trade_id) SELECT side, ?, filled_at, ?, time_frame, exit_reason, position_id, "
+                 "order_id, trade_id FROM trades WHERE trade_id = ?", quantity, price, trade_id)
+
+def test_corrected_trade_counts_once(bot_conn, strategy_id):
+    """Use the correction in place of the trade it corrects: in totals, a manual sell's positions and order prices"""
+    ids = add_bracket(bot_conn, strategy_id)
+    position_id = new_position(bot_conn, strategy_id)
+    correct(bot_conn, new_trade(bot_conn, position_id, ids["buy"], "exec-1", "buy", 10, Decimal("5.00")),
+            8, Decimal("6.00"))
+
+    set_order_price_from_trades(bot_conn, ids["buy"])
+
+    ticker_id = bot_conn.execute("SELECT ticker_id FROM positions WHERE position_id = ?", position_id).fetchval()
+    price = bot_conn.execute("SELECT filled_price FROM orders WHERE order_id = ?", ids["buy"]).fetchval()
+    assert get_position_totals(bot_conn, position_id) == {"shares_held": 8, "bought": Decimal("48"), "sold": 0}
+    assert get_open_positions_for_ticker(bot_conn, ticker_id)[0]["shares_held"] == 8
+    assert price == Decimal("6.00")

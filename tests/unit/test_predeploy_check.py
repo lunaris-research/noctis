@@ -76,7 +76,8 @@ def run(script, use_secrets):
     use_secrets(SECRETS)
     def start(env="dev", **changes):
         outside = {"load": environment, "connect": FakeConnection, "classes": [GoodStrategy], "raw": configured(),
-                   "check": lambda conn, strategies, profile: check_classes(strategies, profile)}
+                   "check": lambda conn, strategies, profile: check_classes(strategies, profile),
+                   "missing": lambda conn: []}
         return script.main(["--env", env], **{**outside, **changes})
     return start
 
@@ -189,6 +190,29 @@ def test_database_refusing_a_read_exits_1(run, capsys):
     assert code == 1
     assert "PROBLEM  the database refused a read" in output and "permission was denied" in output
     assert "CLASS OK good_test" in output
+
+def test_database_behind_the_code_exits_1(run, capsys):
+    """Exit 1 naming what the database lacks: a migration wasn't run, so the bot's saves would fail"""
+    code = run(missing=lambda conn: ["fill_catch_up", "positions.closing_reason"])
+
+    assert code == 1
+    assert ("PROBLEM  the database is missing (or the bot isn't allowed to see) fill_catch_up, "
+            "positions.closing_reason: run the new files in sql/migrations, then sql/views.sql"
+            ) in capsys.readouterr().out
+
+@pytest.mark.parametrize("error", [pyodbc.ProgrammingError("42000", "permission denied on INFORMATION_SCHEMA"),
+                                   ValueError("schema.sql lists no tables")])
+def test_schema_that_cannot_be_compared_exits_3_and_still_checks_the_strategies(run, capsys, error):
+    """Say the tables weren't compared, not that no strategy would load, and still read the strategies' rows"""
+    def broken(conn):
+        raise error
+
+    code = run(missing=broken, check=found())
+
+    output = capsys.readouterr().out
+    assert code == 3
+    assert "MISSING  the tables and views weren't compared" in output and str(error) in output
+    assert "OK       good_test  15Min  live" in output and "no strategy would load" not in output
 
 def test_connection_that_fails_to_close_keeps_the_result(run, capsys):
     """Keep the rows already read when closing the connection fails"""

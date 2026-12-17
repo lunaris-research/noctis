@@ -136,7 +136,7 @@ def services(conn, *, notes=None, broker=None, calendar=None, cycle=None, screen
                     trading_mode="PAPER", screen=screened(screen or (lambda: ["AAPL", "MSFT"])),
                     connect=connect or Connector(conn), notify=(notes or Notes()).send,
                     settle=settle or (lambda conn, broker, now, **kwargs: []),
-                    catch_up=catch_up or (lambda conn, broker, now: None),
+                    catch_up=catch_up or (lambda conn, broker, now, **kwargs: None),
                     get_calendar=calendar or CalendarSource(), cycle=cycle or CycleRecorder(),
                     retry=(lambda: retries.append(1) or 0) if retries is not None else (lambda: 0),
                     report_failed=(lambda: reports.append(1) or 0) if reports is not None else

@@ -10,7 +10,7 @@ import pytest
 #Local Imports
 from credentials import MissingSecret
 from storage.connections import (CONNECT_ERRORS, DatabaseNotConfigured, database_setting_problems, get_connection,
-                                 is_connection_error, is_duplicate_error, rollback_quietly)
+                                 is_connection_error, is_duplicate_error, is_lost_connection, rollback_quietly)
 
 DB_SETTINGS = {"DB_SERVER": "localhost\\SQLEXPRESS", "DB_NAME": "noctis_dev", "DB_USER": "noctis_bot",
                "DB_TRUST_SERVER_CERT": "yes"}
@@ -82,6 +82,14 @@ def test_to_db_time_rejects_naive():
 def test_connection_errors_are_told_apart_from_data_errors(error, lost):
     """Call only a lost or unusable connection a connection error; errors about the data are not"""
     assert is_connection_error(error) is lost
+
+@pytest.mark.parametrize("error, lost", [(pyodbc.OperationalError("08S01", "link failure"), True),
+                                         (pyodbc.ProgrammingError("42000", "denied"), False),
+                                         (RuntimeError("08S01 link failure"), False),
+                                         (LookupError("no row"), False)])
+def test_only_a_database_error_about_the_link_is_a_lost_connection(error, lost):
+    """Call any error a lost connection only when it's a database error about the connection"""
+    assert is_lost_connection(error) is lost
 
 class DeadConnection:
     """A connection whose rollback fails, as it does once the link is gone"""

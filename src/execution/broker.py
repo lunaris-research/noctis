@@ -65,7 +65,8 @@ def _alpaca_time(moment: datetime) -> str:
     return moment.strftime("%Y-%m-%dT%H:%M:%SZ")
 
 def _to_broker_order(order) -> BrokerOrder:
-    """Copy an alpaca-py Order (and its legs) into a BrokerOrder"""
+    """Copy an alpaca-py Order (and its legs) into a BrokerOrder; one for a dollar amount gets its filled shares"""
+    filled = int(_to_decimal(order.filled_qty) or 0)
     return BrokerOrder(
         alpaca_order_id=str(order.id),
         client_order_id=order.client_order_id,
@@ -73,8 +74,8 @@ def _to_broker_order(order) -> BrokerOrder:
         order_type=order.order_type.value,
         time_in_force=order.time_in_force.value,
         status=order.status.value,
-        quantity=int(_to_decimal(order.qty)),
-        filled_quantity=int(_to_decimal(order.filled_qty)),
+        quantity=filled if order.qty is None else int(_to_decimal(order.qty)),
+        filled_quantity=filled,
         filled_price=_to_decimal(order.filled_avg_price),
         stop_price=_to_decimal(order.stop_price),
         limit_price=_to_decimal(order.limit_price),

@@ -188,6 +188,26 @@ def test_empty_ticker_is_saved_as_bad_data_and_not_given_to_the_strategy(bot_con
     assert (list(recorder.seen), [row.status for row in rows]) == (["AAPL"], ["bad"])
     assert (result.tickers_checked, result.tickers_bad, conn.commits) == (2, 1, 1)
 
+@pytest.mark.parametrize("strategy, held, skips", [(Buyer, 0, ("bad_data",)), (Seller, 5, ())])
+def test_signal_on_bad_candles_is_marked_only_when_it_buys(bot_conn, strategy, held, skips):
+    """Mark a buy signal on candles graded bad (here a repeated one) to be skipped; leave a sell of what's held alone"""
+    bars = alpaca_bars("AAPL")
+    strategy_id = add_strategy(bot_conn, name=strategy.NAME)
+
+    result = run(bot_conn, client_with(bars, bars.iloc[[2]]), [(strategy(), strategy_id)],
+                 positions={(strategy_id, "AAPL"): held} if held else None)
+
+    assert ([c.skips for c in result.candidates], result.tickers_bad) == ([skips], 1)
+
+def test_buy_on_candles_graded_warn_is_not_marked(bot_conn, monkeypatch):
+    """Let a buy through on candles with only a warning, such as a few missing ones"""
+    real = strategies_step.check_candles
+    monkeypatch.setattr(strategies_step, "check_candles", lambda *args: {**real(*args), "status": "warn"})
+
+    result = run(bot_conn, FakeDataClient("AAPL"), [(Buyer(), add_strategy(bot_conn, name="buyer"))])
+
+    assert [c.skips for c in result.candidates] == [()]
+
 def test_failed_data_health_save_is_dropped_and_strategies_still_run(bot_conn):
     """Drop the data_health rows when their save hits a data error, and still run the strategy on good tickers"""
     denied = pyodbc.ProgrammingError("42000", "The INSERT permission was denied on the object 'data_health'")

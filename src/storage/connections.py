@@ -52,17 +52,33 @@ def is_duplicate_error(e):
         return True
     return False
 
-def rollback_quietly(conn, what: str):
+def is_lost_connection(error: Exception) -> bool:
+    """Check whether any caught error is a database error that means the connection is gone
+
+    Parameters:
+        error (Exception): The caught error, of any kind
+
+    Returns:
+        True only for a pyodbc.Error that is_connection_error calls a connection error
+    """
+    return isinstance(error, pyodbc.Error) and is_connection_error(error)
+
+def rollback_quietly(conn, what: str) -> bool:
     """Undo an unfinished transaction, logging (never raising) when the connection is already gone
 
     Parameters:
         conn (Connection): The connection the transaction was on
         what (str): What was being saved, for the log line, e.g. "a signal save"
+
+    Returns:
+        False if the rollback failed, which means the connection is gone
     """
     try:
         conn.rollback()
     except pyodbc.Error as error:
         db_log.warning(f"Couldn't roll back {what}: {error}")
+        return False
+    return True
 
 def to_db_time(value):
     """Return a timestamp as naive UTC for a DATETIME2 column

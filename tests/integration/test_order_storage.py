@@ -13,8 +13,7 @@ import pytest
 
 #Local Imports
 from storage.connections import is_duplicate_error
-from storage.orders import (get_stuck_orders, insert_order, save_broker_answer, save_rejection,
-                            set_order_status)
+from storage.orders import get_stuck_orders, insert_order, mark_unknown, save_broker_answer, save_rejection
 from storage.watchlist import get_or_create_ticker
 
 SAVED_AT = datetime(2026, 10, 27, 14, 30)
@@ -116,20 +115,49 @@ def test_rejection_cuts_a_long_reason(bot_conn):
 
     assert order_row(bot_conn, order_id).reject_reason == "x" * 256
 
-def test_set_status_changes_only_the_status(bot_conn):
+def test_rejection_never_overwrites_an_order_alpaca_has(bot_conn):
+    """Keep a status the fill stream saved meanwhile, and say nothing changed"""
+    order_id = new_order(bot_conn, status="filled")
+
+    changed = save_rejection(bot_conn, order_id, "insufficient buying power")
+
+    row = order_row(bot_conn, order_id)
+    assert (changed, row.status, row.reject_reason) == (False, "filled", None)
+
+def test_late_broker_answer_never_moves_an_order_back(bot_conn):
+    """Keep the fill the stream saved when the older answer to the send is saved after it"""
+    order_id = new_order(bot_conn, status="filled")
+    bot_conn.execute("UPDATE orders SET filled_quantity = 10, filled_price = 5.13 WHERE order_id = ?", order_id)
+
+    save_broker_answer(bot_conn, order_id, "alpaca-1", "accepted", 0, None)
+
+    row = order_row(bot_conn, order_id)
+    assert (row.alpaca_order_id, row.status, row.filled_quantity, row.filled_price) == \
+           ("alpaca-1", "filled", 10, Decimal("5.13"))
+
+def test_unknown_changes_only_the_status(bot_conn):
     """Change the status and nothing else"""
     order_id = new_order(bot_conn)
 
-    set_order_status(bot_conn, order_id, "unknown")
+    assert mark_unknown(bot_conn, order_id)
 
     row = order_row(bot_conn, order_id)
     assert (row.status, row.alpaca_order_id, row.reject_reason) == ("unknown", None, None)
 
-def test_set_status_for_missing_order_raises(bot_conn):
+def test_unknown_never_overwrites_an_order_alpaca_has(bot_conn):
+    """Keep a status the fill stream saved while the sends got no answer"""
+    order_id = new_order(bot_conn, status="accepted")
+
+    changed = mark_unknown(bot_conn, order_id)
+
+    assert (changed, order_row(bot_conn, order_id).status) == (False, "accepted")
+
+@pytest.mark.parametrize("save", [mark_unknown, lambda conn, order_id: save_rejection(conn, order_id, "no")])
+def test_unknown_or_rejection_for_a_missing_order_raises(bot_conn, save):
     """Fail loudly instead of updating nothing"""
 
     with pytest.raises(LookupError):
-        set_order_status(bot_conn, 999999, "unknown")
+        save(bot_conn, 999999)
 
 def test_stuck_orders_are_old_submitting_or_unknown_oldest_first(bot_conn):
     """Return only submitting / unknown orders saved before the cutoff, oldest first"""

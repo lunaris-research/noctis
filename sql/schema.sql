@@ -226,10 +226,14 @@ CREATE TABLE positions
     strategy_id     INT           NOT NULL,
     ticker_id       INT           NOT NULL,
     signal_id       INT           NULL,
+    closing_started_at DATETIME2    NULL,
+    closing_reason     NVARCHAR(50) NULL,
+    closing_signal_id  INT          NULL,
     CONSTRAINT pk_positions PRIMARY KEY (position_id),
     CONSTRAINT fk_positions_strategy_id FOREIGN KEY (strategy_id) REFERENCES strategies (strategy_id),
     CONSTRAINT fk_positions_ticker_id   FOREIGN KEY (ticker_id)   REFERENCES tickers (ticker_id),
     CONSTRAINT fk_positions_signal_id   FOREIGN KEY (signal_id)   REFERENCES signals (signal_id),
+    CONSTRAINT fk_positions_closing_signal_id FOREIGN KEY (closing_signal_id) REFERENCES signals (signal_id),
     CONSTRAINT ck_positions_holding_type   CHECK (holding_type IN ('day', 'swing')),
     CONSTRAINT ck_positions_status         CHECK ([status] IN ('open', 'closed')),
     CONSTRAINT ck_positions_entry_quantity CHECK (entry_quantity > 0),
@@ -239,6 +243,12 @@ CREATE TABLE positions
     CONSTRAINT ck_positions_closed CHECK (
         ([status] = 'open'   AND closed_at IS NULL     AND exit_reason IS NULL) OR
         ([status] = 'closed' AND closed_at IS NOT NULL AND exit_reason IS NOT NULL)
+    ),
+    CONSTRAINT ck_positions_closing_reason CHECK (closing_reason IN
+        ('signal', 'take_profit', 'stop_loss', 'end_of_day', 'kill_switch', 'manual', 'liquidation')),
+    CONSTRAINT ck_positions_closing CHECK (
+        (closing_started_at IS NULL     AND closing_reason IS NULL AND closing_signal_id IS NULL) OR
+        (closing_started_at IS NOT NULL AND closing_reason IS NOT NULL)
     )
 );
 GO
@@ -449,6 +459,16 @@ CREATE INDEX ix_broker_events_execution_id ON broker_events (execution_id);
 CREATE INDEX ix_broker_events_received_at ON broker_events (received_at);
 GO
 
+-- One row: every fill up to completed_at (minus the margin) was asked for and saved.
+CREATE TABLE fill_catch_up
+(
+    fill_catch_up_id TINYINT   NOT NULL CONSTRAINT df_fill_catch_up_id DEFAULT 1,
+    completed_at     DATETIME2 NOT NULL,
+    CONSTRAINT pk_fill_catch_up PRIMARY KEY (fill_catch_up_id),
+    CONSTRAINT ck_fill_catch_up_one_row CHECK (fill_catch_up_id = 1)
+);
+GO
+
 CREATE TABLE account_activities
 (
     account_activity_id BIGINT IDENTITY(1,1) NOT NULL,
@@ -654,7 +674,8 @@ VALUES
     (23, 'price_moved',              'Price moved too far since the signal',        220),
     (24, 'audit_failure',            'An audit found this ticker''s records wrong', 45),
     (25, 'database_write_failed',    'A database save is failing',                  35),
-    (26, 'entry_model',              'The entry model rejected this buy',           15);
+    (26, 'entry_model',              'The entry model rejected this buy',           15),
+    (27, 'bad_data',                 'The candles behind this buy were bad',        5);
 GO
 
 CREATE TRIGGER trg_strategies_budget_set_at ON strategies

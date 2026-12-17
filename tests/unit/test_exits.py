@@ -75,6 +75,20 @@ def test_watch_takes_a_newer_signal_and_keeps_the_reason_and_clock():
 
     assert (watch.signal_id(1), watch.reason(1), watch.closing[1].since) == (9, "signal", NOW)
 
+def test_watch_restores_a_saved_close_as_touched_but_never_over_a_running_one():
+    """Put back only a close the watch doesn't know, marked as touched so it's never dropped as an old handoff"""
+    watch = ExitWatch()
+    watch.start(1, "signal", NOW, signal_id=9)
+
+    watch.restore(1, "end_of_day", NOW - timedelta(minutes=5), None)
+    watch.restore(2, "signal", NOW - timedelta(minutes=5), 7)
+
+    assert (watch.reason(1), watch.signal_id(1), watch.closing[1].since, watch.closing[1].touched) == (
+        "signal", 9, NOW, False)
+    assert (watch.reason(2), watch.signal_id(2), watch.closing[2].since, watch.closing[2].touched) == (
+        "signal", 7, NOW - timedelta(minutes=5), True)
+    assert watch.closing[2].handed_at == NOW - timedelta(minutes=5)
+
 def test_watch_hands_over_again_when_a_newer_signal_comes():
     """Move a close's handoff time to the newer signal's, so a handoff renewed today isn't read as yesterday's"""
     watch = ExitWatch()
@@ -102,6 +116,73 @@ def test_watch_marks_a_close_touched_once_its_orders_are_cancelled():
     watch.touch(1)
 
     assert (untouched, watch.closing[1].touched) == (False, True)
+
+def test_touched_close_holds_buys_until_its_cancels_are_saved():
+    """Count a close as having unsaved cancels from its first cancel until they're saved, touched either way"""
+    watch = ExitWatch()
+    watch.start(1, "signal", NOW)
+
+    watch.touch(1)
+    cancelling = set(watch.unsaved_cancels)
+    watch.cancels_saved(1)
+
+    assert (cancelling, watch.unsaved_cancels, watch.closing[1].touched) == ({1}, set(), True)
+
+def test_restored_close_remembers_its_start_is_saved_with_its_signal():
+    """Know after a restart that the close's start is saved, and with which signal"""
+    watch = ExitWatch()
+
+    watch.restore(2, "signal", NOW, 7)
+
+    assert (watch.closing[2].start_saved, watch.closing[2].saved_signal_id) == (True, 7)
+
+def test_saved_start_takes_the_signal_it_was_saved_with():
+    """Remember the signal a close's start was last saved with"""
+    watch = ExitWatch()
+    watch.start(1, "signal", NOW, signal_id=7)
+
+    watch.mark_saved(1, 9)
+
+    assert (watch.closing[1].start_saved, watch.closing[1].saved_signal_id) == (True, 9)
+
+def test_missing_order_counts_from_its_first_miss_and_starts_over_after_a_break():
+    """Keep when each order went missing while it stays missing, and start over once it was found or reset"""
+    watch = ExitWatch()
+    watch.start(1, "signal", NOW)
+    later = NOW + timedelta(minutes=1)
+
+    first = dict(watch.still_missing(1, ["a"], NOW))
+    second = dict(watch.still_missing(1, ["a", "b"], later))
+    found = dict(watch.still_missing(1, ["b"], later + timedelta(minutes=1)))
+    watch.reset_missing(1)
+    reset = dict(watch.still_missing(1, ["b"], later + timedelta(minutes=2)))
+
+    assert (first, second, found, reset) == ({"a": NOW}, {"a": NOW, "b": later}, {"b": later},
+                                             {"b": later + timedelta(minutes=2)})
+
+def test_unsaved_start_is_alerted_once_and_once_when_it_ends():
+    """Send an unsaved start's alert once while it lasts, and its end once"""
+    watch, sent = ExitWatch(), []
+
+    watch.unsaved_starts.failed(1, "not saved", sent.append)
+    watch.unsaved_starts.failed(1, "not saved", sent.append)
+    watch.unsaved_starts.recovered(1, "saved", sent.append)
+    watch.unsaved_starts.recovered(1, "saved", sent.append)
+
+    assert sent == ["not saved", "saved"]
+
+def test_forgetting_a_position_drops_everything_remembered_about_its_close():
+    """Drop the close, its unsaved cancels, its unsaved start and its failure with the position"""
+    watch = ExitWatch()
+    watch.start(1, "signal", NOW)
+    watch.touch(1)
+    watch.unsaved_starts.failed(1, "not saved")
+    watch.close_failed(1)
+
+    watch.forget(1)
+
+    assert (watch.closing, watch.unsaved_cancels, watch.unsaved_starts.failing, watch.failing_closes) == (
+        {}, set(), set(), set())
 
 def test_touching_a_close_that_isnt_running_does_nothing():
     """Ignore a touch for a position the watch isn't closing"""

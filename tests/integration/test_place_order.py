@@ -166,7 +166,7 @@ def test_rejection_that_cannot_be_saved_raises_answer_not_saved(bot_conn, alerts
         place(conn, FakeBroker(conn, sends=[OrderRejected("insufficient buying power")]), buy_request(conn))
 
 def test_rejection_that_cannot_be_saved_is_still_alerted(bot_conn, alerts):
-    """Send the "Order rejected" alert before saving the rejection, so it goes out even when the save fails"""
+    """Send the "Order rejected" alert even when saving the rejection fails"""
     conn = FailingConnection(bot_conn, "UPDATE orders", ANSWER_DENIED)
 
     with pytest.raises(AnswerNotSaved):
@@ -353,6 +353,46 @@ def test_rejected_retry_keeps_an_earlier_send_that_got_through(conn, alerts):
     result = place(conn, broker, buy_request(conn))
 
     assert (result.status, rows(conn)[0].status, alerts) == ("accepted", "accepted", [])
+
+def test_rejected_retry_that_cannot_be_looked_up_is_unknown(conn, alerts):
+    """Never save a rejection while the earlier send may have got through: settle it later instead"""
+    broker = FakeBroker(conn, sends=[BrokerUnavailable("timeout"), OrderRejected("insufficient buying power")],
+                        lookups=[None, BrokerUnavailable("timeout")])
+
+    result = place(conn, broker, buy_request(conn))
+
+    assert (result.status, rows(conn)[0].status, rows(conn)[0].reject_reason) == ("unknown", "unknown", None)
+    assert len(alerts) == 1 and "status unknown" in alerts[0]
+
+def test_refusal_of_an_order_alpaca_has_is_never_called_a_rejection(conn, alerts):
+    """Keep the ticker on and send no "Order rejected" when the stream shows the refused order is at Alpaca"""
+    broker = FakeBroker(conn)
+    broker.submit_bracket_buy = stream_saves(conn, "accepted", OrderRejected("asset AAPL is not tradable"))
+
+    place(conn, broker, buy_request(conn))
+
+    active = conn.execute("SELECT is_active FROM tickers WHERE ticker = 'AAPL'").fetchone()[0]
+    assert (active, [alert for alert in alerts if "rejected" in alert], len(alerts)) == (True, [], 1)
+
+def stream_saves(conn, status, outcome):
+    """Return a send that fails with outcome after the fill stream saved the order as Alpaca has it"""
+    def submit(*args):
+        conn.execute("UPDATE orders SET [status] = ?, alpaca_order_id = 'alpaca-buy' WHERE alpaca_order_id IS NULL",
+                     status)
+        raise outcome
+    return submit
+
+@pytest.mark.parametrize("outcome, lookups", [(OrderRejected("insufficient buying power"), []),
+                                              (BrokerUnavailable("timeout"), [None] * 3)])
+def test_order_the_stream_saved_meanwhile_is_kept_and_left_unsettled(conn, alerts, outcome, lookups):
+    """Keep what the stream saved when the send itself looks refused or unanswered, and count its shares as out"""
+    broker = FakeBroker(conn, lookups=lookups)
+    broker.submit_bracket_buy = stream_saves(conn, "accepted", outcome)
+
+    result = place(conn, broker, buy_request(conn))
+
+    assert (result.status, rows(conn)[0].status, rows(conn)[0].reject_reason) == ("unknown", "accepted", None)
+    assert "Alpaca has it" in alerts[-1]
 
 def test_every_try_failing_marks_unknown_and_alerts(conn, alerts):
     """After the last retry, save status unknown and send one alert"""

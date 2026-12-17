@@ -351,7 +351,7 @@ Reminders only run in market hours: the audit itself runs at 16:15, and an hourl
 - **One open-position failure per ticker.** The failure's key is (kind, ticker), with the position only in `details`. A second day position on a ticker that already has an open `eod_position_open` isn't alerted as new (it's still saved and still blocks), and closing one of two leaves the failure open until both are closed.
 - **Units are by asset class in one place** (`audit/messages.py`: `ASSET_CLASS`, `ASSET_PARTS`, `QUANTITY_UNITS`), stocks only until options support adds the asset class to positions and failures.
 - **A long first audit can delay a cycle.** After a restart the `AUDIT` job catches up on every missed day (up to 30, each its own Alpaca read). In market hours that can take a minute or two and push the next cycle back by a tick. It runs after the cycle, so that tick's exits have gone out, never in the last 30 minutes of an open session, and the loop's overrun guard alerts if ticks keep running late. Capping days per tick would delay a missed fill's block instead.
-- **Fills of a fractional manual trade** can't match (trades hold whole shares): a `quantity_mismatch` to resolve by hand.
+- **Fills of a fractional manual trade** can't match (trades hold whole shares): a `quantity_mismatch`, or `missing_in_db` for a fill that completed no whole share, to resolve by hand.
 
 ---
 

@@ -30,6 +30,8 @@ from watchlist import Watchlist
 
 FETCH_ERRORS = (APIError, requests.exceptions.RequestException, *UNREADABLE_ERRORS)
 """What a candle fetch can raise: Alpaca refusing or unreachable, or an answer (or calendar) it can't use"""
+BAD_DATA_SKIP = "bad_data"
+"""The skip code of a buy decided on candles graded bad"""
 
 
 @dataclass
@@ -177,11 +179,11 @@ def _source(ticker: str, watchlist: Watchlist) -> str:
 
 def _check_data(conn, candles: dict, time_frame: str, now: datetime, calendar: dict, profile: dict,
                 result: StrategyRun, watch: ChangeLog, check_watch: DataCheckWatch, market_data_plan: str,
-                held: set) -> set:
-    """Grade and save the data checks in one commit, dropped as one error if it fails; return the tickers to skip"""
+                held: set) -> tuple:
+    """Grade and save the data checks in one commit, dropped as one error if it fails; return (tickers to skip, bad)"""
     stamp = pd.Timestamp(now)
     as_of = data_now(stamp, profile)
-    rows, empty, broken = [], set(), {}
+    rows, empty, bad, broken = [], set(), set(), {}
     for ticker, frame in candles.items():
         result.tickers_checked += 1
         try:
@@ -193,7 +195,9 @@ def _check_data(conn, candles: dict, time_frame: str, now: datetime, calendar: d
             broken[ticker] = f"{type(error).__name__}: {error}"
             signals_log.exception(f"Data check of {ticker} ({time_frame}) failed; it's skipped this cycle: {error}")
             continue
-        result.tickers_bad += row["status"] == "bad"
+        if row["status"] == "bad":
+            result.tickers_bad += 1
+            bad.add(ticker)
         if frame.empty:
             empty.add(ticker)
         if should_save(row["status"], DATA_HEALTH_SAVE):
@@ -205,7 +209,7 @@ def _check_data(conn, candles: dict, time_frame: str, now: datetime, calendar: d
            f"{time_frame} data checks still fail on {', '.join(blocked)}, which a {time_frame} strategy now holds: "
            "no sell signal for it until they work.")
     if not rows:
-        return empty
+        return empty, bad
 
     saved, problem = False, None
     try:
@@ -225,13 +229,13 @@ def _check_data(conn, candles: dict, time_frame: str, now: datetime, calendar: d
     key = TimeFrameKey("data_health", time_frame)
     if problem is None:
         watch.recovered(key, f"{time_frame} data_health rows are saved again.", result.alert)
-        return empty
+        return empty, bad
     result.errors += 1
     db_log.error(f"Couldn't save {len(rows)} data_health rows for {time_frame}; they're dropped: {problem}",
                  exc_info=problem)
     watch.failed(key, f"Couldn't save {time_frame} data_health rows: {type(problem).__name__}: {problem}. They're "
                  "dropped; the strategies still run.", result.alert)
-    return empty
+    return empty, bad
 
 
 def run_strategies(conn, data_client, due: list, *, watchlist: Watchlist, positions: dict,
@@ -321,8 +325,8 @@ def _run_time_frame(conn, data_client, time_frame: str, group: list, names: str,
     market = _market_candles(candles, wanted, time_frame, result)
     read = lookback_only({ticker: candles[ticker] for ticker in tickers if ticker in candles}, time_frame, lookback,
                          profile, now, calendar)
-    empty = _check_data(conn, read, time_frame, now, calendar, profile, result, fetch_watch, check_watch,
-                        market_data_plan, held)
+    empty, bad = _check_data(conn, read, time_frame, now, calendar, profile, result, fetch_watch, check_watch,
+                             market_data_plan, held)
     for strategy, strategy_id in group:
         result.fetched[strategy.NAME] = tickers_of[strategy_id]
         bot = _bot_inputs(context, strategy_id, strategy.NAME, result)
@@ -341,13 +345,14 @@ def _run_time_frame(conn, data_client, time_frame: str, group: list, names: str,
             clean.add(ticker)
             if signal is None or (signal.side == "sell" and shares == 0):
                 continue
+            skips = (BAD_DATA_SKIP,) if signal.side == "buy" and ticker in bad else ()
             inputs = ml.MarketInputs(ticker=ticker, time_frame=time_frame, holding_type=signal.holding_type,
                                      candles=candles[ticker], market_candles=market, bot=bot,
                                      watchlist_source=_source(ticker, watchlist), now=now, calendar=calendar,
                                      asset_class=strategy.ASSET_CLASS)
             features = ml.build_features(signal, inputs)
             result.errors += len(features.problems)
-            result.candidates.append(Candidate(strategy.NAME, strategy_id, signal, features))
+            result.candidates.append(Candidate(strategy.NAME, strategy_id, signal, features, skips=skips))
         result.errors += len(failed)
         was_open = any(key.strategy == strategy.NAME for key in error_watch.failing)
         holds = _held([(strategy, strategy_id)], positions)

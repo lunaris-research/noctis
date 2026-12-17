@@ -14,10 +14,12 @@ from strategies import Signal
 class Candidate:
     """One signal this cycle, with its strategy's name and id, its features and the entry model's verdict
 
-    The verdict is set on a buy just before its review; it's None on sells, saved as no model.
+    The verdict is set on a buy just before its review; it's None on sells, saved as no model. skips holds the skip
+    codes known before the review ("bad_data"): such a buy is never scored or sent, only saved.
     """
     strategy: str
     strategy_id: int
     signal: Signal
     features: FeatureSet = field(default_factory=FeatureSet)
     verdict: Verdict | None = None
+    skips: tuple = ()

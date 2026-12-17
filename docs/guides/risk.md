@@ -138,7 +138,7 @@ Every buy runs **all** of them; every failure is saved, and the first one is the
 | 6 | `check_drawdown` | `drawdown_limit` | the strategy is paused for a drawdown (section 3e) |
 | 7 | `check_daily_halt` | `daily_halt` | the strategy hit today's limit for the signal's holding type (section 3e) |
 | 8 | `check_leverage` | `max_leverage` | all open positions + this buy > equity × 1.0 |
-| 9 | `check_buying_power` | `buying_power` | the buy costs more than Alpaca's buying power |
+| 9 | `check_buying_power` | `buying_power` | the buy costs more than Alpaca's buying power, less the buys already approved this cycle |
 | 10 | `check_budget` | `budget_exhausted` | the strategy's positions + this buy > its trading budget |
 | 11 | `check_max_positions` | `max_positions` | the account already holds 10 positions |
 | 12 | `check_ticker_exposure` | `max_per_ticker` | more than 15% of equity would be in one ticker |
@@ -309,12 +309,13 @@ ORDER BY e.occurred_at DESC;
 
 -- Each strategy's running P/L and drawdown since its budget was set (the drawdown limit's view)
 WITH closed AS (
-    SELECT s.strategy, p.closed_at, p.realized_pnl,
-           SUM(p.realized_pnl) OVER (PARTITION BY p.strategy_id ORDER BY p.closed_at, p.position_id
+    SELECT s.strategy, p.closed_at, r.realized_pnl,
+           SUM(r.realized_pnl) OVER (PARTITION BY p.strategy_id ORDER BY p.closed_at, p.position_id
                                      ROWS UNBOUNDED PRECEDING) AS running_pnl
     FROM positions p
+    JOIN v_position_pnl r ON r.position_id = p.position_id
     JOIN strategies s ON s.strategy_id = p.strategy_id
-    WHERE p.[status] = 'closed' AND p.closed_at >= s.budget_set_at
+    WHERE p.closed_at >= s.budget_set_at
 )
 SELECT strategy, closed_at, realized_pnl, running_pnl,
        MAX(running_pnl) OVER (PARTITION BY strategy ORDER BY closed_at

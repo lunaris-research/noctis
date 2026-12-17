@@ -46,6 +46,14 @@ class CycleConnection(FailingConnection):
     def __init__(self, conn, sql="never runs", error=None):
         super().__init__(conn, sql, error)
         self.closed = 0
+        self.order_saved = False
+
+    def _check(self, sql):
+        self.order_saved = self.order_saved or sql.lstrip().startswith("INSERT INTO orders")
+        if self.sql != ANSWER_SQL:
+            super()._check(sql)
+        elif self.order_saved and sql.lstrip().startswith(ORDER_UPDATE_SQL):
+            raise self.error
 
     def close(self):
         self.closed += 1
@@ -208,8 +216,10 @@ class BadPriceSeller(Seller):
 ANSWER_DENIED = pyodbc.ProgrammingError("42000", "The UPDATE permission was denied on the object 'orders'")
 """Saving Alpaca's answer fails after the order was sent"""
 
-ANSWER_SQL = "UPDATE orders SET alpaca_order_id = ?, [status]"
-"""save_broker_answer's statement (a leg's cancel answer is saved by another one)"""
+ORDER_UPDATE_SQL = "UPDATE orders SET alpaca_order_id = COALESCE"
+
+ANSWER_SQL = "the answer to a send"
+"""Tells CycleConnection to fail ORDER_UPDATE_SQL only once an order's row is saved, so never on a leg's cancel"""
 
 def at(time) -> datetime:
     """The cycle time at a New York time on Nov 25"""

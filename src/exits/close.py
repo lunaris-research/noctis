@@ -6,19 +6,21 @@ Close one position: cancel what's still working on it, work out its real shares 
 #Standard Library
 import time
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 
 #Local Imports
-from config.constants import CANCEL_WAIT_SECONDS
+from config.constants import CANCEL_WAIT_SECONDS, CLOSING_ALERT_MINUTES
 from execution.broker import BrokerUnavailable, OrderRejected
 from execution.orders import OrderRequest, OrderResult, place_order, saving_the_answer
 from exits.shares import ShareBook
+from exits.watch import ExitWatch
 from logger import trades_log
 from notifications import send
-from storage.exits import get_legs_booked_elsewhere, get_position_orders
+from storage.connections import is_lost_connection, rollback_quietly
+from storage.exits import get_legs_booked_elsewhere, get_position_orders, is_close_sell, save_close_start
 from storage.fills import FINAL_STATUSES, update_order_from_broker
-from storage.orders import DONE_STATUSES
+from storage.orders import DONE_STATUSES, mark_not_sent
 
 @dataclass(frozen=True)
 class ExitResult:
@@ -113,8 +115,78 @@ def _save_answers(conn, working: list, answers: dict):
                                          answer.filled_quantity, answer.filled_price)
         conn.commit()
 
-def close_position(position: dict, exit_reason: str, conn, broker, *, book: ShareBook | None = None, price=None,
-                   now: datetime | None = None, watch=None, wait_seconds: int = CANCEL_WAIT_SECONDS,
+def _alert(message: str):
+    """Send one critical alert"""
+    send("critical", message)
+
+def _save_start(conn, position: dict, watch: ExitWatch):
+    """Commit this close's start, or the newer signal of one saved; a failure is alerted once, never stops the sell"""
+    position_id = position["position_id"]
+    closing = watch.closing[position_id]
+    if closing.start_saved and closing.saved_signal_id == closing.signal_id:
+        return
+    named = (f"The start of closing position {position_id} ({position['strategy']} {position['ticker']}, "
+             f"{closing.exit_reason})")
+    try:
+        saved = save_close_start(conn, position_id, closing.since, closing.exit_reason, closing.signal_id)
+        conn.commit()
+    except Exception as error:
+        if is_lost_connection(error) or not rollback_quietly(conn, f"the start of closing position {position_id}"):
+            raise
+        if closing.start_saved:
+            trades_log.warning(f"Signal {closing.signal_id} couldn't be saved on the close of position {position_id}; "
+                               f"a restart retries it with the one before: {error}")
+            return
+        trades_log.error(f"{named} couldn't be saved; the close goes on", exc_info=error)
+        watch.unsaved_starts.failed(position_id, f"{named} couldn't be saved: {type(error).__name__}: {error}. The bot "
+                                    "still tries to sell it. Check Alpaca before restarting: until its sell is saved, "
+                                    "a restart forgets this close.", _alert)
+        return
+    if not saved:
+        trades_log.info(f"{named} wasn't saved: position {position_id} isn't open any more")
+        return
+    watch.mark_saved(position_id, closing.signal_id)
+    watch.unsaved_starts.recovered(position_id, f"{named} is saved now; a restart no longer forgets this close.",
+                                   _alert)
+
+def _sell_is_saved(watch: ExitWatch, position_id: int):
+    """End the alert about an unsaved start: the close's sell row is saved, and a restart finds it by that"""
+    watch.unsaved_starts.recovered(position_id, f"The start of closing position {position_id} no longer matters: its "
+                                   "sell is saved, so a restart finds this close.", _alert)
+
+def _back_at_alpaca(broker, orders: list, watch: ExitWatch) -> list:
+    """Return the orders saved as not_sent that Alpaca has after all, so the close cancels them; alert each once"""
+    given_up = [order for order in orders if order["status"] == "not_sent" and order["alpaca_order_id"] is not None]
+    back = [order for order in given_up if broker.get_order(order["alpaca_order_id"]) is not None]
+    for order in back:
+        trades_log.warning(f"{order['client_order_id']} was saved as not_sent, but Alpaca has it; cancelling it")
+        if watch.first_time(("back", order["alpaca_order_id"])):
+            _alert(f"Alpaca has order {order['client_order_id']} after all. The close cancels it before it sells.")
+    return back
+
+def _give_up_missing(conn, position: dict, working: list, answers: dict, unsettled: list, now: datetime,
+                     watch: ExitWatch) -> list:
+    """Save each order Alpaca had no record of for CLOSING_ALERT_MINUTES in a row as not_sent; return those left"""
+    absent = [order for order in working if order["alpaca_order_id"] not in answers]
+    since = watch.still_missing(position["position_id"], [order["alpaca_order_id"] for order in absent], now)
+    limit = timedelta(minutes=CLOSING_ALERT_MINUTES)
+    due = [order for order in absent if now - since[order["alpaca_order_id"]] >= limit]
+    if not due:
+        return unsettled
+    with saving_the_answer():
+        gone = [order for order in due
+                if mark_not_sent(conn, order["order_id"], order["status"], order["filled_quantity"])]
+        conn.commit()
+    for order in gone:
+        filled = f" {order['filled_quantity']} of its shares had filled." if order["filled_quantity"] else ""
+        _alert(f"Alpaca has no order {order['client_order_id']}, which position {position['position_id']} "
+               f"({position['strategy']} {position['ticker']}) was waiting to cancel.{filled} It's saved as not_sent "
+               "and the close goes on; check the Alpaca account if you didn't reset it.")
+    given_up = {order["alpaca_order_id"] for order in gone}
+    return [alpaca_order_id for alpaca_order_id in unsettled if alpaca_order_id not in given_up]
+
+def close_position(position: dict, exit_reason: str, conn, broker, *, watch: ExitWatch, book: ShareBook | None = None,
+                   price=None, now: datetime | None = None, wait_seconds: int = CANCEL_WAIT_SECONDS,
                    sleep=time.sleep, signal_id: int | None = None) -> ExitResult:
     """Close one position with a market sell, safely: never two sells for the same shares, never a short
 
@@ -122,9 +194,11 @@ def close_position(position: dict, exit_reason: str, conn, broker, *, book: Shar
     while a sell or an unanswered order of it is still out (a leg of another position's buy counts as a sell: it's
     never cancelled here). When the cycle's share count can't be used for its ticker, it touches nothing. On a short
     at Alpaca it alerts and stops, the stop and target still working.
-    Otherwise it cancels every order still working on it (a leg of its own buy that's booked to another position
-    too), waits up to wait_seconds for the cancels, and sells the smaller of what its own orders hold, less what such
-    a leg oversold, and what Alpaca holds of the ticker. A failure while the sell may be out
+    Otherwise it commits that the close started (so a restart finds it; if that can't be saved it alerts once and goes
+    on), cancels every order still working on it (a leg of its own buy that's booked to another position
+    too), waits up to wait_seconds for the cancels (an order Alpaca had no record of for CLOSING_ALERT_MINUTES in a row
+    is saved as not_sent, and looked up again if the close is tried again), and sells the smaller of what its own
+    orders hold, less what such a leg oversold, and what Alpaca holds of the ticker. A failure while the sell may be out
     leaves the ticker spent for the cycle; a failure before that leaves the count right. Never raises for something
     Alpaca did; each outcome comes back as the result's status. Commits.
 
@@ -137,7 +211,7 @@ def close_position(position: dict, exit_reason: str, conn, broker, *, book: Shar
             one for this close only
         price (Decimal | None): The latest price, saved as the sell's request_price; None uses the entry price
         now (datetime | None): The time now, naive UTC; the clock if None
-        watch (ExitWatch | None): Starts this position's stuck-close clock when given
+        watch (ExitWatch): What the exits remember between cycles; starts this position's stuck-close clock
         wait_seconds (int): How long to wait for the cancels
         sleep (callable): How to wait
         signal_id (int | None): The signal that asked for this sell, saved on its order; None for exits
@@ -146,12 +220,12 @@ def close_position(position: dict, exit_reason: str, conn, broker, *, book: Shar
         An ExitResult
 
     Raises:
-        pyodbc.Error if the database fails (nothing is sold after a failed read)
+        pyodbc.Error if the database fails (nothing is sold after a failed read, and nothing is cancelled when the
+        connection is lost saving the start)
     """
     now = now or _utc_now()
     position_id, ticker = position["position_id"], position["ticker"]
-    if watch is not None:
-        watch.start(position_id, exit_reason, now, signal_id)
+    watch.start(position_id, exit_reason, now, signal_id)
     orders = get_position_orders(conn, position_id)
     own = {o["order_id"] for o in orders}
     open_sells = [o for o in orders if o["side"] == "sell" and o["parent_order_id"] not in own
@@ -160,6 +234,10 @@ def close_position(position: dict, exit_reason: str, conn, broker, *, book: Shar
     unanswered = [o for o in working if o["alpaca_order_id"] is None]
     if open_sells or unanswered:
         waiting = (open_sells or unanswered)[-1]
+        if watch.closing[position_id].start_saved:
+            _save_start(conn, position, watch)
+        if any(is_close_sell(o) for o in open_sells):
+            _sell_is_saved(watch, position_id)
         return ExitResult(position_id, "order_pending",
                           detail=f"{waiting['client_order_id']} is still {waiting['status']}")
     elsewhere = get_legs_booked_elsewhere(conn, position_id)
@@ -172,21 +250,23 @@ def close_position(position: dict, exit_reason: str, conn, broker, *, book: Shar
         return ExitResult(position_id, unusable, detail=f"no usable share count for {ticker} ({unusable})")
     held = book.available(ticker)
     if held < 0:
-        if watch is None or watch.first_time(("short", ticker)):
+        if watch.first_time(("short", ticker)):
             send("critical", f"Alpaca shows {held} shares of {ticker} (a short). Nothing was sold for position "
                           f"{position_id} ({position['strategy']}); check the account by hand.")
         return ExitResult(position_id, "short", detail=f"Alpaca shows {held} {ticker}")
-    if watch is not None:
-        watch.touch(position_id)
-        watch.unsaved_cancels.add(position_id)
+    _save_start(conn, position, watch)
+    watch.touch(position_id)
     try:
+        working += _back_at_alpaca(broker, orders + elsewhere, watch)
         answers, unsettled = _cancel_and_wait(broker, working, wait_seconds, sleep)
     except BrokerUnavailable as error:
+        watch.reset_missing(position_id)
         trades_log.warning(f"Close of position {position_id} ({ticker}) waits: {error}")
         return ExitResult(position_id, "broker_unavailable", detail=str(error))
     _save_answers(conn, working, answers)
-    if watch is not None and all(order["alpaca_order_id"] in answers for order in working):
-        watch.unsaved_cancels.discard(position_id)
+    unsettled = _give_up_missing(conn, position, working, answers, unsettled, now, watch)
+    if not unsettled:
+        watch.cancels_saved(position_id)
     if unsettled:
         statuses = ", ".join(answers[i].status if i in answers else "not found" for i in unsettled)
         trades_log.warning(f"Close of position {position_id} ({ticker}) waits: {len(unsettled)} order(s) not "
@@ -209,5 +289,7 @@ def close_position(position: dict, exit_reason: str, conn, broker, *, book: Shar
     book.sending(ticker)
     result = place_order(request, conn, broker, now=now, sleep=sleep)
     book.sold(ticker, 0 if result.status == "rejected" else quantity)
+    if result.order_id is not None:
+        _sell_is_saved(watch, position_id)
     status = result.status if result.status in ("rejected", "unknown") else "sent"
     return ExitResult(position_id, status, quantity, result, detail=result.reject_reason or "")

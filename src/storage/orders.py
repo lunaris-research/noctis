@@ -10,7 +10,7 @@ from decimal import Decimal
 
 #Local Imports
 from logger import db_log
-from storage.fills import FINAL_STATUSES
+from storage.fills import FINAL_STATUSES, update_order_from_broker
 
 REJECT_REASON_LENGTH = 256
 STUCK_STATUSES = ("submitting", "unknown")
@@ -21,6 +21,14 @@ def _check_one_row(cursor, order_id: int):
     """Raise if an update didn't change exactly one order"""
     if cursor.rowcount != 1:
         raise LookupError(f"Expected to update 1 order with order_id {order_id}, updated {cursor.rowcount}")
+
+def _changed(conn, cursor, order_id: int) -> bool:
+    """Return whether an update changed the order; raise LookupError when no order has that order_id"""
+    if cursor.rowcount == 1:
+        return True
+    if conn.cursor().execute("SELECT 1 FROM orders WHERE order_id = ?", (order_id,)).fetchone() is None:
+        raise LookupError(f"No order has order_id {order_id}")
+    return False
 
 def insert_order(conn, *, client_order_id: str, side: str, quantity: int, order_type: str, time_in_force: str,
                  submitted_at: datetime, status: str, strategy_id: int, ticker_id: int,
@@ -143,9 +151,10 @@ def adopt_leg(conn, order_id: int, *, parent_order_id: int, strategy_id: int, si
 
 def save_broker_answer(conn, order_id: int, alpaca_order_id: str, status: str, filled_quantity: int,
                        filled_price: Decimal | None):
-    """Copy Alpaca's version of an order onto its row
+    """Copy Alpaca's answer to a send onto the order's row, never moving it backwards
 
-    Leaves the request columns as they were. Doesn't commit.
+    The fill stream may have saved something newer meanwhile, so update_order_from_broker's rules apply. Leaves the
+    request columns as they were. Doesn't commit.
 
     Parameters:
         conn (Connection): An open database connection
@@ -158,17 +167,13 @@ def save_broker_answer(conn, order_id: int, alpaca_order_id: str, status: str, f
     Raises:
         LookupError if no order has that order_id
     """
-    cursor = conn.cursor()
-    cursor.execute(
-        "UPDATE orders SET alpaca_order_id = ?, [status] = ?, filled_quantity = ?, filled_price = ? WHERE order_id = ?",
-        (alpaca_order_id, status, filled_quantity, filled_price, order_id),
-    )
-    _check_one_row(cursor, order_id)
-    db_log.debug(f"orders updated: order_id {order_id} is {status} at Alpaca ({alpaca_order_id})")
+    if update_order_from_broker(conn, order_id, alpaca_order_id, status, filled_quantity, filled_price) != 1:
+        raise LookupError(f"No order has order_id {order_id}")
 
-def save_rejection(conn, order_id: int, reject_reason: str):
-    """Mark an order as rejected and keep Alpaca's reason
+def save_rejection(conn, order_id: int, reject_reason: str) -> bool:
+    """Mark an order as rejected and keep Alpaca's reason, unless Alpaca has it after all
 
+    Only an order still "submitting" or already "rejected" changes; Alpaca's own reason replaces one saved before it.
     The reason is cut to the column's 256 characters. Doesn't commit.
 
     Parameters:
@@ -176,55 +181,66 @@ def save_rejection(conn, order_id: int, reject_reason: str):
         order_id (int): The order's row
         reject_reason (str): Alpaca's error message
 
+    Returns:
+        False if the row already shows the order at Alpaca, so nothing changed
+
     Raises:
         LookupError if no order has that order_id
     """
     cursor = conn.cursor()
     cursor.execute(
-        "UPDATE orders SET [status] = 'rejected', reject_reason = ? WHERE order_id = ?",
+        "UPDATE orders SET [status] = 'rejected', reject_reason = ? "
+        "WHERE order_id = ? AND [status] IN ('submitting', 'rejected')",
         (reject_reason[:REJECT_REASON_LENGTH], order_id),
     )
-    _check_one_row(cursor, order_id)
+    if not _changed(conn, cursor, order_id):
+        return False
     db_log.debug(f"orders updated: order_id {order_id} rejected")
+    return True
 
-def set_order_status(conn, order_id: int, status: str):
-    """Change only an order's status
-
-    For the bot's own "unknown" (every retry failed); mark_not_sent saves "not_sent". Doesn't commit.
-
-    Parameters:
-        conn (Connection): An open database connection
-        order_id (int): The order's row
-        status (str): The new status
-
-    Raises:
-        LookupError if no order has that order_id
-    """
-    cursor = conn.cursor()
-    cursor.execute(
-        "UPDATE orders SET [status] = ? WHERE order_id = ?",
-        (status, order_id),
-    )
-    _check_one_row(cursor, order_id)
-    db_log.debug(f"orders updated: order_id {order_id} is {status}")
-
-def mark_not_sent(conn, order_id: int, read_status: str) -> bool:
-    """Mark an order Alpaca has no record of as "not_sent", unless the fill stream changed it since it was read
+def mark_unknown(conn, order_id: int) -> bool:
+    """Mark an order no send got an answer for as "unknown", unless the fill stream saved it meanwhile
 
     Doesn't commit.
 
     Parameters:
         conn (Connection): An open database connection
         order_id (int): The order's row
-        read_status (str): Its status when it was read, before Alpaca was asked
 
     Returns:
-        False if its status changed or something filled meanwhile, so nothing was saved
+        False if the row isn't "submitting" any more, so nothing changed
+
+    Raises:
+        LookupError if no order has that order_id
     """
     cursor = conn.cursor()
     cursor.execute(
-        "UPDATE orders SET [status] = 'not_sent' WHERE order_id = ? AND [status] = ? AND filled_quantity = 0",
-        (order_id, read_status),
+        "UPDATE orders SET [status] = 'unknown' WHERE order_id = ? AND [status] = 'submitting'",
+        (order_id,),
+    )
+    if not _changed(conn, cursor, order_id):
+        return False
+    db_log.debug(f"orders updated: order_id {order_id} is unknown")
+    return True
+
+def mark_not_sent(conn, order_id: int, read_status: str, read_filled: int = 0) -> bool:
+    """Mark an order Alpaca has no record of as "not_sent", unless the fill stream changed it since it was read
+
+    One that had filled partly before Alpaca lost it keeps its filled quantity. Doesn't commit.
+
+    Parameters:
+        conn (Connection): An open database connection
+        order_id (int): The order's row
+        read_status (str): Its status when it was read, before Alpaca was asked
+        read_filled (int): Its filled quantity when it was read
+
+    Returns:
+        False if its status or filled quantity changed meanwhile, so nothing was saved
+    """
+    cursor = conn.cursor()
+    cursor.execute(
+        "UPDATE orders SET [status] = 'not_sent' WHERE order_id = ? AND [status] = ? AND filled_quantity = ?",
+        (order_id, read_status, read_filled),
     )
     if cursor.rowcount == 0:
         return False

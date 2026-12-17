@@ -58,6 +58,16 @@ class FailingConnection(CommitCounter):
     def cursor(self):
         return FailingCursor(self._conn.cursor(), self)
 
+class StatementLog(FailingConnection):
+    """A CommitCounter that keeps the start of every statement run, in order"""
+
+    def __init__(self, conn):
+        super().__init__(conn, None, None)
+        self.statements = []
+
+    def _check(self, sql):
+        self.statements.append(sql.strip()[:60])
+
 class FailingCursor:
     """A cursor that asks its FailingConnection before each statement"""
 

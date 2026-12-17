@@ -327,7 +327,9 @@ def test_cycle_opens_no_probe_while_orders_saves_work(bot_conn, failing):
     """Open no probe connection in a cycle where "orders" isn't failing, even while "order_answers" is"""
     state, opener = seen_before(), Opener(CycleConnection(bot_conn))
     state.failed_writes.update(failing)
-    state.exit_watch.unsaved_cancels.update({1} if failing else ())
+    if failing:
+        state.exit_watch.start(1, "end_of_day", NOW)
+        state.exit_watch.touch(1)
 
     run_cycle(inputs(None, {}, connect=opener), state)
 

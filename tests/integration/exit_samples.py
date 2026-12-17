@@ -64,6 +64,8 @@ class FakeExitBroker:
         if self.cancel_error is not None:
             raise self.cancel_error
         order = self.orders[alpaca_order_id]
+        if order is None:
+            raise OrderRejected("order not found")
         if order.status in FINAL_STATUSES:
             raise OrderRejected(f"order is not cancelable (status {order.status})")
         if alpaca_order_id not in self.polls:

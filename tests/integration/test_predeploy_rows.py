@@ -41,10 +41,14 @@ class OpenConnection:
         pass
 
 @pytest.fixture
-def run(monkeypatch, bot_conn, use_secrets):
-    """Return a function that runs the check on GoodStrategy against noctis_test as the bot"""
+def script(monkeypatch):
+    """Return the script's module, imported without running it"""
     monkeypatch.syspath_prepend(str(TOOLS))
-    script = importlib.import_module("predeploy_check")
+    return importlib.import_module("predeploy_check")
+
+@pytest.fixture
+def run(script, bot_conn, use_secrets):
+    """Return a function that runs the check on GoodStrategy against noctis_test as the bot"""
     use_secrets({name: f"made-up-{name}" for name in secrets_for("test", "paper")}, environment="test")
     env = Environment(name="test", trading_mode="paper", settings_file=".env.test")
     return lambda: script.main(["--env", "test"], load=lambda name: env, connect=lambda: OpenConnection(bot_conn),
@@ -77,3 +81,42 @@ def test_row_without_a_class_exits_1(run, bot_conn, capsys):
     assert code == 1
     assert ("PROBLEM  deleted_test  30Min  shadow: is in shadow mode in the strategies table but no strategy class has "
             "this name") in capsys.readouterr().out
+
+def test_column_the_database_lacks_is_named(run, bot_conn, tmp_path, monkeypatch, capsys):
+    """Exit 1 when sql/schema.sql has a column or table no migration built here"""
+    import predeploy_check
+    schema = tmp_path / "schema.sql"
+    schema.write_text("CREATE TABLE tickers\n(\n    ticker_id INT NOT NULL,\n    [brand_new] INT NULL,\n"
+                      "    CONSTRAINT pk_tickers PRIMARY KEY (ticker_id)\n);\n"
+                      "CREATE TABLE new_table\n(\n    new_id INT NOT NULL,\n    other INT NULL\n);\n", "utf-8")
+    monkeypatch.setattr(predeploy_check, "SCHEMA_FILE", schema)
+
+    code = run()
+
+    assert code == 1
+    assert "the database is missing (or the bot isn't allowed to see) new_table, tickers.brand_new:" in \
+        capsys.readouterr().out
+
+def test_view_and_skip_reason_the_database_lacks_are_named(bot_conn, script, tmp_path, monkeypatch):
+    """Name a view of sql/views.sql and a skip reason of the code that this database doesn't have"""
+    views = tmp_path / "views.sql"
+    views.write_text("CREATE OR ALTER VIEW dbo.v_open_positions\nAS\nSELECT 1\nGO\n"
+                     "CREATE OR ALTER VIEW dbo.v_brand_new\nAS\nSELECT 1\nGO\n", "utf-8")
+    monkeypatch.setattr(script, "VIEWS_FILE", views)
+    monkeypatch.setattr(script, "SKIP_PRIORITY", ("shadow", "brand_new_reason"))
+
+    assert script.missing_parts(bot_conn) == ["skip reason brand_new_reason", "v_brand_new"]
+
+def test_database_built_from_the_migrations_lacks_nothing(bot_conn, script):
+    """Find nothing missing in a database built from every migration and view"""
+    assert script.missing_parts(bot_conn) == []
+
+@pytest.mark.parametrize("name", ["SCHEMA_FILE", "VIEWS_FILE"])
+def test_sql_file_that_lists_nothing_is_an_error(bot_conn, script, tmp_path, monkeypatch, name):
+    """Refuse to call the database complete when nothing could be read from a SQL file"""
+    empty = tmp_path / "empty.sql"
+    empty.write_text("-- nothing here\n", "utf-8")
+    monkeypatch.setattr(script, name, empty)
+
+    with pytest.raises(ValueError, match="empty.sql"):
+        script.missing_parts(bot_conn)

@@ -9,8 +9,9 @@ from decimal import Decimal
 from zoneinfo import ZoneInfo
 
 #Local Imports
-from risk_samples import (add_event, add_strategy, add_used_parameter, as_admin, closed_position, db_now,
+from risk_samples import (add_event, add_signal, add_strategy, add_used_parameter, as_admin, closed_position, db_now,
                           open_position)
+from storage.fills import close_position, insert_trade
 from storage.risk import (get_daily_pnl, get_events_since, get_events_since_budget_set, get_exits_since,
                           get_latest_events, get_open_positions, get_pnl_since_budget, get_previous_parameters,
                           get_strategy_rows)
@@ -150,3 +151,44 @@ def test_strategy_rows_carry_budget_and_when_it_was_set(bot_conn):
     row = next(row for row in get_strategy_rows(bot_conn) if row["strategy_id"] == strategy_id)
 
     assert (row["mode"], row["budget"], row["budget_set_at"] is not None) == ("live", Decimal("250"), True)
+
+def test_correcting_a_fill_moves_every_profit_that_uses_it(bot_conn):
+    """Count a closed position's P/L from its corrected fills everywhere: 5 x (12 - 10), corrected to 5 x (11 - 10)"""
+    strategy_id = add_strategy(bot_conn)
+    signal_id = add_signal(bot_conn, strategy_id, db_now(bot_conn))
+    position_id = open_position(bot_conn, strategy_id)
+    bot_conn.execute("UPDATE positions SET signal_id = ? WHERE position_id = ?", signal_id, position_id)
+    order_id = bot_conn.execute("SELECT order_id FROM orders WHERE position_id = ?", position_id).fetchval()
+    sold_at = db_now(bot_conn) + timedelta(minutes=1)
+    trade_id = insert_trade(bot_conn, fill_id="exec-sell", side="sell", quantity=5, filled_at=sold_at,
+                            fill_price=Decimal("12"), time_frame="15Min", exit_reason="signal",
+                            position_id=position_id, order_id=order_id)
+    close_position(bot_conn, position_id, sold_at, "signal", Decimal("10"))
+
+    def profits():
+        queries = ("SELECT SUM(realized_pnl) FROM v_strategy_daily_pnl",
+                   "SELECT total_realized_pnl FROM v_ticker_stats WHERE ticker = 'AAPL'",
+                   "SELECT label_pnl FROM v_signal_labels")
+        return [bot_conn.execute(query).fetchval() for query in queries] + [
+            get_pnl_since_budget(bot_conn)[strategy_id]["total"]]
+
+    before = profits()
+    bot_conn.execute("INSERT INTO trades (side, quantity, filled_at, fill_price, time_frame, exit_reason, position_id, "
+                     "order_id, corrects_trade_id) VALUES ('sell', 5, ?, 11, '15Min', 'signal', ?, ?, ?)",
+                     sold_at, position_id, order_id, trade_id)
+
+    assert (before, profits()) == ([Decimal("10")] * 4, [Decimal("5")] * 4)
+
+def test_profit_says_whether_it_comes_from_the_fills(bot_conn):
+    """Use the stored profit, marked as such, for a closed position whose fills don't add up; leave open ones out"""
+    strategy_id, sold_at = add_strategy(bot_conn), db_now(bot_conn) + timedelta(minutes=1)
+    matching, no_sell, still_open = [open_position(bot_conn, strategy_id, ticker=t) for t in ("AAPL", "MSFT", "NVDA")]
+    order_id = bot_conn.execute("SELECT order_id FROM orders WHERE position_id = ?", matching).fetchval()
+    insert_trade(bot_conn, fill_id="exec-sell", side="sell", quantity=5, filled_at=sold_at, fill_price=Decimal("12"),
+                 time_frame="15Min", exit_reason="signal", position_id=matching, order_id=order_id)
+    for position_id in (matching, no_sell):
+        close_position(bot_conn, position_id, sold_at, "signal", Decimal("7"))
+
+    rows = bot_conn.execute("SELECT position_id, realized_pnl, from_fills FROM v_position_pnl ORDER BY position_id")
+
+    assert [tuple(row) for row in rows.fetchall()] == [(matching, Decimal("10"), True), (no_sell, Decimal("7"), False)]

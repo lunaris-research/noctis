@@ -15,7 +15,7 @@ import time
 from app.clock import utc_now
 from app.environment import Environment
 from app.environment import entered as environment_entered
-from app.jobs import record_event, tick, with_connection
+from app.jobs import catch_up_fills, record_event, tick, with_connection
 from app.loop import Loop, StopFlag, install_stop_handlers
 from app.settings_check import AppSettings, check_app_settings, configured
 from app.state import BotState, Services
@@ -25,7 +25,7 @@ from monitoring import EmptyReader, RestartReason, read_restart_reason, restart_
 from monitoring import start as start_health_reader
 from notifications import configure as configure_notifications
 from notifications import send
-from storage.connections import get_connection, to_db_time
+from storage.connections import get_connection
 from storage.events import BOT_CRASHED, BOT_STARTED, BOT_STOPPED, SETTINGS_PROBLEM, insert_bot_event
 
 RESTART_REASON = "restart_reason"
@@ -202,12 +202,8 @@ def run_startup(state: BotState, services: Services, now):
     _startup_step(services, "settle", "Couldn't settle stuck orders at startup", "The first cycle tries again.",
                   lambda: with_connection(services, lambda conn: services.settle(
                       conn, services.broker, now, watch=state.cycle_state.settle_watch)))
-    result = _startup_step(services, "catch_up", "Couldn't catch up on missed fills at startup",
-                           "The fill stream catches up every minute.",
-                           lambda: with_connection(services, lambda conn: services.catch_up(conn, services.broker,
-                                                                                            to_db_time(now))))
-    for kind, message, asset in getattr(result, "alerts", []):
-        services.notify(kind, message, asset)
+    _startup_step(services, "catch_up", "Couldn't catch up on missed fills at startup",
+                  "The fill stream catches up every minute.", lambda: catch_up_fills(state, services, now))
 
 def stop_process(services: Services | Reporter, process: str, reason: str | None):
     """Record a clean stop in bot_events and say so in the routine channel

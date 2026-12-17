@@ -16,7 +16,8 @@ from config.constants import MARKET_DATA_PROFILES
 from cycle_samples import (CloseFails, CycleConnection, Flaky, Notes, Swinger, at, criticals, held_by_seller, inputs,
                            priced, saved_signals, seen_before, skip_codes)
 from engine import CycleState, run_cycle
-from engine_samples import Buyer, FakeDataClient, Faulty, HalfHourBuyer, Recorder, Seller, TradingBroker, ny
+from engine_samples import (Buyer, FakeDataClient, Faulty, HalfHourBuyer, Recorder, Seller, TradingBroker,
+                            alpaca_bars, ny)
 from exit_samples import bracket_position
 from risk_samples import FakeBroker, add_strategy, as_admin, open_position
 
@@ -410,11 +411,12 @@ def test_time_frame_failure_is_kept_while_active_and_closed_when_no_strategy_use
 def test_signal_failure_is_kept_while_active_and_closed_when_its_strategy_is_switched_off(bot_conn):
     """Keep a signal's review failure while its strategy runs, close it silently once it's off, and alert anew"""
     add_strategy(bot_conn, name="swinger", mode="shadow")
-    notes, state = Notes(), seen_before()
+    notes, state, client = Notes(), seen_before(), priced("AAPL")
+    client.bars = alpaca_bars("AAPL", [f"{hour}:{minute:02}" for hour in range(10, 12) for minute in (0, 15, 30, 45)])
 
     for time, mode in FOUR_TICKS:
         as_admin(bot_conn, "UPDATE strategies SET mode = ? WHERE strategy = 'swinger'", (mode,))
-        run_cycle(inputs(CycleConnection(bot_conn), {"swinger": Flaky()}, data_client=priced("AAPL"), notes=notes,
+        run_cycle(inputs(CycleConnection(bot_conn), {"swinger": Flaky()}, data_client=client, notes=notes,
                          now=at(time)), state)
 
     reviews = [kind for kind, message in notes.sent if message.startswith("Couldn't review swinger buy AAPL")]

@@ -134,7 +134,7 @@ A zero-quantity *skip* (budget too small for one share) is risk's job: it's save
 |---|---|---|---|---|
 | Alpaca's status, e.g. `accepted`, `new`, `pending_new`, `filled` | Alpaca has the order | `order_id`, `client_order_id`, `alpaca_order_id` | yes, + legs | no |
 | `rejected` | Alpaca refused it (e.g. buying power) | `order_id`, `client_order_id`, `reject_reason` | yes | yes |
-| `unknown` | no answer after every try | `order_id`, `client_order_id` | yes | yes |
+| `unknown` | no answer after every try, a refused retry that couldn't be looked up, or an order the fill stream saved while the send looked failed | `order_id`, `client_order_id` | yes | yes |
 | `skipped` | stop or target on the wrong side of the price | `skip_reason = "invalid_exit_prices"` | **no** | no |
 
 ---
@@ -279,10 +279,15 @@ C. Timeout, and the lookup also fails
 D. Timeout, then the retry is rejected (the first send got through and used the buying power)
    send ✗ → wait 1 s → find: none → send again → 403 → find again: found it → keep it, not "rejected"
 
-E. Nothing works
+E. Timeout, then the retry is rejected and the lookup fails too
+   send ✗ → wait 1 s → find: none → send again → 403 → find ✗ → "unknown", never "rejected": the first send may be in
+
+F. Nothing works
    send ✗ → 1 s → find → send ✗ → 2 s → find → send ✗ → 4 s → find → send ✗
    → status "unknown" + alert; the sweep settles it next cycle
 ```
+
+**The answer never moves a row back.** The fill stream can save the order's fill before `place_order` saves the older answer to the send. A final status stays, the filled count never goes down, an unfinished status that comes with fewer filled shares than the row has is older and ignored, and "rejected" or "unknown" is saved only on a row still at `submitting`. If the stream already saved the order, the row is kept, one alert says Alpaca has it, and the result is `unknown`, so its shares count as out.
 
 Why resending is safe even when a lookup fails: Alpaca refuses a second order with the same `client_order_id`, and that refusal itself proves the first one got through.
 
@@ -315,13 +320,13 @@ A repaired leg is saved with what it already sold, so a close never sells those 
 
 **A stop that already ended.** If the stop expired, was cancelled or was rejected before it had a row, saving it protects nothing. When the buy still holds shares and no stop works at Alpaca, one critical alert says so ("... still holds shares with no working stop at Alpaca"). Buys go on, as they do when a saved leg expires: the records match Alpaca again.
 
-**"No such order" is checked before it's believed.** The row becomes `not_sent` only if its status didn't change and nothing filled while Alpaca was being asked (`storage.orders.mark_not_sent`), and a buy with missing legs only once it's older than `STUCK_ORDER_SECONDS`. Otherwise the next pass asks again.
+**"No such order" is checked before it's believed.** The row becomes `not_sent` only if its status and filled count didn't change while Alpaca was being asked (`storage.orders.mark_not_sent`), and a buy with missing legs only once it's older than `STUCK_ORDER_SECONDS`. Otherwise the next pass asks again.
 
 Only the asset classes in `BRACKET_ASSET_CLASSES` are expected to have legs.
 
 **One bad order never stops the rest.** An order whose answer can't be read, or that the database refuses, is rolled back and alerted once ("Order ... couldn't be settled"), the others still settle, and one more alert says when it settles or no longer needs to. Only a lost connection stops the pass.
 
-**Who waits for it.** `orders_blocking_buys` (orders at `submitting`, buys with missing legs) blocks buys (`docs/guides/engine.md` section 6). `unsettled_orders` (`submitting`, `unknown`, missing legs) holds the end-of-day audit, except for a buy Alpaca confirmed has no legs: waiting can't fix that.
+**Who waits for it.** `orders_blocking_buys` (orders at `submitting`, buys with missing legs, and orders a started close cancels that aren't final yet) blocks buys (`docs/guides/engine.md` section 6). `unsettled_orders` (`submitting`, `unknown`, missing legs) holds the end-of-day audit, except for a buy Alpaca confirmed has no legs: waiting can't fix that.
 
 ---
 
@@ -331,7 +336,7 @@ Only the asset classes in `BRACKET_ASSET_CLASSES` are expected to have legs.
 |---|---|---|
 | `submitting` | the bot | saved, not yet answered |
 | `unknown` | the bot | every try failed; outcome unknown |
-| `not_sent` | the bot | settled: Alpaca never got it |
+| `not_sent` | the bot | Alpaca has no such order: it never got it (settling), or a close couldn't find it for 3 minutes in a row (`docs/guides/exits.md`). The second kind keeps its Alpaca ID and any shares it had filled |
 | `rejected` | the bot (from Alpaca's error) | refused; see `reject_reason` |
 | `held` | Alpaca | a bracket leg waiting for its buy to fill, or the stop leg waiting for its price after the fill |
 | `new`, `accepted`, `pending_new`, `partially_filled`, `filled`, `canceled`, `expired`, ... | Alpaca | copied as reported |
@@ -398,6 +403,8 @@ One `orders` row per order, saved and committed **before** the order is sent (se
 ```
 Order rejected: momentum buy 10 AAPL. Alpaca said: insufficient buying power
 ```
+
+If the fill stream already saved the order, the rejection isn't real: the row stays, no "Order rejected" alert goes out, the ticker stays tradable, and the result is `unknown` (section 3e). If only the save fails, the alert still goes out.
 
 The order is never retried, and the bot never crashes on it. Alpaca now rejects orders that would cause a margin deficit before they run, and those land here too.
 

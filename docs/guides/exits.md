@@ -19,7 +19,7 @@ A guide to the exits module: how a position gets sold safely, when day positions
 | `exits/sweep.py` | `run_exits`: once per cycle, find every position that has to close **now** and close each. |
 | `exits/watch.py` | `ExitWatch`: what the exits remember between cycles (closes in progress, alerts already sent). |
 | `exits/shares.py` | `ShareBook`: the cycle's one Alpaca share count, read once, lowered by every sell, and the tickers spent this cycle. |
-| `storage/exits.py` | The queries: open positions by holding type, closes in progress, a position's orders, open day buys. |
+| `storage/exits.py` | The queries: open positions by holding type, closes in progress, a position's orders, open day buys, the orders a started close still has to cancel. Also saves a close's start. |
 | `data/market_calendar.py` | `session_times`: today's real open and close (early closes included); `is_market_open`: the one regular-hours rule. |
 | `config/constants.py` | `END_OF_DAY_CLOSE_MINUTES`, `CANCEL_WAIT_SECONDS`, `CLOSING_ALERT_MINUTES`. |
 
@@ -90,7 +90,8 @@ Closing position 42 (momentum AAPL, end_of_day): database 10, its orders 6, Alpa
    │
    ├─ 1. a sell for it already out?           → "order_pending" (never send two; the sweep tries again)
    │
-   ├─ 2. cancel every order still working on it (stop, target, rest of a partly filled buy,
+   ├─ 2. save that the close started (when, why, which signal) → COMMIT, so a restart finds it
+   │       then cancel every order still working on it (stop, target, rest of a partly filled buy,
    │       and its buy's leg even when that leg's fill was booked to another position)
    │       then ask Alpaca about each one every second, up to CANCEL_WAIT_SECONDS (10)
    │       ├─ Alpaca unreachable               → "broker_unavailable"
@@ -104,6 +105,22 @@ Closing position 42 (momentum AAPL, end_of_day): database 10, its orders 6, Alpa
    └─ 4. place_order(sell, exit_reason="signal", position_id=...)   → "sent" / "rejected" / "unknown"
 ```
 
+### Step 2: saving the start
+
+Once the first cancel goes out, the position may have no stop. If the bot restarted right then and remembered nothing, a swing position would sit unprotected until its strategy sold it. So just before the first cancel, `close_position` commits three columns on the position's row (`save_close_start`):
+
+| Column | Example | Meaning |
+|---|---|---|
+| `closing_started_at` | `2026-11-09 17:00` | when the close started (UTC); a retry keeps the first time |
+| `closing_reason` | `signal` | why; a retry keeps the first reason |
+| `closing_signal_id` | `7` | the newest signal that asked for it, empty for exits |
+
+- **Nothing clears them.** A started close ends when the position closes.
+- **A close that touched nothing saves no start** (no share count, a ticker spent this cycle, a short): its stop and target still work.
+- **The start can't be saved** (a data error or a bug): it's rolled back, alerted once, and the close goes on. Only the watch knows that close then, so a restart before its sell row is saved forgets it. One more alert says when that ends: a later try saved it, its sell is saved, or the position closed.
+- **A newer signal** replaces `closing_signal_id`, even while a sell is still out. If only that fails to save, it's logged: the restart finds the close anyway.
+- **The connection is lost while saving it** (or its rollback fails): nothing is cancelled. The next cycle tries again.
+
 ### Step 2: the cancel race
 
 Cancelling isn't instant. Alpaca first says `pending_cancel`, then `canceled`. In between, the stop can still fill. That's why the bot **asks Alpaca** for each leg's final status instead of trusting its own database (the fill stream may be a second behind).
@@ -115,9 +132,15 @@ Cancelling isn't instant. Alpaca first says `pending_cancel`, then `canceled`. I
 | `filled`, 10 filled | Sell nothing: the stop already closed it |
 | `pending_cancel` → `pending_cancel` → `canceled` | Wait 1 s twice, then sell |
 | `pending_cancel` for all 10 s | Sell nothing now; try again next minute |
+| No such order, for under 3 minutes in a row | Sell nothing now; try again next minute |
+| No such order, 3 minutes in a row (`CLOSING_ALERT_MINUTES`) | Save it as `not_sent`, one critical alert, then sell |
+| No such order, but 4 had filled before | The same, and its 4 filled shares still count: sell the other 6 |
+| An order given up on earlier that Alpaca has after all | One critical alert, cancel it, then sell |
 | Cancel refused: "order is not cancelable" | Not an error: the race already ended. Read the final status and carry on |
 
-If the answers can't be saved once the legs are final (a data error, not a lost connection), `close_position` raises `execution.AnswerNotSaved` and sends no sell: the legs are cancelled at Alpaca but the database doesn't say so yet. `ExitWatch.unsaved_cancels` holds the position from just before its first cancel until every answer is saved (so also when Alpaca stops answering halfway, or can't find one of the orders), which keeps `order_answers` failing and buys blocked until a later try saves them or the position closes (`docs/guides/engine.md` section 6). A signal sell records it right away; the sweep records `database_down`, which blocks that cycle's buys, and the next cycle takes over. A lost connection is raised as it is.
+**Giving up on a missing order.** Alpaca can fail to find an order for a moment, so one "no such order" proves nothing. The count runs per order (`Closing.missing` in the watch) and starts again when Alpaca finds the order, when Alpaca doesn't answer, and after a restart. The sell can still be refused if Alpaca holds the shares for an order it said it didn't have: the close is then tried again every minute, and each try looks those orders up first.
+
+If the answers can't be saved once the legs are final (a data error, not a lost connection), `close_position` raises `execution.AnswerNotSaved` and sends no sell: the legs are cancelled at Alpaca but the database doesn't say so yet. `ExitWatch.unsaved_cancels` holds the position from just before its first cancel until every answer is final and saved (so also when a cancel is slow, Alpaca stops answering halfway, or it can't find one of the orders), which keeps `order_answers` failing and buys blocked until a later try saves them or the position closes (`docs/guides/engine.md` section 6). A signal sell records it right away; the sweep records `database_down`, which blocks that cycle's buys, and the next cycle takes over. A lost connection is raised as it is.
 
 ### Step 3: counting shares
 
@@ -162,7 +185,7 @@ If B had used the database's 50, it would have sold 20 of A's shares. The tally 
    ├─ find what has to close now, in this order:
    │     a. day positions opened on an EARLIER trading day   (leftovers: critical alert once, close now)
    │     b. day positions, once now ≥ close − END_OF_DAY_CLOSE_MINUTES
-   │     c. positions whose close already started (a bot sell row exists, or the watch has it)
+   │     c. positions whose close already started (a saved start, a bot sell row, or the watch has it)
    │
    ├─ at the close time: cancel day buys still waiting (a halted ticker's buy could fill after the sweep)
    │
@@ -203,16 +226,18 @@ The engine keeps one `ExitWatch` while it runs. It holds:
 
 | What | Example | Used for |
 |---|---|---|
-| `closing` | `{42: Closing("signal", 17:00, signal_id=7)}` | the reason (and, for a signal sell, the signal) to retry with, and the 3-minute clock |
+| `closing` | `{42: Closing("signal", 17:00, signal_id=7)}` | everything about one running close: the reason (and, for a signal sell, the signal) to retry with, the 3-minute clock, and the fields below |
 | alerts sent | `("leftover", 42)`, `("stuck", 42, 17:00)`, `("short", "AAPL")`, `("bug", 42)` | each alert goes out once |
 
-It also holds `failing_closes`: positions whose close hit a bug or a database error, so each is alerted once and recovered once (forgotten without an alert with the position). A newer signal replaces a running close's `signal_id` and its handoff time (`handed_at`); its reason and stuck-close clock stay. `touched` records that the close started cancelling its orders (`close_position` sets it just before the cancels), so that handoff is never dropped.
+It also holds `failing_closes`: positions whose close hit a bug or a database error, so each is alerted once and recovered once (forgotten without an alert with the position). A newer signal replaces a running close's `signal_id` and its handoff time (`handed_at`); its reason and stuck-close clock stay. `touched` records that the close started cancelling its orders (`close_position` sets it with `touch` just before the cancels), so that handoff is never dropped; `cancels_unsaved` is set at the same moment and cleared (`cancels_saved`) once every cancel is final and saved, and `unsaved_cancels` lists the positions where it's still set, which hold buys back. `start_saved` and `saved_signal_id` say whether the close's start is saved, and with which signal; `missing` counts, per order, since when Alpaca has had no record of it. `forget` drops all of it with the position.
 
-It's lost on a restart. That's fine: the positions are found again from the database (rows a–c above); only the 3-minute clock starts over. A signal sell's retry keeps its `signal_id` either way: from the watch, or after a restart from the position's last sell order (`get_closing_positions`' `last_signal_id`).
+The watch itself is lost on a restart, but a close that started cancelling isn't: the first sweep puts each saved start back (`ExitWatch.restore`), with its reason, its signal and its 3-minute clock. So a close that was already stuck before the restart is alerted again right away. A close whose start couldn't be saved is still found by its sell row, if it has one (`get_closing_positions`' `last_exit_reason` and `last_signal_id`); its clock starts over.
+
+`unsaved_starts` is a `ChangeLog` of the positions whose start couldn't be saved, so that's alerted once and recovered once (forgotten without an alert with the position).
 
 **When one close fails in the sweep:** a database error that isn't a lost connection, or a bug, is rolled back and the other positions still close. If it failed while its sell may be out (after `close_position` marked the ticker `sending`), the ticker stays spent for the rest of the cycle: its other positions are left alone, stop and target included (result `spent`), and retried next cycle from a fresh count. A failure before anything was sent spends nothing, so one bad position never holds the others in its ticker. A bug ("Closing position 42 (momentum AAPL, end_of_day) hit a bug: ...", status `error`) or a database error ("... failed on the database: ...", status `database_down`) is alerted once per position until that position's close goes through to Alpaca ("... works again: sent."; a close that only waits, like `spent` or `broker_unavailable`, doesn't end it), and closed without an alert when the position is gone. Every result, failures included, gets the 3-minute stuck check. Only a lost connection stops the sweep; the report says so (`lost_connection`), so the cycle counts it once. The position is retried next cycle.
 
-**A handoff from an earlier session:** a signal sell found only in the watch, handed over before today's open (`handed_at`), whose close never started cancelling (`touched` is False) and whose own buy's exit legs are all still working, is dropped with one health alert instead of sold on yesterday's signal. Anything else keeps retrying: a touched close, a leg that's cancelled or not working, a close started for another reason, or one with a sell row. A bug while checking keeps it closing.
+**A handoff from an earlier session:** a signal sell found only in the watch, handed over before today's open (`handed_at`), whose close never started cancelling (`touched` is False) and whose own buy's exit legs are all still working, is dropped with one health alert instead of sold on yesterday's signal. Anything else keeps retrying: a touched close, a leg that's cancelled or not working, a close started for another reason, or one with a saved start or a sell row. A bug while checking keeps it closing.
 
 ---
 
@@ -224,7 +249,7 @@ All in `config/constants.py`:
 |---|---|---|
 | `END_OF_DAY_CLOSE_MINUTES` | `{"day": 10}` | How long before the close the sweep closes each holding type; a holding type not listed is never closed by the sweep |
 | `CANCEL_WAIT_SECONDS` | `10` | How long `close_position` waits for cancels to become final |
-| `CLOSING_ALERT_MINUTES` | `3` | How long a close may run before its one critical alert |
+| `CLOSING_ALERT_MINUTES` | `3` | How long a close may run before its one critical alert, and how long in a row Alpaca must not find an order before the close gives up on it |
 | `LAST_BUY_MINUTES_BEFORE_CLOSE` | `{"day": 30}` | The last buy time; a config test keeps it before the end-of-day close |
 
 ---
@@ -233,6 +258,7 @@ All in `config/constants.py`:
 
 Exits have no table of their own. A close saves:
 
+- **Its start** on the position's row (`closing_started_at`, `closing_reason`, `closing_signal_id`), committed before the first cancel (section 3a, step 2).
 - **Alpaca's final answer for each leg it cancelled**, committed before the sell (section 3a, step 2).
 - **One sell order** through `place_order`, with its `exit_reason` (`signal`, `end_of_day`, ...), its `position_id` and, for a signal sell, its `signal_id` (`docs/guides/execution.md`).
 - **One `trades.log` line** with every count it compared.
@@ -249,6 +275,10 @@ The fill stream books the sell's fill and closes the position (`docs/guides/fill
 | Alpaca down | Nothing sold (never sell blind); retries every minute | Critical if still not closed 3 min after the close started |
 | Sell rejected (e.g. halted) | Retried every minute **without waiting for a new signal**, also the next day; the position is found again by its rejected sell row | `place_order`'s rejection alert, then the 3-minute alert |
 | A close hits a bug or a database error | Rolled back; the other positions still close; retried every minute | Critical once per position, one recovery once its close goes through to Alpaca (`sent`, `nothing_to_sell`, `rejected`, `unknown`; not while it only waits) |
+| The bot restarts halfway through a close | The first sweep finds the saved start and finishes the close; buys stay blocked until its cancels are saved | The 3-minute alert, if it has been running that long |
+| A close's start can't be saved | The close goes on; a restart before the sell row is saved would forget it | Critical once per position, one more when it no longer matters |
+| Alpaca has no record of an order the close waits for | After 3 minutes in a row it's saved as `not_sent` and the shares are sold | Critical once per order, one more if Alpaca has it after all |
+| A buy fill arrives after the close finished | The position opens again (`docs/guides/fill_stream.md` section 3g). If its close had a saved start, that start moves to now and the next sweep sells the shares | Critical once, from the fill; it says whether the bot sells them |
 | A signal sell handed over yesterday that the bot never touched (no cancel started, every exit leg still working) | Dropped at today's open: its stop and target still work; the strategy sells it if it signals again. Touched, or a leg not working: retried | Health, once, only when dropped |
 | Sell accepted but not filling | No second sell (step 1); waits | 3-minute alert |
 | Alpaca shows a short | Nothing sold | Critical, once per ticker |

@@ -5,7 +5,7 @@ A guide to the `labels` package and the label views: how each buy signal gets it
 **Words used here:**
 
 - **Label:** the known outcome of a past signal. Noctis keeps two parts: `label_pnl`, the profit or loss after costs, and `label`, 1 for a win (`label_pnl > 0`) and 0 otherwise. A model learns from rows of features plus their label.
-- **Actual label:** from a real trade: a live buy's closed position (`realized_pnl`).
+- **Actual label:** from a real trade: a live buy's closed position (its profit from `v_position_pnl`, which follows corrected trades).
 - **Simulated label:** from a trade that never happened: the labeler replays a shadow buy on the candles after it.
 - **Shadow buy:** a buy from a strategy in `shadow` mode. It's saved, sized and reviewed like a live one, but no order goes out (primary skip code `shadow`).
 - **Walk:** stepping through candles one at a time, oldest first, until the stop, the target or the close time is reached.
@@ -172,6 +172,7 @@ The full list of what a shadow buy can become is the table in section 3b. A run 
 - **A halted ticker** with no candles after the halt exits `end_of_day` at the last candle before the close time, which may be hours earlier.
 - **The label watch is empty after a restart:** a cause still failing alerts once more.
 - **A shadow buy that also failed an order check** (`too_late_to_buy`, `not_tradable`, `stale_price`, `zero_quantity` as a second skip reason) is still labeled, as if it had been entered: the label measures the **signal**, not whether the live bot could have taken it. Training can filter on the skip reasons (`signal_skip_reasons`).
+- **A shadow buy on bad candles is never labeled:** its first skip reason is `bad_data`, not `shadow`, so the labeler doesn't pick it up. A label from wrong candles would teach a model the wrong thing.
 - **A buy given up or skipped sends no message** of its own; the `bot_events` rows and the log have it.
 - **A NaN high or low** in a candle is compared as false, so a stop or target in that candle is missed.
 
