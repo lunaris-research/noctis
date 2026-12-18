@@ -182,15 +182,17 @@ def test_sell_goes_out_when_the_price_outage_cannot_be_recorded(bot_conn):
     assert broker.sells() == [("AAPL", 10)]
 
 def test_exit_sell_that_saves_its_order_clears_a_failed_order_write(bot_conn):
-    """Clear "orders" once the exit sweep saves an order row, so buys aren't blocked until a restart"""
+    """Clear "orders" and the probe's mark once the exit sweep saves an order row, so buys aren't blocked"""
     other_id = add_strategy(bot_conn, name="other", mode="live")
     leftover = bracket_position(bot_conn, other_id, shares=10, number=1, opened_at=datetime(2026, 11, 24, 15, 0))
     broker, state = TradingBroker(leftover["orders"], positions={"AAPL": 10}), seen_before()
     state.failed_writes.add("orders")
+    state.failed_writes.probe_cleared_orders = True
 
     run_cycle(inputs(CycleConnection(bot_conn), {}, broker=broker, probe_error=PROBE_DENIED), state)
 
-    assert (broker.sells(), state.failed_writes) == ([("AAPL", 10)], set())
+    assert (broker.sells(), state.failed_writes, state.failed_writes.probe_cleared_orders) == \
+        ([("AAPL", 10)], set(), False)
 
 def test_shadow_sell_without_a_snapshot_is_saved_skipped_and_not_sent(bot_conn):
     """Save a shadow strategy's no-snapshot sell as skipped for shadow and never send it"""

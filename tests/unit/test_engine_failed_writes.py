@@ -8,6 +8,7 @@ import pytest
 
 #Local Imports
 from engine import CycleState
+from engine.orders import saved_in_full
 from engine.saving import FailedWrites
 
 def _remove(writes):
@@ -115,3 +116,23 @@ def test_cycle_state_given_a_plain_set_keeps_it_as_failed_writes():
     state = CycleState(failed_writes={"orders"})
 
     assert (type(state.failed_writes), state.failed_writes) == (FailedWrites, {"orders"})
+
+def test_an_order_saved_in_full_lets_the_probe_clear_orders_again():
+    """Forget the probe's last clear once a real order saved in full, so the probe runs at the next outage"""
+    writes = FailedWrites()
+    writes.probe_cleared_orders = True
+
+    saved_in_full(writes)
+
+    assert writes.probe_cleared_orders is False
+
+def test_an_order_saved_in_the_cycle_orders_failed_keeps_the_probes_mark():
+    """Keep the probe's mark while "orders" can't be cleared, since it failed this cycle"""
+    writes = FailedWrites()
+    writes.probe_cleared_orders = True
+    writes.new_cycle()
+    writes.add("orders")
+
+    saved_in_full(writes)
+
+    assert (writes, writes.probe_cleared_orders) == ({"orders"}, True)

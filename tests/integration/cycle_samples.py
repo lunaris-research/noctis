@@ -97,7 +97,7 @@ class Opener:
         self.opened = False
         self.probes = []
 
-    def __call__(self):
+    def __call__(self, **options):
         if not self.opened:
             self.opened = True
             return self.conn

@@ -20,9 +20,14 @@ class FakeConnect:
 
     def __init__(self):
         self.strings = []
+        self.timeouts = []
+        self.error = None
 
-    def __call__(self, text):
+    def __call__(self, text, timeout=0):
         self.strings.append(text)
+        self.timeouts.append(timeout)
+        if self.error is not None:
+            raise self.error
         return "connection"
 
 def database_settings(monkeypatch):
@@ -124,6 +129,29 @@ def test_connection_values_are_braced_so_a_semicolon_cannot_add_keywords(monkeyp
 
     assert "DATABASE={noctis_dev;SERVER=prod};" in connect.strings[0]
     assert "PWD={fake}}db;password};" in connect.strings[0]
+
+def test_login_seconds_become_the_drivers_login_timeout(monkeypatch, use_secrets):
+    """Hand login_seconds to the driver as its login timeout, and the driver's own default (0) when none is given"""
+    connect = database_settings(monkeypatch)
+    use_secrets({"DB_PASSWORD": "fake-db-password"})
+
+    get_connection(login_seconds=7)
+    get_connection()
+
+    assert connect.timeouts == [7, 0]
+
+@pytest.mark.parametrize("log_failure, lines", [(True, 1), (False, 0)])
+def test_failed_connect_is_logged_unless_the_caller_logs_it_itself(monkeypatch, use_secrets, caplog, log_failure,
+                                                                     lines):
+    """Log a failed connect by default, not when the caller says it logs its own, and raise it either way"""
+    connect = database_settings(monkeypatch)
+    connect.error = pyodbc.OperationalError("HYT00", "Login timeout expired")
+    use_secrets({"DB_PASSWORD": "fake-db-password"})
+
+    with pytest.raises(pyodbc.OperationalError):
+        get_connection(log_failure=log_failure)
+
+    assert caplog.text.count("Failure to connect") == lines
 
 @pytest.mark.parametrize("setting", ["DB_SERVER", "DB_NAME", "DB_USER", "DB_TRUST_SERVER_CERT"])
 def test_missing_database_setting_raises_before_connecting(monkeypatch, use_secrets, setting):

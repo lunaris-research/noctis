@@ -80,7 +80,8 @@ def insert_order(conn, *, client_order_id: str, side: str, quantity: int, order_
 def insert_probe_order(conn, now: datetime, time_in_force: str) -> int | None:
     """Insert a probe order to learn whether an order row can be saved; the caller must roll it back
 
-    The probe is a buy of 1 under the lowest strategy_id and ticker_id, status "probe". Doesn't commit.
+    The probe is a buy of 1 under the lowest strategy_id and ticker_id, status "probe", borrowed and inserted in one
+    statement. Doesn't commit.
 
     Parameters:
         conn (Connection): An open database connection that's never committed
@@ -93,13 +94,16 @@ def insert_probe_order(conn, now: datetime, time_in_force: str) -> int | None:
     Raises:
         pyodbc.Error if the row can't be saved
     """
-    strategy_id = conn.execute("SELECT MIN(strategy_id) FROM strategies").fetchone()[0]
-    ticker_id = conn.execute("SELECT MIN(ticker_id) FROM tickers").fetchone()[0]
-    if strategy_id is None or ticker_id is None:
-        return None
-    return insert_order(conn, client_order_id=f"{PROBE_STATUS}-{secrets.token_hex(8)}", side="buy", quantity=1,
-                        order_type="market", time_in_force=time_in_force, submitted_at=now, status=PROBE_STATUS,
-                        strategy_id=strategy_id, ticker_id=ticker_id)
+    row = conn.execute(
+        "INSERT INTO orders (client_order_id, side, requested_quantity, order_type, time_in_force, submitted_at, "
+        "[status], strategy_id, ticker_id) "
+        "OUTPUT INSERTED.order_id "
+        "SELECT ?, 'buy', 1, 'market', ?, ?, ?, s.strategy_id, t.ticker_id "
+        "FROM (SELECT MIN(strategy_id) AS strategy_id FROM strategies) AS s "
+        "CROSS JOIN (SELECT MIN(ticker_id) AS ticker_id FROM tickers) AS t "
+        "WHERE s.strategy_id IS NOT NULL AND t.ticker_id IS NOT NULL",
+        (f"{PROBE_STATUS}-{secrets.token_hex(8)}", time_in_force, now, PROBE_STATUS)).fetchone()
+    return None if row is None else row[0]
 
 def link_to_buy(conn, order_id: int, parent_order_id: int):
     """Link an order saved on its own to the buy it's a leg of, changing nothing else

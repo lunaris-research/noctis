@@ -13,14 +13,17 @@ import pytest
 
 #Local Imports
 from credentials import MissingSecret
-from cycle_samples import (NOW, PROBE_DENIED, Alpha, CycleConnection, Opener, held_by_seller, inputs, priced,
+from cycle_samples import (NOW, PROBE_DENIED, Alpha, CycleConnection, Notes, Opener, held_by_seller, inputs, priced,
                            saved_signals, seen_before)
 from engine import run_cycle
+from engine.cycle import PROBE_OFF_MESSAGE
 from engine.orders import probe_orders
+from engine.saving import FailedWrites
 from engine_samples import Buyer, FakeDataClient, Seller, TradingBroker
 from fill_samples import FailingCursor, ticker_id
 from logger import ChangeLog, db_log
 from risk_samples import add_strategy
+from storage.orders import insert_probe_order
 
 ANSWER_DENIED = pyodbc.ProgrammingError("42000", "The UPDATE permission was denied on the object 'orders'")
 
@@ -34,8 +37,10 @@ class ProbeConnection:
         self.rollbacks = 0
         self.closed = 0
         self.timeouts = []
+        self.statements = []
 
     def _check(self, sql):
+        self.statements.append(sql.split()[0])
         if sql.lstrip().startswith(self.sql):
             raise self.error
 
@@ -102,8 +107,8 @@ class CycleConnectionFake:
         self.calls.append("close")
 
 def probe(connect, failed_writes, watch=None, cycle_conn=None, seconds=5):
-    """Run probe_orders at NOW with a fresh watch unless one is given"""
-    probe_orders(connect, failed_writes, NOW, watch or ChangeLog(db_log), cycle_conn=cycle_conn, seconds=seconds)
+    """Return what probe_orders returns at NOW, with a fresh watch unless given; connect gets no options"""
+    return probe_orders(lambda **_: connect(), failed_writes, NOW, watch or ChangeLog(db_log), cycle_conn=cycle_conn, seconds=seconds)
 
 def ready(conn):
     """Give the probe's connection a strategy and a ticker to borrow; return it"""
@@ -126,10 +131,21 @@ def test_probe_that_inserts_clears_orders_and_keeps_no_row(bot_connect, admin_co
     conn = ready(ProbeConnection(bot_connect()))
     failed_writes = {"orders", "signals"}
 
-    probe(lambda: conn, failed_writes)
+    cleared = probe(lambda: conn, failed_writes)
 
-    assert (failed_writes, conn.commits, conn.rollbacks, conn.closed, probe_rows(admin_conn)) == \
-        ({"signals"}, 0, 1, 1, 0)
+    assert (cleared, failed_writes, conn.commits, conn.rollbacks, conn.closed, probe_rows(admin_conn)) == \
+        (True, {"signals"}, 0, 1, 1, 0)
+
+def test_probe_that_cannot_clear_an_orders_failure_from_this_cycle_says_so(bot_connect):
+    """Return False when the row inserts but "orders" failed this cycle, since it can't be cleared until the next"""
+    conn = ready(ProbeConnection(bot_connect()))
+    failed_writes = FailedWrites()
+    failed_writes.new_cycle()
+    failed_writes.add("orders")
+
+    cleared = probe(lambda: conn, failed_writes)
+
+    assert (cleared, failed_writes) == (False, {"orders"})
 
 def test_probe_queries_wait_at_most_the_given_seconds(bot_connect):
     """Set the probe connection's query timeout before it runs anything, so a lock can't hold up the exits"""
@@ -138,6 +154,46 @@ def test_probe_queries_wait_at_most_the_given_seconds(bot_connect):
     probe(lambda: conn, {"orders"}, seconds=7)
 
     assert conn.timeouts == [7]
+
+def test_probe_inserts_its_row_in_one_statement(bot_connect):
+    """Borrow and insert in one statement, so the probe waits on one query timeout at most"""
+    conn = ready(ProbeConnection(bot_connect()))
+    before = len(conn.statements)
+
+    probe(lambda: conn, {"orders"})
+
+    assert conn.statements[before:] == ["INSERT"]
+
+def test_probe_connects_with_its_seconds_as_the_login_limit_and_logs_its_own_failure(bot_connect):
+    """Ask connect for a login limit of the probe's seconds, and not to log a failure the probe logs once itself"""
+    asked = []
+
+    def connect(**options):
+        asked.append(options)
+        return ready(ProbeConnection(bot_connect()))
+
+    probe_orders(connect, {"orders"}, NOW, ChangeLog(db_log), cycle_conn=None, seconds=7)
+
+    assert asked == [{"login_seconds": 7, "log_failure": False}]
+
+def test_probe_row_borrows_the_lowest_ids_and_saves_a_buy_of_one(bot_conn):
+    """Save the probe as a market buy of 1 under the lowest strategy_id and ticker_id, with nothing else filled in"""
+    for name in ("first", "second"):
+        add_strategy(bot_conn, name=name)
+    for ticker in ("MSFT", "AAPL"):
+        ticker_id(bot_conn, ticker)
+    moment = NOW.replace(tzinfo=None)
+
+    order_id = insert_probe_order(bot_conn, moment, "day")
+
+    row = bot_conn.execute(
+        "SELECT client_order_id, alpaca_order_id, side, requested_quantity, order_type, time_in_force, submitted_at, "
+        "[status], request_price, strategy_id, ticker_id, signal_id, position_id, parent_order_id, exit_reason "
+        "FROM orders WHERE order_id = ?", order_id).fetchone()
+    lowest = bot_conn.execute("SELECT (SELECT MIN(strategy_id) FROM strategies), "
+                              "(SELECT MIN(ticker_id) FROM tickers)").fetchone()
+    assert (row[0].startswith("probe-"), tuple(row[1:])) == \
+        (True, (None, "buy", 1, "market", "day", moment, "probe", None, *lowest, None, None, None, None))
 
 def test_probe_on_an_autocommit_connection_inserts_nothing_and_keeps_orders_failing(bot_connect, caplog):
     """Keep "orders" failing, insert nothing and still close on autocommit, since the insert would commit the row"""
@@ -158,13 +214,11 @@ def test_probe_whose_autocommit_cannot_be_read_keeps_orders_failing_and_closes(b
 
     assert (failed_writes, conn.closed) == ({"orders"}, 1)
 
-@pytest.mark.parametrize("sql, error", [
-    ("INSERT INTO orders", pyodbc.OperationalError("HYT00", "Query timeout expired")),
-    ("INSERT INTO orders", pyodbc.OperationalError("08S01", "Communication link failure")),
-    ("SELECT MIN(strategy_id)", pyodbc.ProgrammingError("42000", "The SELECT permission was denied"))])
-def test_probe_that_times_out_loses_its_connection_or_cannot_borrow_keeps_orders_failing(bot_connect, sql, error):
-    """Keep "orders" failing, raising nothing, rolling back and closing once, on a timeout, a drop or a failed borrow"""
-    conn = ready(ProbeConnection(bot_connect(), sql, error))
+@pytest.mark.parametrize("error", [pyodbc.OperationalError("HYT00", "Query timeout expired"),
+                                   pyodbc.OperationalError("08S01", "Communication link failure")])
+def test_probe_that_times_out_or_loses_its_connection_keeps_orders_failing(bot_connect, error):
+    """Keep "orders" failing, raising nothing, rolling back and closing once, on a timeout or a drop"""
+    conn = ready(ProbeConnection(bot_connect(), "INSERT INTO orders", error))
     failed_writes = {"orders"}
 
     probe(lambda: conn, failed_writes)
@@ -196,9 +250,9 @@ def test_probe_whose_insert_is_denied_keeps_orders_failing(bot_connect):
     conn = ready(ProbeConnection(bot_connect(), "INSERT INTO orders", PROBE_DENIED))
     failed_writes = {"orders"}
 
-    probe(lambda: conn, failed_writes)
+    cleared = probe(lambda: conn, failed_writes)
 
-    assert (failed_writes, conn.commits, conn.rollbacks, conn.closed) == ({"orders"}, 0, 1, 1)
+    assert (cleared, failed_writes, conn.commits, conn.rollbacks, conn.closed) == (False, {"orders"}, 0, 1, 1)
 
 def test_probe_with_no_ticker_to_borrow_keeps_orders_failing_and_says_so(bot_connect, caplog):
     """Keep "orders" failing, raising nothing, and say why when there's no tickers row for the probe to borrow"""
@@ -377,3 +431,58 @@ def test_cycle_probe_keeps_buys_blocked_while_a_sent_buys_answer_is_still_unsave
     msft_buy = [row[5] for row in saved_signals(bot_conn) if row[:3] == ("alpha", "buy", "MSFT")]
     assert ([buy[0] for buy in broker.buys()], msft_buy, state.failed_writes) == \
         (["AAPL"], ["database_write_failed"], {"order_answers"})
+
+def test_cycle_probe_stops_with_one_alert_when_orders_fails_again_after_its_clear(bot_conn):
+    """Stop probing, alerting critical once, when "orders" fails again after the probe cleared it and no order saved"""
+    for name in ("buyer", "alpha"):
+        add_strategy(bot_conn, name=name, mode="live")
+    state = seen_before()
+    run_cycle(inputs(CycleConnection(bot_conn, "INSERT INTO orders", PROBE_DENIED), {"buyer": Buyer()},
+                     data_client=priced("AAPL"), broker=TradingBroker()), state)
+    run_cycle(inputs(None, {}, now=NOW + timedelta(seconds=60), connect=Opener(CycleConnection(bot_conn))), state)
+    later = NOW + timedelta(seconds=120)
+    fresh = FakeDataClient("MSFT", prices={"MSFT": 3.0}, traded_at=later - timedelta(seconds=5))
+    run_cycle(inputs(CycleConnection(bot_conn, "INSERT INTO orders", PROBE_DENIED), {"alpha": Alpha()}, now=later,
+                     watchlist=("MSFT",), data_client=fresh, broker=TradingBroker()), state)
+    openers, notes = [Opener(CycleConnection(bot_conn)) for _ in range(2)], Notes()
+
+    for number, opener in enumerate(openers, start=3):
+        run_cycle(inputs(None, {}, now=NOW + timedelta(seconds=60 * number), connect=opener, notes=notes), state)
+
+    probe_alerts = [kind for kind, message in notes.sent if message == PROBE_OFF_MESSAGE]
+    assert ([len(opener.probes) for opener in openers], state.failed_writes, probe_alerts) == \
+        ([0, 0], {"orders"}, ["critical"])
+
+def test_cycle_probe_runs_again_after_a_real_order_and_alerts_again_when_it_stops_again(bot_conn):
+    """Turn the probe back on once a real order saved in full, and alert again the next time it has to stop"""
+    sample = held_by_seller(bot_conn)
+    state, notes = seen_before(), Notes()
+    state.failed_writes.add("orders")
+    state.failed_writes.probe_cleared_orders = True
+    later = NOW + timedelta(seconds=60)
+    fresh = FakeDataClient("AAPL", prices={"AAPL": 3.0}, traded_at=later - timedelta(seconds=5))
+    openers = [Opener(CycleConnection(bot_conn)) for _ in range(4)]
+    broker = TradingBroker(sample["orders"], positions={"AAPL": 10})
+    run_cycle(inputs(None, {}, connect=openers[0], notes=notes), state)
+    run_cycle(inputs(None, {"seller": Seller()}, now=later, data_client=fresh, broker=broker, connect=openers[1],
+                     notes=notes), state)
+
+    for number, opener in enumerate(openers[2:], start=2):
+        state.failed_writes.add("orders")
+        run_cycle(inputs(None, {}, now=NOW + timedelta(seconds=60 * number), connect=opener, notes=notes), state)
+
+    probe_alerts = [kind for kind, message in notes.sent if message == PROBE_OFF_MESSAGE]
+    assert ([len(opener.probes) for opener in openers], len(broker.sells()), probe_alerts) == \
+        ([0, 0, 1, 0], 1, ["critical", "critical"])
+
+def test_cycle_probe_marks_no_clear_of_its_own_when_an_order_cleared_orders(bot_conn):
+    """Clear the probe's mark, and set none, when a signal sell's real order cleared "orders", not the probe"""
+    sample = held_by_seller(bot_conn)
+    broker, state = TradingBroker(sample["orders"], positions={"AAPL": 10}), seen_before()
+    state.failed_writes.add("orders")
+    state.failed_writes.probe_cleared_orders = True
+    opener = Opener(CycleConnection(bot_conn))
+
+    run_cycle(inputs(None, {"seller": Seller()}, data_client=priced("AAPL"), broker=broker, connect=opener), state)
+
+    assert (len(broker.sells()), state.failed_writes, state.failed_writes.probe_cleared_orders) == (1, set(), False)

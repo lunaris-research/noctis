@@ -14,7 +14,7 @@ from config.constants import MARKET_DATA_PLAN
 from cycle_samples import criticals
 from engine.candidates import Candidate
 from engine.orders import sell_without_snapshot
-from engine.saving import SignalStamp
+from engine.saving import FailedWrites, SignalStamp
 from engine_samples import CALENDAR, Seller, TradingBroker, ny
 from execution.broker import BrokerUnavailable
 from exit_samples import CommitCounter, bracket_position
@@ -43,7 +43,7 @@ def sell(conn, candidate, broker, now, *, mode="live", book=None, calendar=CALEN
     stamp = SignalStamp(generated_at=moment, git_commit="a" * 40, market_data_plan=MARKET_DATA_PLAN, data_feed="sip")
     return sell_without_snapshot(conn, candidate, mode=mode, broker=broker, book=book or ShareBook(broker),
                                  now=moment, calendar=calendar, stamp=stamp, exit_watch=ExitWatch(),
-                                 failed_writes=set(), alert=[].append)
+                                 failed_writes=FailedWrites(), alert=[].append)
 
 def saved(conn) -> list:
     """(taken, quantity, primary skip code) of every saved signal"""
@@ -105,7 +105,7 @@ def test_shadow_sell_after_the_close_is_decided_as_a_reviewed_one(conn):
     stamp = SignalStamp(generated_at=moment, git_commit="a" * 40, market_data_plan=MARKET_DATA_PLAN, data_feed="sip")
 
     sell_without_snapshot(conn, candidate, mode="shadow", broker=broker, book=ShareBook(broker), now=moment,
-                          calendar=CALENDAR, stamp=stamp, exit_watch=ExitWatch(), failed_writes=set(),
+                          calendar=CALENDAR, stamp=stamp, exit_watch=ExitWatch(), failed_writes=FailedWrites(),
                           alert=sent.append)
 
     codes = conn.execute("SELECT r.code FROM signal_skip_reasons s JOIN skip_reasons r "

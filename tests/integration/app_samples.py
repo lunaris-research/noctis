@@ -115,7 +115,7 @@ class Connector:
         self.conn = CycleConnection(conn)
         self.errors = list(errors)
 
-    def __call__(self):
+    def __call__(self, **options):
         if self.errors:
             raise self.errors.pop(0)
         return self.conn

@@ -360,7 +360,7 @@ A halt or lock is never lost in a restart: every one is read back from `bot_even
 - **Re-setting a budget to the same value does nothing** (the trigger needs a change): change it by a cent and back (section 3e).
 - **The daily halt trips slightly early** after losses since the budget was set, because it's a % of the effective budget (section 3e).
 - **`risk_decisions` fills once a strategy runs**: every reviewed signal saves one (shadow ones too). Until a strategy has run, the rate limit has no history and only the clamp applies (harmless with static values).
-- **A failing `"orders"` write clears only when an order row saves again**; while it's failing every buy is blocked, so a signal sell or an exit sweep sell clears it (or a restart, which empties the in-memory set), or the cycle's orders probe. One alert says so when it starts and one when it clears; see `docs/guides/engine.md` section 6.
+- **A failing `"orders"` write clears only when an order row saves again**; while it's failing every buy is blocked, so a signal sell or an exit sweep sell clears it (or a restart, which empties the in-memory set), or the cycle's orders probe, unless the probe has stopped because `orders` failed again after its last clear (one critical alert says so; then only a real order saved in full or a restart clears it). One alert says so when it starts and one when it clears; see `docs/guides/engine.md` section 6.
 - **Swing rules** (overnight exposure limit, swing halt limits) come later; `DAILY_HALT_LIMITS` only has `day`, and a test fails if a holding type is enabled without limits.
 
 ---
