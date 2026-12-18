@@ -17,7 +17,7 @@ import execution.legs
 import fills.handler
 from execution import (OrderRequest, SettleWatch, orders_blocking_buys, place_order, settle_stuck_orders,
                        unsettled_orders)
-from execution.broker import BrokerOrder, BrokerUnavailable
+from execution.broker import BrokerOrder, BrokerUnavailable, LookupRefused
 from exit_samples import OPEN, FakeExitBroker, bracket_position
 from exits import ExitWatch, close_position
 from fill_samples import (NOW, CommitCounter, add_bracket, add_sell, add_strategy, fill, order, positions, ticker_id,
@@ -90,12 +90,12 @@ class Alpaca:
         return answer
 
 def stuck_buys(conn, *names):
-    """Save one buy per name still at "submitting", as a failed save after the send leaves it, an hour before NOW"""
+    """Save one buy per name at "submitting", as a failed save after the send leaves it, a second apart from NOW - 1h"""
     strategy_id = add_strategy(conn)
-    for name in names:
+    for index, name in enumerate(names):
         insert_order(conn, client_order_id=name, side="buy", quantity=10, order_type="market", time_in_force="day",
-                     submitted_at=NOW - timedelta(hours=1), status="submitting", strategy_id=strategy_id,
-                     ticker_id=ticker_id(conn))
+                     submitted_at=NOW - timedelta(hours=1, seconds=-index), status="submitting",
+                     strategy_id=strategy_id, ticker_id=ticker_id(conn))
 
 def statuses(conn) -> dict:
     """Return {client_order_id: status} of every order that isn't a leg"""
@@ -139,6 +139,89 @@ def test_lost_connection_stops_settling(conn, alerts):
         settle_stuck_orders(conn, broker, now=NOW)
 
     assert (broker.asked, alerts) == (["bad"], [])
+
+def test_outage_stops_settling_and_leaves_every_order_for_the_next_pass(conn, alerts):
+    """Ask Alpaca nothing more once it doesn't answer, so the exits never wait on each order in turn"""
+    stuck_buys(conn, "first", "second")
+    filled_buy_without_legs(conn, name="other")
+    outage = BrokerUnavailable("No answer from Alpaca: read timed out")
+    broker = Alpaca(first=outage, second=outage, momentum_AAPL_buy_1=alpaca_buy())
+
+    settle(conn, broker)
+
+    assert (len(broker.asked), set(statuses(conn).values()), alerts) == (1, {"submitting", "filled"}, [])
+
+def test_refused_lookup_skips_only_its_order_and_is_alerted_once_until_it_settles(conn, alerts):
+    """Settle the other orders past a lookup Alpaca refuses, alert it once over two passes, and once when it settles"""
+    stuck_buys(conn, "refused", "next")
+    watch, broker = SettleWatch(), Alpaca(refused=LookupRefused("Lookup of refused refused: forbidden"))
+
+    settle(conn, broker, watch)
+    settle(conn, broker, watch)
+    failing = list(alerts)
+    broker.answers["refused"] = None
+    settle(conn, broker, watch)
+
+    assert statuses(conn) == {"refused": "not_sent", "next": "not_sent"}
+    assert len(failing) == 1 and failing[0].startswith("Order refused couldn't be settled: LookupRefused")
+    assert alerts[1:] == ["Order refused can be settled again."]
+
+def test_pass_an_outage_stopped_sends_no_recovery_for_the_orders_it_never_reached(conn, alerts):
+    """Keep failing orders and a buy without legs at Alpaca alerted when an outage stops the pass before them"""
+    stuck_buys(conn, "refused", "bad")
+    filled_buy_without_legs(conn, name="other")
+    watch = SettleWatch()
+    broker = Alpaca(refused=LookupRefused("refused"), bad=ValueError("boom"),
+                    momentum_AAPL_buy_1=replace(alpaca_buy(), legs=()))
+    settle(conn, broker, watch)
+    alerted = list(alerts)
+    broker.answers.update(refused=BrokerUnavailable("timeout"), bad=BrokerUnavailable("timeout"))
+
+    settle(conn, broker, watch)
+
+    assert (watch.failing.failing, watch.no_legs.failing) == ({"refused", "bad"}, {"momentum-AAPL-buy-1"})
+    assert (len(alerted), alerts) == (3, alerted)
+
+def test_order_alpaca_never_answers_about_waits_at_the_end_so_the_others_still_settle(conn, alerts):
+    """Settle the other orders and repair missing legs on the next pass, asking last about the order that stopped one"""
+    stuck_buys(conn, "silent", "next")
+    saved = filled_buy_without_legs(conn, name="other")
+    watch = SettleWatch()
+    broker = Alpaca(silent=BrokerUnavailable("timeout"), next=None, momentum_AAPL_buy_1=alpaca_buy())
+
+    settle(conn, broker, watch)
+    settle(conn, broker, watch)
+
+    assert (statuses(conn)["next"], len(leg_rows(conn, saved["buy"])), alerts) == ("not_sent", 2, [])
+    assert broker.asked == ["silent", "next", "momentum-AAPL-buy-1", "silent"]
+
+def test_outage_while_repairing_legs_stops_the_repair_too(conn, alerts):
+    """Ask about one buy without legs, not each in turn, when Alpaca doesn't answer"""
+    first = filled_buy_without_legs(conn, name="first", number=1)
+    second = filled_buy_without_legs(conn, name="second", number=2)
+    outage = BrokerUnavailable("timeout")
+    broker = Alpaca(momentum_AAPL_buy_1=outage, momentum_AAPL_buy_2=outage)
+
+    settle(conn, broker)
+
+    assert (len(broker.asked), leg_rows(conn, first["buy"]), leg_rows(conn, second["buy"]), alerts) == (1, [], [], [])
+
+def test_refused_lookup_of_a_buy_without_legs_still_repairs_the_next(conn, alerts):
+    """Repair the next buy's legs past one whose lookup Alpaca refuses, alerting that one once until it's repaired"""
+    refused = filled_buy_without_legs(conn, name="first", number=1)
+    repaired = filled_buy_without_legs(conn, name="second", number=2)
+    watch = SettleWatch()
+    broker = Alpaca(momentum_AAPL_buy_1=LookupRefused("refused"), momentum_AAPL_buy_2=alpaca_buy(2))
+
+    settle(conn, broker, watch)
+    settle(conn, broker, watch)
+    failing = list(alerts)
+    broker.answers["momentum-AAPL-buy-1"] = alpaca_buy()
+    settle(conn, broker, watch)
+
+    assert (len(leg_rows(conn, repaired["buy"])), len(leg_rows(conn, refused["buy"]))) == (2, 2)
+    assert len(failing) == 1 and failing[0].startswith("Order momentum-AAPL-buy-1 couldn't be settled: LookupRefused")
+    assert alerts[1:] == ["Order momentum-AAPL-buy-1 can be settled again."]
 
 def filled_buy_without_legs(conn, name="momentum", number=1) -> dict:
     """Save a buy whose legs were never saved and fill it, as the fill stream does; return its order_id and position"""

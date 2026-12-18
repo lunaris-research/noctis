@@ -11,7 +11,7 @@ import pyodbc
 
 #Local Imports
 from config.constants import BRACKET_ASSET_CLASSES, STUCK_ORDER_SECONDS
-from execution.broker import BrokerUnavailable
+from execution.broker import BrokerUnavailable, LookupRefused
 from execution.legs import LEG_NAMES, save_legs
 from logger import ChangeLog, trades_log
 from notifications import send
@@ -28,6 +28,8 @@ class SettleWatch:
         """client_order_ids of the orders whose settling fails on the database or a bug"""
         self.no_legs = ChangeLog(trades_log)
         """client_order_ids of the buys Alpaca itself shows without a stop and target"""
+        self.stalled = set()
+        """client_order_ids of the orders Alpaca didn't answer about, asked last so they can't stop the others"""
 
 def _alert(message: str):
     """Send one critical alert"""
@@ -79,9 +81,10 @@ def settle_stuck_orders(conn, broker, now: datetime | None = None, stuck_seconds
     An order Alpaca has gets its ID, status and legs saved; one Alpaca never got becomes "not_sent". A buy that works
     or holds shares but has no leg rows gets them from Alpaca, linked to its position; when Alpaca has none either,
     that's alerted once and nothing is sold. Legs saved with the stop already ended while the buy holds shares are
-    alerted too. If Alpaca can't be asked, the order stays as it is for the next cycle.
-    An order that fails on the database or a bug is rolled back and alerted, and the others still settle. Settling an
-    "unknown" order sends one alert, closing the alert place_order sent.
+    alerted too. If Alpaca doesn't answer, the pass stops there: the rest wait for the next pass, which asks about that
+    order last, and it sends no recovery alert. An order whose lookup Alpaca refuses, or that fails on the database or
+    a bug, is rolled back and alerted, and the others still settle. Settling an "unknown" order sends one alert,
+    closing the alert place_order sent.
 
     Parameters:
         conn (Connection): An open database connection; this function commits after each order
@@ -98,17 +101,18 @@ def settle_stuck_orders(conn, broker, now: datetime | None = None, stuck_seconds
     """
     now = now or _utc_now()
     watch = SettleWatch() if watch is None else watch
-    settled, left, worked = [], set(), set()
-    for row in get_stuck_orders(conn, before=now - timedelta(seconds=stuck_seconds)):
+    settled, left, worked, without, last = [], set(), set(), set(), []
+    stuck_before = now - timedelta(seconds=stuck_seconds)
+
+    def settle(row):
         new_status = _attempt(conn, row, watch, lambda: _settle(conn, broker, row, now))
         if new_status is None:
             left.add(row["client_order_id"])
         else:
             settled.append((row["order_id"], new_status))
             worked.add(row["client_order_id"])
-    without = set()
-    stuck_before = now - timedelta(seconds=stuck_seconds)
-    for row in _missing_legs(conn):
+
+    def repair(row):
         legs = _attempt(conn, row, watch, lambda: _repair_legs(conn, broker, row, now, stuck_before, watch))
         if legs is None:
             left.add(row["client_order_id"])
@@ -116,6 +120,17 @@ def settle_stuck_orders(conn, broker, now: datetime | None = None, stuck_seconds
             worked.add(row["client_order_id"])
         if not legs:
             without.add(row["client_order_id"])
+
+    try:
+        for row in get_stuck_orders(conn, before=stuck_before):
+            _now_or_last(row, settle, watch, last)
+        for row in _missing_legs(conn):
+            _now_or_last(row, repair, watch, last)
+        for row, handle in last:
+            handle(row)
+    except BrokerUnavailable:
+        return settled
+    watch.stalled.clear()
     for client_order_id in sorted(watch.failing.failing - left):
         ended = "can be settled again" if client_order_id in worked else "no longer needs settling"
         watch.failing.recovered(client_order_id, f"Order {client_order_id} {ended}.", _alert)
@@ -124,20 +139,30 @@ def settle_stuck_orders(conn, broker, now: datetime | None = None, stuck_seconds
                                 "they're saved, or it holds nothing any more.", _alert)
     return settled
 
+def _now_or_last(row: dict, handle, watch: SettleWatch, last: list):
+    """Handle one order now, or keep it for the end of the pass if Alpaca didn't answer about it last time"""
+    if row["client_order_id"] in watch.stalled:
+        last.append((row, handle))
+    else:
+        handle(row)
+
 def _missing_legs(conn) -> list:
     """Return the buys whose stop and target rows are missing, of the asset classes bought with brackets"""
     return [row for row in get_buys_without_legs(conn) if row["asset_class"] in BRACKET_ASSET_CLASSES]
 
 def _attempt(conn, row: dict, watch: SettleWatch, action):
-    """Run one order's action and return its result; None, rolled back and alerted once, if it fails"""
+    """Run one order's action and return its result; None, rolled back and alerted once, if it fails; raise outages"""
     client_order_id = row["client_order_id"]
+    watch.stalled.discard(client_order_id)
     try:
         return action()
-    except BrokerUnavailable as error:
-        trades_log.warning(f"Couldn't settle {client_order_id} ({row['status']}) yet: {error}")
-        return None
     except Exception as error:
-        if isinstance(error, pyodbc.Error) and is_connection_error(error):
+        outage = isinstance(error, BrokerUnavailable) and not isinstance(error, LookupRefused)
+        if outage:
+            watch.stalled.add(client_order_id)
+            trades_log.warning(f"Settling stopped until the next pass, which asks about {client_order_id} "
+                               f"({row['status']}) last: {error}")
+        if outage or (isinstance(error, pyodbc.Error) and is_connection_error(error)):
             raise
         rollback_quietly(conn, f"settling {client_order_id}")
         message = (f"Order {client_order_id} couldn't be settled: {type(error).__name__}: {error}. The other orders "

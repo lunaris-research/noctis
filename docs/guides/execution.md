@@ -301,7 +301,8 @@ Why resending is safe even when a lookup fails: Alpaca refuses a second order wi
 |---|---|---|
 | has the order | Alpaca's status + ID, legs saved | one "settled" alert if it was `unknown` (closes the earlier one) |
 | has no such order | `not_sent` | no |
-| can't be asked | unchanged; tried again next cycle | no |
+| doesn't answer | unchanged; the pass stops and the rest wait for the next one | no |
+| refuses the lookup (any 4xx but 404, 401 and 403) | unchanged; the others still settle; tried again next cycle | critical, once, and once when it settles |
 
 The 60 seconds leave room for `place_order`'s own retries (up to ~45 s). The engine calls it at the start of every cycle, so the first cycle after a restart settles what the last run left.
 
@@ -314,7 +315,7 @@ The 60 seconds leave room for `place_order`'s own retries (up to ~45 s). The eng
 | a leg already booked as a manual sell | Its row is linked to the buy; the trade stays as it is (`trades` never change) | critical, once: the order and the position it was booked to |
 | the buy, with no legs (or no such order, for a buy that holds shares) | Nothing is sold or placed; buys stay blocked until legs appear or the position closes | critical, once, and once when it's over |
 | no such order, and nothing was bought | The row becomes `not_sent`, so it stops blocking buys | critical, once |
-| nothing: it can't be asked | Tried again next cycle | no |
+| nothing: it doesn't answer | The pass stops; tried again next cycle | no |
 
 A repaired leg is saved with what it already sold, so a close never sells those shares again.
 
@@ -324,7 +325,9 @@ A repaired leg is saved with what it already sold, so a close never sells those 
 
 Only the asset classes in `BRACKET_ASSET_CLASSES` are expected to have legs.
 
-**One bad order never stops the rest.** An order whose answer can't be read, or that the database refuses, is rolled back and alerted once ("Order ... couldn't be settled"), the others still settle, and one more alert says when it settles or no longer needs to. Only a lost connection stops the pass.
+**One bad order never stops the rest.** An order whose answer can't be read, whose lookup Alpaca refuses (`LookupRefused`: any 4xx but 404, on either of `find_order`'s two calls; a 404 after the order was found is a refusal too, never "no such order"), or that the database refuses, is rolled back and alerted once ("Order ... couldn't be settled"), the others still settle, and one more alert says when it settles or no longer needs to.
+
+**An outage stops the pass.** A lost connection is raised. When Alpaca doesn't answer (a timeout, a server error, a rate limit), the pass stops at that order and the rest wait for the next pass, since settling runs before the exits: asking about every order in turn could delay them by each lookup's timeout. 401 and 403 refuse the keys or the account, not one order, so they count as Alpaca not answering. The order that stopped a pass is asked about last in the next ones (`SettleWatch.stalled`, until Alpaca answers about it), so one order Alpaca never answers about can't stop the others from settling. A stopped pass sends no "settled again" or "no longer misses its stop" alert, since it didn't look at every order.
 
 **Who waits for it.** `orders_blocking_buys` (orders at `submitting`, buys with missing legs, and orders a started close cancels that aren't final yet) blocks buys (`docs/guides/engine.md` section 6). `unsettled_orders` (`submitting`, `unknown`, missing legs) holds the end-of-day audit, except for a buy Alpaca confirmed has no legs: waiting can't fix that.
 
@@ -416,6 +419,7 @@ The order is never retried, and the bot never crashes on it. Alpaca now rejects 
 - **Partial fills:** what Alpaca does with the legs when a buy fills only partly hasn't been seen on paper (fills are rarely partial). The fill stream adds every partial fill to the same position; the legs' quantities are Alpaca's.
 - **Leg status in the database** is kept current by the fill stream (`docs/guides/fill_stream.md`).
 - **`exit_reason`**: required on every sell `OrderRequest`, refused on buys; legs get `stop_loss` / `take_profit` from `LEG_EXIT_REASONS`.
+- **A slow Alpaca delays the exits by one lookup:** settling stops at the first lookup Alpaca doesn't answer, but that one lookup (two calls, `ALPACA_TIMEOUT_SECONDS` each) still runs before the exits.
 - **Database down:** no row means no order, for buys and sells alike: the end-of-day close doesn't sell without the database either (`docs/guides/exits.md` section 6).
 
 ---

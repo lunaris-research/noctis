@@ -4,6 +4,7 @@ Integration tests for "order_answers": the cycle blocks buys while the saved ord
 """
 
 #Standard Library
+from dataclasses import replace
 from datetime import datetime, timedelta
 
 #Third Party Libraries
@@ -94,6 +95,22 @@ def test_buy_with_missing_legs_blocks_buys_but_never_a_sell(bot_conn):
     cycle(bot_conn, broker, state, [Seller(), Buyer()], tickers=("AAPL", "TSLA"))
 
     assert (broker.sells(), broker.buys(), state.failed_writes) == ([("AAPL", 10)], [], {"order_answers"})
+
+class LeglessBroker(TradingBroker):
+    """TradingBroker whose bracket buys come back without their stop and target"""
+
+    def submit_bracket_buy(self, *args):
+        return replace(super().submit_bracket_buy(*args), legs=())
+
+def test_buy_answered_without_legs_blocks_the_rest_of_its_cycles_buys(bot_conn):
+    """Block the cycle's second buy once the first comes back with no stop or target, without calling it a failed save"""
+    add_strategy(bot_conn, name="buyer", mode="live")
+    broker, state = LeglessBroker(), seen_before()
+
+    cycle(bot_conn, broker, state, [Buyer()], tickers=("AAPL", "MSFT"))
+
+    assert (len(broker.buys()), state.failed_writes, saved_signals(bot_conn)[-1][5]) == \
+        (1, set(), "database_write_failed")
 
 def test_check_that_cannot_read_the_orders_blocks_that_cycles_buys_only(bot_conn):
     """Block buys when the database can't say whether an order is unanswered, and buy again once it can"""

@@ -19,6 +19,8 @@ from alpaca.trading.requests import (GetAssetsRequest, GetOrderByIdRequest, Mark
 from config.constants import ACTIVITY_PAGE_SIZE
 
 DUPLICATE_MESSAGE = "client_order_id must be unique"
+ACCOUNT_REFUSALS = (401, 403)
+"""Statuses that refuse the keys or the account, not one lookup"""
 
 class BrokerError(Exception):
     """Base for every error broker.py raises"""
@@ -31,6 +33,15 @@ class DuplicateOrder(BrokerError):
 
 class BrokerUnavailable(BrokerError):
     """No usable answer (timeout, lost connection, server error); the order may or may not exist"""
+
+class LookupRefused(BrokerUnavailable):
+    """Alpaca refused to look one order up; asking about other orders may still work"""
+
+def _refused(client_order_id: str, error: OrderRejected) -> BrokerUnavailable:
+    """Return the error for a refused lookup: an outage when the account is refused, else LookupRefused"""
+    if error.__cause__.status_code in ACCOUNT_REFUSALS:
+        return BrokerUnavailable(f"Alpaca refused the account's lookups: {error}")
+    return LookupRefused(f"Lookup of {client_order_id} refused: {error}")
 
 @dataclass(frozen=True)
 class BrokerOrder:
@@ -187,16 +198,19 @@ class AlpacaBroker:
             Alpaca's version of the order, or None if Alpaca has no order with that ID
 
         Raises:
-            BrokerUnavailable if Alpaca can't be asked
+            BrokerUnavailable if Alpaca can't be asked or refuses the account; LookupRefused (one) if it refuses
+            this lookup
         """
         try:
             found = self._call(self.client.get_order_by_client_id, client_order_id)
         except OrderRejected as error:
             if error.__cause__.status_code == 404:
                 return None
-            raise BrokerUnavailable(f"Lookup of {client_order_id} refused: {error}") from error
-        nested = GetOrderByIdRequest(nested=True)
-        return _to_broker_order(self._call(self.client.get_order_by_id, found.id, nested))
+            raise _refused(client_order_id, error) from error
+        try:
+            return _to_broker_order(self._call(self.client.get_order_by_id, found.id, GetOrderByIdRequest(nested=True)))
+        except OrderRejected as error:
+            raise _refused(client_order_id, error) from error
 
     def get_order(self, alpaca_order_id: str) -> BrokerOrder | None:
         """Look an order up by Alpaca's ID

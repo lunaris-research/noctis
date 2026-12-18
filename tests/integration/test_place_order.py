@@ -4,6 +4,7 @@ Integration tests for execution.place_order: a FakeBroker stands in for Alpaca, 
 """
 
 #Standard Library
+from dataclasses import replace
 from datetime import date, datetime, timedelta
 import logging
 from decimal import Decimal
@@ -127,6 +128,15 @@ def test_accepted_buy_saves_order_and_both_legs(conn, alerts):
             for leg in (target, stop)] == [("limit", "sell", "held", Decimal("5.20"), buy.order_id, "alpaca-target"),
                                            ("stop", "sell", "held", Decimal("4.90"), buy.order_id, "alpaca-stop")]
     assert alerts == []
+
+@pytest.mark.parametrize("answer, missing", [(accepted_buy(), False), (replace(accepted_buy(), legs=()), True)])
+def test_bracket_buy_answered_without_legs_is_reported(conn, alerts, answer, missing):
+    """Report whether a buy's answer is missing its stop and target, so the engine can block the cycle's other buys"""
+    broker = FakeBroker(conn, sends=[answer])
+
+    result = place(conn, broker, buy_request(conn))
+
+    assert (result.status, result.legs_missing) == ("accepted", missing)
 
 def test_legs_are_saved_with_their_exit_reason(conn, alerts):
     """Save the target leg as take_profit and the stop leg as stop_loss, and nothing on the buy"""
@@ -260,8 +270,8 @@ def test_sell_is_a_plain_market_order(conn, alerts):
                                              exit_reason="end_of_day"))
 
     assert broker.calls[0][0] == "sell"
-    assert (result.status, len(rows(conn)), rows(conn)[0].side, rows(conn)[0].exit_reason) == \
-           ("accepted", 1, "sell", "end_of_day")
+    assert (result.status, len(rows(conn)), rows(conn)[0].side, rows(conn)[0].exit_reason, result.legs_missing) == \
+           ("accepted", 1, "sell", "end_of_day", False)
 
 def test_invalid_exit_prices_skip_without_saving_or_sending(conn, alerts):
     """Skip a buy whose stop isn't below the price, before anything is saved or sent"""
