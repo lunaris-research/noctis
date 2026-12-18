@@ -26,12 +26,12 @@ NOW = ny("2026-11-25 10:20").to_pydatetime()
 """Mid-session: the 9:30, 9:45 and 10:00 candles are closed, 10:15 is still forming"""
 
 def run(conn, client, due, watchlist=("AAPL",), positions=None, error_watch=None, fetch_watch=None, alert=None,
-        check_watch=None, urgent=None, held_only=frozenset()):
+        check_watch=None, urgent=None, held_only=frozenset(), now=NOW, calendar=CALENDAR, profile=LIVE_PROFILE):
     """Run the step at NOW with fresh watches unless given; commits are counted, never made"""
     counter = conn if isinstance(conn, CommitCounter) else CommitCounter(conn)
     return run_strategies(counter, client, due, watchlist=Watchlist(tuple(watchlist)),
-                          positions=positions or {}, context=None, now=NOW,
-                          calendar=CALENDAR, profile=LIVE_PROFILE, error_watch=error_watch or ErrorWatch(),
+                          positions=positions or {}, context=None, now=now,
+                          calendar=calendar, profile=profile, error_watch=error_watch or ErrorWatch(),
                           fetch_watch=fetch_watch or ChangeLog(api_log),
                           check_watch=check_watch or DataCheckWatch(), alert=alert, urgent=urgent,
                           held_only=held_only)
@@ -207,6 +207,67 @@ def test_buy_on_candles_graded_warn_is_not_marked(bot_conn, monkeypatch):
     result = run(bot_conn, FakeDataClient("AAPL"), [(Buyer(), add_strategy(bot_conn, name="buyer"))])
 
     assert [c.skips for c in result.candidates] == [()]
+
+@pytest.mark.parametrize("strategy, held, signals", [
+    (Buyer, 0, [("MSFT", "buy")]),
+    (Seller, 5, [("AAPL", "sell"), ("MSFT", "sell")]),
+])
+def test_buy_on_a_ticker_one_candle_behind_is_dropped_and_a_sell_is_kept(bot_conn, strategy, held, signals):
+    """Drop a buy whose ticker's last candle isn't the due one (10:00 at NOW), though its data check passes"""
+    strategy_id = add_strategy(bot_conn, name=strategy.NAME)
+    client = client_with(alpaca_bars("AAPL", ("09:30", "09:45")), alpaca_bars("MSFT"))
+    positions = {(strategy_id, "AAPL"): held, (strategy_id, "MSFT"): held} if held else None
+
+    result = run(bot_conn, client, [(strategy(), strategy_id)], watchlist=("AAPL", "MSFT"), positions=positions)
+
+    assert ([(c.signal.ticker, c.signal.side) for c in result.candidates], result.tickers_bad) == (signals, 0)
+
+EARLY_CLOSE = {**CALENDAR, NOW.date(): {"open": ny("2026-11-25 09:30"), "close": ny("2026-11-25 13:00")}}
+
+@pytest.mark.parametrize("now, calendar, day, fresh, behind", [
+    ("2026-11-23 09:00", CALENDAR, "2026-11-20", ("15:15", "15:30", "15:45"), ("15:00", "15:15", "15:30")),
+    ("2026-11-25 14:00", EARLY_CLOSE, "2026-11-25", ("12:15", "12:30", "12:45"), ("12:00", "12:15", "12:30")),
+])
+def test_due_candle_comes_from_the_calendar_before_a_monday_open_and_after_an_early_close(bot_conn, now, calendar,
+                                                                                         day, fresh, behind):
+    """Keep a buy on the last candle before the open or the early close, and drop one a candle older"""
+    client = client_with(alpaca_bars("AAPL", fresh, day=day), alpaca_bars("MSFT", behind, day=day))
+
+    result = run(bot_conn, client, [(Buyer(), add_strategy(bot_conn, name="buyer"))], watchlist=("AAPL", "MSFT"),
+                 now=ny(now).to_pydatetime(), calendar=calendar)
+
+    assert [c.signal.ticker for c in result.candidates] == ["AAPL"]
+
+def test_due_candle_waits_for_the_market_data_plans_lag(bot_conn):
+    """With a 15-minute lag at NOW the due candle is 9:45, so a ticker whose last candle is 9:45 isn't behind"""
+    client = client_with(alpaca_bars("AAPL"), alpaca_bars("MSFT", ("09:30",)))
+
+    result = run(bot_conn, client, [(Buyer(), add_strategy(bot_conn, name="buyer"))], watchlist=("AAPL", "MSFT"),
+                 profile={**LIVE_PROFILE, "lag_minutes": 15})
+
+    assert [c.signal.ticker for c in result.candidates] == ["AAPL"]
+
+def test_buy_on_a_stale_ticker_is_dropped_before_it_could_be_saved_as_bad_data(bot_conn):
+    """Drop a stale ticker's buy (two candles behind, graded bad) instead of keeping it marked bad_data"""
+    client = client_with(alpaca_bars("AAPL"), alpaca_bars("MSFT", ("09:30",)))
+
+    result = run(bot_conn, client, [(Buyer(), add_strategy(bot_conn, name="buyer"))], watchlist=("AAPL", "MSFT"))
+
+    assert ([(c.signal.ticker, c.skips) for c in result.candidates], result.tickers_bad) == ([("AAPL", ())], 1)
+
+class Reverser(Buyer):
+    """Test-only strategy: sorts its copy of the candles newest first, then buys"""
+    NAME = "reverser"
+
+    def generate_signal(self, ticker, candles, position):
+        candles.sort_values("timestamp", ascending=False, inplace=True)
+        return super().generate_signal(ticker, candles, position)
+
+def test_strategy_reordering_its_copy_of_the_candles_doesnt_make_a_fresh_buy_look_old(bot_conn):
+    """Judge a buy's candle from the engine's candles, not the copy the strategy may have changed"""
+    result = run(bot_conn, client_with(alpaca_bars("AAPL")), [(Reverser(), add_strategy(bot_conn, name="reverser"))])
+
+    assert ([c.signal.ticker for c in result.candidates], result.errors) == (["AAPL"], 0)
 
 def test_failed_data_health_save_is_dropped_and_strategies_still_run(bot_conn):
     """Drop the data_health rows when their save hits a data error, and still run the strategy on good tickers"""
