@@ -93,6 +93,8 @@ class OrderResult:
     alpaca_order_id: str | None = None
     skip_reason: str | None = None
     reject_reason: str | None = None
+    legs_missing: bool = False
+    """True for a bracket buy Alpaca answered without its stop and target"""
 
 def round_to_tick(price) -> Decimal:
     """Round a price to what Alpaca accepts: cents at $1 or more, 4 decimals below $1
@@ -305,4 +307,4 @@ def place_order(request: OrderRequest, conn, broker, now: datetime | None = None
     for message in booked:
         send("critical", message)
     return OrderResult(status=answer.status, order_id=order_id, client_order_id=client_order_id,
-                       alpaca_order_id=answer.alpaca_order_id)
+                       alpaca_order_id=answer.alpaca_order_id, legs_missing=request.side == "buy" and not answer.legs)

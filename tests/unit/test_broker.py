@@ -17,7 +17,8 @@ from alpaca.trading.models import Asset, Order, Position, TradeAccount
 
 #Local Imports
 from config.constants import ALPACA_TIMEOUT_SECONDS
-from execution.broker import (AlpacaBroker, BrokerOrder, BrokerUnavailable, DuplicateOrder, OrderRejected)
+from execution.broker import (AlpacaBroker, BrokerOrder, BrokerUnavailable, DuplicateOrder, LookupRefused,
+                               OrderRejected)
 from execution.rate_limiter import RateLimitedSession, RateLimiter
 
 BUY_ID = "61e69015-8549-4bfd-b9c3-01e75843f47d"
@@ -227,11 +228,41 @@ def test_find_order_returns_none_when_alpaca_has_no_such_order():
     assert AlpacaBroker(client).find_order("never-sent") is None
 
 def test_find_order_raises_when_alpaca_cant_be_asked():
-    """Never answer 'not found' when the lookup itself failed"""
+    """Never answer 'not found', or call it a refusal of one order, when the lookup itself failed"""
     client = FakeTradingClient(lookup_error=requests.exceptions.Timeout("read timed out"))
 
-    with pytest.raises(BrokerUnavailable):
+    with pytest.raises(BrokerUnavailable) as raised:
         AlpacaBroker(client).find_order("momentum-AAPL-buy-x")
+
+    assert not isinstance(raised.value, LookupRefused)
+
+def test_find_order_refused_by_alpaca_is_a_refusal_not_an_outage():
+    """Raise LookupRefused, still a BrokerUnavailable, when Alpaca refuses the lookup instead of answering 404"""
+    client = FakeTradingClient(lookup_error=api_error(422, "invalid client_order_id"))
+
+    with pytest.raises(LookupRefused, match="invalid client_order_id"):
+        AlpacaBroker(client).find_order("momentum-AAPL-buy-x")
+
+@pytest.mark.parametrize("status_code", [401, 403])
+def test_find_order_refused_for_the_whole_account_is_an_outage(status_code):
+    """Raise a plain BrokerUnavailable when the keys or the account are refused, since no other lookup would work"""
+    client = FakeTradingClient(lookup_error=api_error(status_code, "forbidden"))
+
+    with pytest.raises(BrokerUnavailable) as raised:
+        AlpacaBroker(client).find_order("momentum-AAPL-buy-x")
+
+    assert not isinstance(raised.value, LookupRefused)
+
+@pytest.mark.parametrize("error, refused", [(api_error(404, "order not found"), True),
+                                            (requests.exceptions.Timeout("read timed out"), False)])
+def test_find_order_that_fails_after_finding_the_order_never_answers_not_found(error, refused):
+    """Raise a refusal for a 4xx and an outage for no answer on the second call, never None for an order found"""
+    client = FakeTradingClient(answer=bracket_order(), error=error)
+
+    with pytest.raises(BrokerUnavailable) as raised:
+        AlpacaBroker(client).find_order("momentum-AAPL-buy-x")
+
+    assert isinstance(raised.value, LookupRefused) == refused
 
 def test_get_order_looks_up_by_alpacas_id():
     """Look an order (or a single leg) up by Alpaca's ID, without its legs"""

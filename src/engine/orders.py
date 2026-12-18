@@ -167,7 +167,8 @@ def make_act(*, broker, book: ShareBook, now: datetime, exit_watch: ExitWatch, f
     A buy goes through place_order at the review's price with the decision's quantity and the signal's stop and
     target; unless Alpaca rejected it or it was skipped, it counts as pending for the next signal. A sell closes
     the strategy's positions in the ticker through close_position (exit_reason "signal"). If an order couldn't be
-    saved (it may already be at Alpaca), the context returned blocks the rest of this cycle's buys.
+    saved (it may already be at Alpaca), or a buy came back without its stop and target, the context returned blocks
+    the rest of this cycle's buys.
 
     Parameters:
         broker (AlpacaBroker): The broker to send through
@@ -205,7 +206,8 @@ def make_act(*, broker, book: ShareBook, now: datetime, exit_watch: ExitWatch, f
         saved_in_full(failed_writes)
         if result.status == "rejected":
             return context
-        return context.with_pending_buy(candidate.strategy_id, signal.ticker, quantity, review.price)
+        context = context.with_pending_buy(candidate.strategy_id, signal.ticker, quantity, review.price)
+        return context.with_failed_write(ANSWER_WRITE) if result.legs_missing else context
     return act
 
 def sell_without_snapshot(conn, candidate: Candidate, *, mode: str | None, broker, book: ShareBook, now: datetime,
