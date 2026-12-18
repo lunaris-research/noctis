@@ -315,7 +315,7 @@ Friday's last candle isn't stale on Monday morning: staleness counts *expected* 
 
 | status | when |
 |---|---|
-| `bad` | no candles, any duplicates, any empty values, or stale. The engine skips buys on it (`bad_data`). |
+| `bad` | no candles, any duplicates, any empty values, or stale. The engine skips buys on it (`bad_data`); a stale ticker's buy is dropped even earlier, as an old candle (`docs/guides/engine.md` section 3). |
 | `warn` | more missing than `max_missing_candles` (2), or more zero-volume than `max_zero_volume` (0) |
 | `ok` | everything else |
 

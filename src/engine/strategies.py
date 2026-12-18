@@ -16,7 +16,7 @@ import requests
 #Local Imports
 import ml
 from config.constants import DATA_HEALTH_SAVE, DATA_HEALTH_THRESHOLDS, MARKET_DATA_PLAN
-from data import check_candles, data_now, get_candles, lookback_only, should_save
+from data import candle_end, check_candles, data_now, get_candles, latest_close, lookback_only, should_save
 from engine.candidates import Candidate
 from engine.errors import DataCheckWatch, ErrorWatch, with_held_note
 from engine.keys import SnapshotKey, TimeFrameKey
@@ -327,6 +327,7 @@ def _run_time_frame(conn, data_client, time_frame: str, group: list, names: str,
                          profile, now, calendar)
     empty, bad = _check_data(conn, read, time_frame, now, calendar, profile, result, fetch_watch, check_watch,
                              market_data_plan, held)
+    due_close = latest_close(time_frame, data_now(now, profile), calendar)
     for strategy, strategy_id in group:
         result.fetched[strategy.NAME] = tickers_of[strategy_id]
         bot = _bot_inputs(context, strategy_id, strategy.NAME, result)
@@ -338,12 +339,17 @@ def _run_time_frame(conn, data_client, time_frame: str, group: list, names: str,
                 signal = strategy.generate_signal(ticker, own, shares)
                 if signal is not None and not isinstance(signal, Signal):
                     raise TypeError(f"generate_signal returned a {type(signal).__name__}. Expected a Signal or None")
+                old = (signal is not None and signal.side == "buy"
+                       and candle_end(read[ticker]["timestamp"].iloc[-1], time_frame, calendar) != due_close)
             except Exception as error:
                 failed[ticker] = f"{type(error).__name__}: {error}"
                 signals_log.exception(f"{strategy.NAME} failed on {ticker}; its other tickers still run")
                 continue
             clean.add(ticker)
-            if signal is None or (signal.side == "sell" and shares == 0):
+            if old:
+                signals_log.info(f"{strategy.NAME}'s buy of {ticker} is dropped: its last candle isn't the due "
+                                 f"{time_frame} one")
+            if old or signal is None or (signal.side == "sell" and shares == 0):
                 continue
             skips = (BAD_DATA_SKIP,) if signal.side == "buy" and ticker in bad else ()
             inputs = ml.MarketInputs(ticker=ticker, time_frame=time_frame, holding_type=signal.holding_type,

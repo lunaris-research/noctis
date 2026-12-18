@@ -43,6 +43,8 @@ Shadow and off strategies are stopped by `check_mode`; they never reach step 5.
 
 **No buy on bad candles:** a buy on a ticker whose candles are graded `bad` carries the skip code `bad_data` (`Candidate.skips`, set by `engine.strategies`). It's saved as skipped with its decision and features, never scored by the entry model and never sent; the ticker's sells still run. The code ranks first, so the labeler, which reads only buys whose first reason is `shadow`, never labels it.
 
+**No buy on an old candle:** a buy whose ticker's last candle isn't the candle its strategy is due on (from the calendar, `data.latest_close`) is dropped by `engine.strategies` before anything else: not saved, only logged. The strategy already judged that candle or skipped it (after a restart, or a bar published late on the live plan); either way a buy on it would be late, and saving it again would count the same decision twice. The check reads the engine's candles, never the strategy's copy. It catches a ticker one candle behind, which the data check still grades fine; a stale ticker's buy is dropped here too, before `bad_data`. Sells are never dropped.
+
 ## Sells and closes
 
 - **Every close goes through `exits.close_position`:** it does nothing if a sell is already out; cancels every working leg and waits for Alpaca's final answer; sells the smaller of what the position's orders hold and what Alpaca holds (never a short, never two sells for the same shares); sends through `place_order` with an `exit_reason`.

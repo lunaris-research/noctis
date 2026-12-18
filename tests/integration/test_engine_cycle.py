@@ -8,6 +8,7 @@ is remembered, and what happens when the connection, the risk snapshot or one st
 from datetime import datetime
 
 #Third Party Libraries
+import pandas as pd
 import pyodbc
 import requests
 
@@ -255,11 +256,12 @@ def test_after_a_restart_the_current_candle_is_skipped_and_the_next_one_runs(bot
 def test_signal_failure_that_stops_recurring_alerts_again_next_time(bot_conn):
     """Close a signal's failure once its strategy runs without that signal, so the next failure alerts again"""
     add_strategy(bot_conn, name="swinger", mode="shadow")
-    flaky, notes, state = Flaky(), Notes(), seen_before()
+    flaky, notes, state, client = Flaky(), Notes(), seen_before(), priced("AAPL")
+    client.bars = pd.concat([alpaca_bars(ticker, ("09:45", "10:00", "10:15", "10:30")) for ticker in ("AAPL", "SPY")])
 
     for minute, quiet in (("10:15:30", False), ("10:30:30", True), ("10:45:30", False)):
         flaky.quiet = quiet
-        run_cycle(inputs(CycleConnection(bot_conn), {"swinger": flaky}, data_client=priced("AAPL"), notes=notes,
+        run_cycle(inputs(CycleConnection(bot_conn), {"swinger": flaky}, data_client=client, notes=notes,
                          now=ny(f"2026-11-25 {minute}").to_pydatetime()), state)
 
     assert [message[:31] for _, message in notes.sent] == ["Couldn't review swinger buy AAP"] * 2
@@ -427,13 +429,14 @@ def test_order_facts_outage_alerts_once_and_recovers_once(bot_conn):
     add_strategy(bot_conn, name="buyer", mode="shadow")
     denied = pyodbc.ProgrammingError("42000", "The SELECT permission was denied on the object 'orders'")
     facts_sql = "SELECT o.strategy_id, t.ticker, o.side FROM orders"
-    notes, state = Notes(), seen_before()
+    notes, state, client = Notes(), seen_before(), priced("AAPL")
+    client.bars = alpaca_bars("AAPL", ("09:45", "10:00", "10:15", "10:30"))
     ticks = (("10:15:30", CycleConnection(bot_conn, facts_sql, denied)),
              ("10:30:30", CycleConnection(bot_conn, facts_sql, denied)),
              ("10:45:30", CycleConnection(bot_conn)))
 
     for time, conn in ticks:
-        run_cycle(inputs(conn, {"buyer": Buyer()}, data_client=priced("AAPL"), notes=notes, now=at(time)), state)
+        run_cycle(inputs(conn, {"buyer": Buyer()}, data_client=client, notes=notes, now=at(time)), state)
 
     facts = [(kind, message[:28]) for kind, message in notes.sent if message.startswith("Order facts")]
     assert facts == [("health", "Order facts unavailable: Cou"), ("health", "Order facts are back; buys a")]
