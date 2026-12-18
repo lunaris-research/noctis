@@ -31,6 +31,8 @@ class FailedWrites(set):
     def __init__(self, names=()):
         super().__init__(names)
         self._this_cycle = set()
+        self.probe_cleared_orders = False
+        """True from the orders probe clearing "orders" until a real order saves in full"""
 
     def new_cycle(self):
         """Start a cycle: names added before it can be cleared again"""

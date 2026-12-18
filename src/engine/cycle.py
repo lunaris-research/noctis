@@ -37,6 +37,11 @@ from storage.risk import get_open_positions
 from storage.strategies import get_active_strategies
 from watchlist import Watchlist
 
+PROBE_OFF = "orders_probe_off"
+PROBE_OFF_MESSAGE = (f"The orders probe cleared `{ORDER_WRITE}`, but it failed again before a real order saved, so the "
+                     "failure is likely tied to that order's own data. The probe stops: buys stay blocked until a real "
+                     "order saves in full (a sell or an exit) or a restart; with no open positions, only a restart.")
+
 @dataclass(frozen=True)
 class CycleInputs:
     """What one tick is given; built new every tick"""
@@ -236,9 +241,18 @@ class _Cycle:
         self.step("share_count_alerts", self._report_share_count)
         self.step("order_facts_check", self._check_order_facts)
         if failing_at_start and not state.failed_writes.added_this_cycle(ORDER_WRITE):
-            self.step("orders_probe", lambda: probe_orders(inputs.connect, state.failed_writes, inputs.now,
-                                                           state.probe_watch, cycle_conn=self.conn,
-                                                           seconds=inputs.orders_probe_seconds))
+            self.step("orders_probe", self._probe)
+
+    def _probe(self):
+        """Run the orders probe, unless "orders" failed again after its last clear and before a real order saved"""
+        inputs, state, writes = self.inputs, self.state, self.state.failed_writes
+        if ORDER_WRITE in writes and writes.probe_cleared_orders:
+            state.step_watch.failed(PROBE_OFF, PROBE_OFF_MESSAGE, self.alert)
+            return
+        state.step_watch.forget(PROBE_OFF)
+        if probe_orders(inputs.connect, writes, inputs.now, state.probe_watch, cycle_conn=self.conn,
+                        seconds=inputs.orders_probe_seconds):
+            writes.probe_cleared_orders = True
 
     def _trade(self):
         """Run the trading steps in order: settle, the snapshot, exits, strategies, signals and their alerts"""

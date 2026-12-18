@@ -16,7 +16,7 @@ from config.constants import TIME_IN_FORCE
 from data import NEW_YORK, is_market_open
 from engine.candidates import Candidate
 from engine.review import Approved
-from engine.saving import ANSWER_WRITE, ORDER_WRITE, SignalStamp, save_unreviewed_sell
+from engine.saving import ANSWER_WRITE, ORDER_WRITE, FailedWrites, SignalStamp, save_unreviewed_sell
 from execution import AnswerNotSaved, OrderRequest, place_order
 from exits import ExitWatch, ShareBook, close_position
 from logger import ChangeLog, db_log, trades_log
@@ -53,7 +53,7 @@ def _close_quietly(conn):
     except pyodbc.Error as error:
         db_log.warning(f"Couldn't close the orders probe's connection: {error}")
 
-def probe_orders(connect, failed_writes: set, now: datetime, watch: ChangeLog, *, cycle_conn, seconds: int):
+def probe_orders(connect, failed_writes: set, now: datetime, watch: ChangeLog, *, cycle_conn, seconds: int) -> bool:
     """Clear "orders" from failed_writes once an order row can be inserted again
 
     On its own connection it inserts one probe order row and always rolls it back, never committing. A connection
@@ -61,45 +61,49 @@ def probe_orders(connect, failed_writes: set, now: datetime, watch: ChangeLog, *
     clears "order_answers". A database error leaves "orders" failing and is never raised.
 
     Parameters:
-        connect (callable): Opens a new database connection
+        connect (callable): Opens a new database connection; takes login_seconds and log_failure as get_connection does
         failed_writes (set): The cycle's failing saves; updated in place
         now (datetime): The cycle's time, timezone-aware
         watch (ChangeLog): Logs the probe failing and working again, once each
         cycle_conn (Connection): The cycle's own connection, never used by the probe
-        seconds (int): ORDERS_PROBE_SECONDS, the probe's query timeout
+        seconds (int): ORDERS_PROBE_SECONDS, the probe's login limit and query timeout
+
+    Returns:
+        True if the probe cleared "orders"
     """
     if ORDER_WRITE not in failed_writes:
         watch.forget(ORDER_WRITE)
-        return
+        return False
     try:
-        conn = connect()
+        conn = connect(login_seconds=seconds, log_failure=False)
     except CONNECT_ERRORS as error:
         watch.failed(ORDER_WRITE,
                      f"Orders probe couldn't connect; buys stay blocked: {type(error).__name__}: {error}")
-        return
+        return False
     if conn is cycle_conn:
         watch.failed(ORDER_WRITE, "Orders probe was handed the cycle's own connection, so it didn't run; buys stay "
                                   "blocked")
-        return
+        return False
     try:
         if conn.autocommit:
             watch.failed(ORDER_WRITE, "Orders probe's connection has autocommit on, so it didn't insert (the row "
                                       "would be committed); buys stay blocked")
-            return
+            return False
         conn.timeout = seconds
         if insert_probe_order(conn, _naive_utc(now), next(iter(TIME_IN_FORCE.values()))) is None:
             watch.failed(ORDER_WRITE, "Orders probe has no strategies or tickers row to borrow; buys stay blocked "
                                       "until a real order saves")
-            return
+            return False
     except pyodbc.Error as error:
         watch.failed(ORDER_WRITE, f"Orders probe couldn't save its row; buys stay blocked: {error}")
-        return
+        return False
     finally:
         rollback_quietly(conn, "the orders probe")
         _close_quietly(conn)
     watch.recovered(ORDER_WRITE, "Orders probe inserted an order row (rolled back); `orders` no longer blocks buys "
                                  "from the next cycle.")
     failed_writes.discard(ORDER_WRITE)
+    return ORDER_WRITE not in failed_writes
 
 def _guarded(conn, failed_writes: set, what: str, action):
     """Run an order save; a data error rolls back and failed_writes gets its name (None), a lost connection raises"""
@@ -119,16 +123,18 @@ def _guarded(conn, failed_writes: set, what: str, action):
         return None
     return result
 
-def saved_in_full(failed_writes: set):
-    """Clear "orders": an order row was saved; "order_answers" waits for the cycle's own check
+def saved_in_full(failed_writes: FailedWrites):
+    """Clear "orders", and with it the probe's last clear, since an order row was saved; "order_answers" waits
 
     Parameters:
-        failed_writes (set): The cycle's failing saves; updated in place
+        failed_writes (FailedWrites): The cycle's failing saves; updated in place
     """
     failed_writes.discard(ORDER_WRITE)
+    if ORDER_WRITE not in failed_writes:
+        failed_writes.probe_cleared_orders = False
 
 def _close_positions(conn, candidate: Candidate, signal_id: int | None, price, *, broker, book: ShareBook,
-                     now: datetime, exit_watch: ExitWatch, failed_writes: set) -> bool:
+                     now: datetime, exit_watch: ExitWatch, failed_writes: FailedWrites) -> bool:
     """Close the strategy's ticker positions, failed ones to the sweep, then raise a bug; True if a save failed"""
     signal, request_price = candidate.signal, None if price is None else Decimal(str(price))
     failed, problem = False, None
@@ -155,7 +161,7 @@ def _close_positions(conn, candidate: Candidate, signal_id: int | None, price, *
         raise problem
     return failed
 
-def make_act(*, broker, book: ShareBook, now: datetime, exit_watch: ExitWatch, failed_writes: set):
+def make_act(*, broker, book: ShareBook, now: datetime, exit_watch: ExitWatch, failed_writes: FailedWrites):
     """Return the act review_candidates calls for each approved signal: send it, and return the next context
 
     A buy goes through place_order at the review's price with the decision's quantity and the signal's stop and
@@ -168,7 +174,7 @@ def make_act(*, broker, book: ShareBook, now: datetime, exit_watch: ExitWatch, f
         book (ShareBook): The cycle's one share count
         now (datetime): The cycle's time, timezone-aware
         exit_watch (ExitWatch): What the exits remember between cycles
-        failed_writes (set): The cycle's failing saves; updated in place
+        failed_writes (FailedWrites): The cycle's failing saves; updated in place
 
     Returns:
         act(conn, Approved, context) -> the context for the next signal
@@ -203,7 +209,7 @@ def make_act(*, broker, book: ShareBook, now: datetime, exit_watch: ExitWatch, f
     return act
 
 def sell_without_snapshot(conn, candidate: Candidate, *, mode: str | None, broker, book: ShareBook, now: datetime,
-                          calendar: dict, stamp: SignalStamp, exit_watch: ExitWatch, failed_writes: set,
+                          calendar: dict, stamp: SignalStamp, exit_watch: ExitWatch, failed_writes: FailedWrites,
                           alert) -> bool:
     """Save and send a sell while there's no risk snapshot, so a sell is never blocked by it
 
@@ -221,7 +227,7 @@ def sell_without_snapshot(conn, candidate: Candidate, *, mode: str | None, broke
         calendar (dict): Trading days from market_calendar.get_calendar
         stamp (SignalStamp): What every signal of this cycle is saved with
         exit_watch (ExitWatch): What the exits remember between cycles
-        failed_writes (set): The cycle's failing saves; updated in place
+        failed_writes (FailedWrites): The cycle's failing saves; updated in place
         alert (callable): Sends a critical message
 
     Returns:

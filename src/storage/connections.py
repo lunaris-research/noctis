@@ -122,11 +122,15 @@ def database_setting_problems(environ=os.environ) -> list:
                         "can't be reached until it's fixed")
     return problems
 
-def get_connection():
+def get_connection(*, login_seconds: int | None = None, log_failure: bool = True):
     """Open a database connection from the DB_* settings in the settings file and DB_PASSWORD from credentials
 
     Every value but DB_TRUST_SERVER_CERT is braced, so a ; or } inside one can't add connection keywords. The
     caller closes it.
+
+    Parameters:
+        login_seconds (int | None): How long the login may take; None leaves the driver's default
+        log_failure (bool): False for a caller that logs a failed connect itself
 
     Returns:
         An open pyodbc connection (autocommit off)
@@ -134,7 +138,7 @@ def get_connection():
     Raises:
         credentials.MissingSecret if DB_PASSWORD isn't in the secret store (nothing is tried)
         DatabaseNotConfigured if a DB_* setting is missing, blank or unusable (nothing is tried)
-        pyodbc.Error if the connection fails (logged first)
+        pyodbc.Error if the connection fails (logged first unless log_failure is False)
     """
     password = credentials.require("DB_PASSWORD")
     problems = database_setting_problems()
@@ -150,10 +154,12 @@ def get_connection():
             f"UID={_brace(_setting(os.environ, 'DB_USER'))};"
             f"PWD={_brace(password)};"
             "Encrypt=yes;"
-            f"TrustServerCertificate={_setting(os.environ, 'DB_TRUST_SERVER_CERT').lower()};"
+            f"TrustServerCertificate={_setting(os.environ, 'DB_TRUST_SERVER_CERT').lower()};",
+            timeout=login_seconds or 0,
         )
         db_log.debug(f"Connected to {database} on {server}")
     except pyodbc.Error as e:
-        db_log.error(f"Failure to connect {database} on {server}. Message: {e}")
+        if log_failure:
+            db_log.error(f"Failure to connect {database} on {server}. Message: {e}")
         raise
     return conn
