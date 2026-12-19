@@ -12,6 +12,7 @@ import math
 from config import constants
 from config.constants import MARKET_DATA_PROFILES, ORDERS_PROBE_MAX_SECONDS
 from config.settings import VERSION_FORMAT
+from data import TIME_FRAMES, kind
 from engine.ordering import BUY_ORDERS
 from logger import health_log
 from ml import ENTRY_MODELS, PassAll
@@ -24,10 +25,13 @@ FALLBACKS = {"BUY_ORDER": BUY_ORDERS[0], "STRATEGY_PRIORITY": (), "MARKET_DATA_P
              "HEALTH_QUERY_SECONDS": 10, "WATCHDOG_START": "09:00", "WATCHDOG_END": "16:30",
              "WATCHDOG_STALE_MINUTES": 5, "ORDERS_PROBE_SECONDS": 5, "DIGEST_MINUTES": 60,
              "SUMMARY_LATEST_TIME": "18:00", "SCREEN_RUN_MINUTES": (0, 15), "SCREEN_RETRY_MINUTES": 15,
-             "SCREENER_MAX_SECONDS": 30, "SCREENER_VERSION": "1.0.0"}
+             "SCREENER_MAX_SECONDS": 30, "SCREENER_VERSION": "1.0.0", "LABEL_TIME_FRAME": "1Min",
+             "LABEL_COST_PER_SHARE": 0.01, "LABEL_RETRY_DAYS": 3}
 DATA_MAX_CALLS_FALLBACK = constants.MAX_CALLS
 MINUTES_PER_DAY = 24 * 60
 DIGEST_MIN_MINUTES = 5
+LABEL_COST_MAX = 1.0
+LABEL_RETRY_DAYS_MAX = 365
 TIME_FORMAT = "%H:%M"
 
 @dataclass(frozen=True)
@@ -56,6 +60,9 @@ class AppSettings:
     screener_max_seconds: int = 30
     screener_version: str = "1.0.0"
     data_max_calls: int = DATA_MAX_CALLS_FALLBACK
+    label_time_frame: str = "1Min"
+    label_cost_per_share: float = 0.01
+    label_retry_days: int = 3
 
 @dataclass(frozen=True)
 class WatchdogSettings:
@@ -204,6 +211,14 @@ def check_app_settings(raw: dict, profiles: dict = MARKET_DATA_PROFILES, entry_m
                              f"a whole number from 1 to under CYCLE_SECONDS ({cycle_seconds})",
                              fallback=min(FALLBACKS["SCREENER_MAX_SECONDS"], max(1, cycle_seconds // 2)))
     version = check.pick("SCREENER_VERSION", _is_version, "a three-part version like '1.0.0'")
+    label_time_frame = check.pick("LABEL_TIME_FRAME",
+                                  lambda value: isinstance(value, str) and value in TIME_FRAMES
+                                  and kind(value) != "session", "an intraday or built time frame")
+    label_cost = check.pick("LABEL_COST_PER_SHARE", lambda value: _is_number(value) and 0 <= value <= LABEL_COST_MAX,
+                            f"a number from 0 to {LABEL_COST_MAX}")
+    label_retry_days = check.pick("LABEL_RETRY_DAYS",
+                                  lambda value: _is_int(value) and 1 <= value <= LABEL_RETRY_DAYS_MAX,
+                                  f"a whole number from 1 to {LABEL_RETRY_DAYS_MAX}")
     data_max_calls = profiles[plan].get("data_max_calls")
     if not (_is_int(data_max_calls) and data_max_calls >= 1):
         check.problems.append(f"MARKET_DATA_PROFILES[{plan!r}] data_max_calls {data_max_calls!r} isn't a whole number "
@@ -218,7 +233,9 @@ def check_app_settings(raw: dict, profiles: dict = MARKET_DATA_PROFILES, entry_m
                            health_query_seconds=query_seconds, orders_probe_seconds=probe_seconds,
                            digest_minutes=digest_minutes, summary_latest_time=_parse_time(latest),
                            screen_run_minutes=tuple(runs), screen_retry_minutes=retry, screener_max_seconds=max_seconds,
-                           screener_version=version, data_max_calls=data_max_calls)
+                           screener_version=version, data_max_calls=data_max_calls,
+                           label_time_frame=label_time_frame, label_cost_per_share=label_cost,
+                           label_retry_days=label_retry_days)
     return settings, check.problems
 
 def check_watchdog_settings(raw: dict) -> tuple:
