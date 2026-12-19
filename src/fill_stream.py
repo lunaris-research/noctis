@@ -34,7 +34,8 @@ def _run(argv: list, *, start=boot, build_trading=create_alpaca_trading_client, 
          install=install_stop_handlers, record_stop=stop_process):
     """Boot the fill stream, run it with its minute upkeep until a stop signal, and record the clean stop"""
     booted = start(PROCESS, argv)
-    trading_client = build_trading(api_key=booted.api_key, secret_key=booted.secret_key, paper=booted.paper)
+    trading_client = build_trading(api_key=booted.api_key, secret_key=booted.secret_key, paper=booted.paper,
+                                   max_calls=booted.settings.trading_max_calls(PROCESS, booted.env.trading_mode))
     upkeep = StreamUpkeep(health_reader=booted.health_reader, clients=(trading_client,), settings=booted.settings,
                           connect=get_connection, notify=send, retry=retry_failed, report_failed=report_failed)
     stop = StopFlag()

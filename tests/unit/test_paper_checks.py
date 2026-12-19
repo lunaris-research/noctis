@@ -13,6 +13,9 @@ from types import SimpleNamespace
 import psutil
 import pytest
 
+#Local Imports
+from app import check_app_settings, configured
+
 ROOT = Path(__file__).resolve().parents[2]
 TOOLS = ROOT / "scripts" / "tools"
 
@@ -61,6 +64,21 @@ def test_a_paper_check_refuses_to_run_beside_the_bot(load, monkeypatch):
 
     with pytest.raises(SystemExit, match="bot is running"):
         helpers.connect_paper()
+
+def test_a_paper_check_takes_the_bots_trading_share_and_the_plans_data_limit(load, monkeypatch):
+    """Build the paper clients with the bot's share and the plan's data limit; a check never runs beside the bot"""
+    helpers = load("paper_helpers")
+    settings, _ = check_app_settings(configured())
+    built = []
+    monkeypatch.setattr(helpers, "bot_is_running", lambda: False)
+    monkeypatch.setattr(helpers, "load_dev", lambda: None)
+    monkeypatch.setattr(helpers.credentials, "require", lambda name: f"fake-{name}")
+    monkeypatch.setattr(helpers, "create_alpaca_trading_client", lambda **options: built.append(options["max_calls"]))
+    monkeypatch.setattr(helpers, "create_alpaca_shd_client", lambda **options: built.append(options["max_calls"]))
+
+    helpers.connect_paper()
+
+    assert built == [settings.trading_max_calls("bot", "paper"), settings.data_max_calls]
 
 class FakeAccount:
     """A paper account holding SPY: each manual order goes through unless it's queued to fail or not fill"""

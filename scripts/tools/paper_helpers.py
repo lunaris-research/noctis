@@ -25,7 +25,7 @@ import psutil
 #Local Imports
 import credentials
 from alpaca_client import create_alpaca_shd_client, create_alpaca_trading_client
-from app import IdentityError, load_dev
+from app import IdentityError, check_app_settings, configured, load_dev
 from config.constants import MARKET_DATA_PLAN, MARKET_DATA_PROFILES
 from config.settings import get_market_data_profile
 from data import PriceUnavailable, get_latest_trades
@@ -92,8 +92,10 @@ def connect_paper():
         secret_key = credentials.require("ALPACA_SECRET_KEY_PAPER")
     except credentials.MissingSecret as error:
         sys.exit(str(error))
-    return (create_alpaca_trading_client(api_key=api_key, secret_key=secret_key, paper=True),
-            create_alpaca_shd_client(api_key=api_key, secret_key=secret_key))
+    settings, _ = check_app_settings(configured())
+    return (create_alpaca_trading_client(api_key=api_key, secret_key=secret_key, paper=True,
+                                         max_calls=settings.trading_max_calls("bot", "paper")),
+            create_alpaca_shd_client(api_key=api_key, secret_key=secret_key, max_calls=settings.data_max_calls))
 
 def latest_price(data_client, ticker: str) -> Decimal:
     """Return the ticker's latest trade price from the market data plan's price feed

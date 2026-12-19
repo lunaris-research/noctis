@@ -17,12 +17,13 @@ import pytest
 import requests
 
 #Local Imports
-from app import Environment, IdentityError, environment, load_dev
+from app import Environment, IdentityError, check_app_settings, configured, environment, load_dev
 from config.constants import DISCORD_ROUTES
 import credentials
 from data import get_calendar as real_get_calendar
 import notifications
 import scheduler
+import scheduling.outside
 from scheduling.jobs_file import CALENDAR_WAIT_MINUTES, KEEP_REPORTS_DAYS
 from scheduling.outside import Outside
 from scheduling.processes import RunResult
@@ -446,3 +447,15 @@ def test_check_and_the_real_run_give_the_same_reason(tmp_path, capsys):
 def test_outside_loads_only_the_dev_database():
     """Load the environment through the dev check by default, so no job reaches another database"""
     assert Outside().load is load_dev
+
+def test_the_schedulers_paper_client_takes_the_bots_trading_share(monkeypatch):
+    """Build the scheduler's paper client with the bot's share, since the scheduler never runs beside the bot"""
+    settings, _ = check_app_settings(configured())
+    built = []
+    monkeypatch.setattr(scheduling.outside.credentials, "require", lambda name: f"fake-{name}")
+    monkeypatch.setattr(scheduling.outside, "create_alpaca_trading_client", lambda **options: built.append(options))
+
+    scheduling.outside.paper_trading_client()
+
+    assert built == [{"api_key": "fake-ALPACA_API_KEY_PAPER", "secret_key": "fake-ALPACA_SECRET_KEY_PAPER",
+                      "paper": True, "max_calls": settings.trading_max_calls("bot", "paper")}]

@@ -17,7 +17,7 @@ from alpaca.trading.client import TradingClient
 
 #Local Imports
 from alpaca_client import create_alpaca_trading_client
-from app import Environment, load_dev, utc_now
+from app import Environment, check_app_settings, configured, load_dev, utc_now
 import credentials
 from data import get_calendar
 from notifications import configure as configure_notifications
@@ -35,9 +35,11 @@ def run_script(job: Job, report_path: Path, header: str) -> RunResult:
     return run_job(command, job.time_limit_minutes * 60, report_path, header, cwd=REPO_DIR)
 
 def paper_trading_client() -> TradingClient:
-    """Build the paper account's trading client (with its rate limiter) from the secret store"""
+    """Build the paper account's trading client from the secret store, limited to the bot's share (never beside it)"""
+    settings, _ = check_app_settings(configured())
     return create_alpaca_trading_client(api_key=credentials.require("ALPACA_API_KEY_PAPER"),
-                                        secret_key=credentials.require("ALPACA_SECRET_KEY_PAPER"), paper=True)
+                                        secret_key=credentials.require("ALPACA_SECRET_KEY_PAPER"), paper=True,
+                                        max_calls=settings.trading_max_calls("bot", "paper"))
 
 @dataclass(frozen=True)
 class Outside:

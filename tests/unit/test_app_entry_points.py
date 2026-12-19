@@ -1,10 +1,12 @@
 """
 test_app_entry_points.py
-Unit tests for main.py and fill_stream.py on top of app.boot: each builds its clients for the booted account, the bot
-passes its stop flag and strategy problems in, a stop during boot builds nothing, and a refusal exits 78
+Unit tests for main.py and fill_stream.py on top of app.boot: each builds its clients for the booted account with its
+own call limit, the bot passes its stop flag and strategy problems in, a stop during boot builds nothing, and a
+refusal exits 78
 """
 
 #Standard Library
+from dataclasses import replace
 from functools import partial
 import sys
 import threading
@@ -29,15 +31,15 @@ SETTINGS = AppSettings(buy_order="strategy_priority", strategy_priority=(), mark
 class Boot:
     """Stands in for app.boot: keeps what it got and returns a Booted for env, or None (a stop during the wait)"""
 
-    def __init__(self, env=DEV, stopped=False):
-        self.env, self.stopped = env, stopped
+    def __init__(self, env=DEV, stopped=False, settings=SETTINGS):
+        self.env, self.stopped, self.settings = env, stopped, settings
         self.calls = []
 
     def __call__(self, process, argv, **options):
         self.calls.append((process, argv, options))
         if self.stopped:
             return None
-        return Booted(env=self.env, settings=SETTINGS, health_reader="reader", git_commit="c" * 40,
+        return Booted(env=self.env, settings=self.settings, health_reader="reader", git_commit="c" * 40,
                       api_key="fake-key", secret_key="fake-secret")
 
 class Recorder:
@@ -85,7 +87,8 @@ def test_bot_builds_paper_clients_with_the_booted_keys():
     """Build the trading and data clients for the paper account with the keys boot found"""
     fakes = run_main(Boot())
 
-    assert fakes["build_trading"].calls == [((), {"api_key": "fake-key", "secret_key": "fake-secret", "paper": True})]
+    assert fakes["build_trading"].calls == [((), {"api_key": "fake-key", "secret_key": "fake-secret", "paper": True,
+                                                  "max_calls": 140})]
     assert fakes["build_data"].calls == [((), {"api_key": "fake-key", "secret_key": "fake-secret", "max_calls": 150})]
 
 def test_bot_screens_with_the_default_filters_and_the_time_limit(monkeypatch):
@@ -125,6 +128,16 @@ def test_live_bot_builds_live_clients():
     assert fakes["build_trading"].calls[0][1]["paper"] is False
     assert fakes["run"].calls[0][0][0].trading_mode == "LIVE"
 
+def test_live_processes_take_their_share_of_the_live_accounts_limit():
+    """Give the bot and the fill stream their shares of the live account's limit on live, not the paper one's"""
+    boot = Boot(env=PROD_LIVE, settings=replace(SETTINGS, trading_account_max_calls={"paper": 200, "live": 1000}))
+    build_trading = Recorder("trading client")
+
+    fakes = run_main(boot)
+    run_stream(boot, build_trading)
+
+    assert (fakes["build_trading"].calls[0][1]["max_calls"], build_trading.calls[0][1]["max_calls"]) == (700, 200)
+
 def test_bot_stopped_during_boot_builds_nothing():
     """Build no client and never run the bot when boot returns None (a stop during the wait)"""
     fakes = run_main(Boot(stopped=True))
@@ -149,7 +162,8 @@ def test_fill_stream_runs_for_the_booted_account():
     run_stream(boot, build_trading)
 
     assert boot.calls == [("fill_stream", ["--env", "dev"], {})]
-    assert build_trading.calls == [((), {"api_key": "fake-key", "secret_key": "fake-secret", "paper": True})]
+    assert build_trading.calls == [((), {"api_key": "fake-key", "secret_key": "fake-secret", "paper": True,
+                                         "max_calls": 40})]
     assert (Stream.last.built, Stream.last.ran) == (("trading client", "fake-key", "fake-secret", True, "fill_stream"),
                                                     True)
 

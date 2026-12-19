@@ -386,14 +386,14 @@ def sent_kwargs(monkeypatch):
 def test_session_adds_default_timeout(sent_kwargs):
     """Give every Alpaca call a timeout, since alpaca-py passes none"""
 
-    RateLimitedSession(RateLimiter()).request("POST", "https://paper-api.alpaca.markets/v2/orders")
+    RateLimitedSession(RateLimiter(max_calls=200)).request("POST", "https://paper-api.alpaca.markets/v2/orders")
 
     assert sent_kwargs["timeout"] == ALPACA_TIMEOUT_SECONDS
 
 def test_session_keeps_callers_own_timeout(sent_kwargs):
     """Leave a timeout the caller chose alone"""
 
-    RateLimitedSession(RateLimiter()).request("GET", "https://paper-api.alpaca.markets/v2/clock", timeout=3)
+    RateLimitedSession(RateLimiter(max_calls=200)).request("GET", "https://paper-api.alpaca.markets/v2/clock", timeout=3)
 
     assert sent_kwargs["timeout"] == 3
 

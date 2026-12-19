@@ -22,7 +22,9 @@ GOOD = {"BUY_ORDER": "strategy_priority", "STRATEGY_PRIORITY": ["momentum", "ict
         "HEALTH_RAW_DAYS": 7, "DB_FULL_ALERT_PCT": 90, "DB_FULL_CLEAR_PCT": 85, "HEALTH_QUERY_SECONDS": 20,
         "ORDERS_PROBE_SECONDS": 3, "DIGEST_MINUTES": 30, "SUMMARY_LATEST_TIME": "18:30",
         "SCREEN_RUN_MINUTES": [0, 20], "SCREEN_RETRY_MINUTES": 10, "SCREENER_MAX_SECONDS": 20,
-        "SCREENER_VERSION": "1.2.0", "LABEL_TIME_FRAME": "5Min", "LABEL_COST_PER_SHARE": 0.02, "LABEL_RETRY_DAYS": 5}
+        "SCREENER_VERSION": "1.2.0", "LABEL_TIME_FRAME": "5Min", "LABEL_COST_PER_SHARE": 0.02, "LABEL_RETRY_DAYS": 5,
+        "TRADING_ACCOUNT_MAX_CALLS": {"paper": 200, "live": 1000}, "TRADING_CALL_SHARES": {"bot": 0.6, "fill_stream": 0.3}}
+DEFAULT_SHARES = {"bot": 0.7, "fill_stream": 0.2}
 
 def with_value(name, value) -> dict:
     """GOOD with one setting changed"""
@@ -474,3 +476,121 @@ def test_every_bad_label_setting_is_reported_and_falls_back():
     assert problems == ["LABEL_TIME_FRAME '1Day' isn't an intraday or built time frame; using '1Min'",
                         "LABEL_COST_PER_SHARE -1 isn't a number from 0 to 1.0; using 0.01",
                         "LABEL_RETRY_DAYS 0 isn't a whole number from 1 to 365; using 3"]
+
+def test_trading_call_settings_are_kept_when_good():
+    """Keep each account's trading-call limit and each process's share as set"""
+
+    settings, problems = check_app_settings(GOOD)
+
+    assert (settings.trading_account_max_calls, settings.trading_call_shares, problems) == (
+        {"paper": 200, "live": 1000}, {"bot": 0.6, "fill_stream": 0.3}, [])
+
+@pytest.mark.parametrize(("process", "trading_mode", "calls"), [("bot", "paper", 120), ("fill_stream", "paper", 60),
+                                                                ("bot", "live", 600), ("fill_stream", "live", 300)])
+def test_each_process_gets_its_share_of_its_accounts_limit(process, trading_mode, calls):
+    """Give a process its share of the trading mode's account limit, so a tier change moves every process's limit"""
+    settings, _ = check_app_settings(GOOD)
+
+    assert settings.trading_max_calls(process, trading_mode) == calls
+
+def test_a_share_that_isnt_a_whole_number_of_calls_is_rounded_down():
+    """Round a share's calls down, so the processes together never pass the account limit"""
+    settings, _ = check_app_settings(with_value("TRADING_CALL_SHARES", {"bot": 0.666, "fill_stream": 0.333}))
+
+    assert (settings.trading_max_calls("bot", "paper"), settings.trading_max_calls("fill_stream", "paper")) == (133, 66)
+
+def test_configured_split_gives_the_bot_140_and_the_fill_stream_40_paper_calls():
+    """Keep constants.py's split at 140 and 40 of the paper account's 200: a full catch-up fits, 20 are left over"""
+    settings, _ = check_app_settings(configured())
+
+    assert (settings.trading_max_calls("bot", "paper"), settings.trading_max_calls("fill_stream", "paper")) == (140, 40)
+
+def test_account_limit_at_its_upper_limit_is_kept():
+    """Keep an account limit of 10,000 calls a minute"""
+
+    settings, problems = check_app_settings(with_value("TRADING_ACCOUNT_MAX_CALLS", {"paper": 200, "live": 10_000}))
+
+    assert (settings.trading_account_max_calls, problems) == ({"paper": 200, "live": 10_000}, [])
+
+@pytest.mark.parametrize("limit", ["missing", 0, -1, 1.5, True, "1000", 10_001, 200_000, 1, 4])
+def test_bad_account_limit_falls_back_to_200_for_that_account_only(limit):
+    """Fall back to 200 for an account limit that's missing or not a whole number from 1 to 10,000, keeping the other"""
+    limits = {"paper": 200} if limit == "missing" else {"paper": 200, "live": limit}
+
+    settings, problems = check_app_settings(with_value("TRADING_ACCOUNT_MAX_CALLS", limits))
+
+    assert (settings.trading_account_max_calls, len(problems)) == ({"paper": 200, "live": 200}, 1)
+    assert problems[0].startswith("TRADING_ACCOUNT_MAX_CALLS['live']")
+
+def test_account_limit_at_the_fallback_splits_minimum_is_kept():
+    """Keep 5 calls a minute, the least that still gives the fallback split's 0.2 a whole call"""
+
+    settings, problems = check_app_settings(with_value("TRADING_ACCOUNT_MAX_CALLS", {"paper": 200, "live": 5}))
+
+    assert (settings.trading_account_max_calls["live"], problems) == (5, [])
+
+@pytest.mark.parametrize("limit", range(1, 30))
+def test_no_kept_account_limit_leaves_a_process_without_a_call(limit):
+    """Give every process at least 1 call on both accounts, even when bad shares fall back on a small limit"""
+    settings, _ = check_app_settings({**GOOD, "TRADING_ACCOUNT_MAX_CALLS": {"paper": limit, "live": limit},
+                                      "TRADING_CALL_SHARES": None})
+
+    assert min(settings.trading_max_calls(process, mode) for process in ("bot", "fill_stream")
+               for mode in ("paper", "live")) >= 1
+
+@pytest.mark.parametrize("limits", [200, [200, 1000], None])
+def test_account_limits_that_arent_a_dict_fall_back(limits):
+    """Fall back to 200 for both accounts when TRADING_ACCOUNT_MAX_CALLS isn't a dict of trading modes"""
+
+    settings, problems = check_app_settings(with_value("TRADING_ACCOUNT_MAX_CALLS", limits))
+
+    assert (settings.trading_account_max_calls, len(problems)) == ({"paper": 200, "live": 200}, 1)
+    assert problems[0].startswith("TRADING_ACCOUNT_MAX_CALLS")
+
+@pytest.mark.parametrize("shares", [{"bot": 0.8},
+                                    {"bot": 0.7, "fill_stream": 0.2, "scheduler": 0.05},
+                                    {"bot": 0, "fill_stream": 0.2},
+                                    {"bot": -0.1, "fill_stream": 0.2},
+                                    {"bot": True, "fill_stream": 0.2},
+                                    {"bot": "0.7", "fill_stream": 0.2},
+                                    {"bot": float("nan"), "fill_stream": 0.2},
+                                    {"bot": float("inf"), "fill_stream": 0.2},
+                                    {"bot": 0.9, "fill_stream": 0.2},
+                                    {"bot": 0.8, "fill_stream": 0.001},
+                                    [0.8, 0.1],
+                                    None])
+def test_bad_shares_fall_back_to_the_default_split(shares):
+    """Fall back to 0.8 and 0.1 for a missing or extra process, a share not above 0, a total over 1 or under a call"""
+
+    settings, problems = check_app_settings(with_value("TRADING_CALL_SHARES", shares))
+
+    assert (settings.trading_call_shares, len(problems)) == (DEFAULT_SHARES, 1)
+    assert problems[0].startswith("TRADING_CALL_SHARES")
+
+def test_shares_adding_up_to_exactly_one_are_kept():
+    """Keep shares that use the whole account limit"""
+
+    settings, problems = check_app_settings(with_value("TRADING_CALL_SHARES", {"bot": 0.7, "fill_stream": 0.3}))
+
+    assert (settings.trading_call_shares, problems) == ({"bot": 0.7, "fill_stream": 0.3}, [])
+
+def test_shares_are_checked_against_the_account_limit_after_its_fallback():
+    """Check each share's calls against the limit the bot runs with, not a bad limit that was replaced"""
+
+    settings, problems = check_app_settings({**GOOD, "TRADING_ACCOUNT_MAX_CALLS": {"paper": 1000.5, "live": 1000},
+                                             "TRADING_CALL_SHARES": {"bot": 0.8, "fill_stream": 0.004}})
+
+    assert (settings.trading_account_max_calls["paper"], settings.trading_call_shares) == (200, DEFAULT_SHARES)
+    assert [problem.split(" ")[0] for problem in problems] == ["TRADING_ACCOUNT_MAX_CALLS['paper']",
+                                                               "TRADING_CALL_SHARES"]
+
+def test_missing_trading_call_settings_fall_back():
+    """Use 200 per account and the default split when neither setting is there"""
+    raw = {name: value for name, value in GOOD.items() if not name.startswith("TRADING_")}
+
+    settings, problems = check_app_settings(raw)
+
+    assert (settings.trading_account_max_calls, settings.trading_call_shares) == ({"paper": 200, "live": 200},
+                                                                                  DEFAULT_SHARES)
+    assert problems == ["TRADING_ACCOUNT_MAX_CALLS is missing; using {'paper': 200, 'live': 200}",
+                        f"TRADING_CALL_SHARES is missing; using {DEFAULT_SHARES!r}"]

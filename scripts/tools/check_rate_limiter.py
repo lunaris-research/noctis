@@ -16,7 +16,7 @@ REPO_DIR = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO_DIR / "src"))
 
 import credentials
-from app import IdentityError, load_environment
+from app import IdentityError, check_app_settings, configured, load_environment
 from alpaca_client import create_alpaca_trading_client, create_alpaca_shd_client
 from config.constants import MARKET_DATA_PLAN, MARKET_DATA_PROFILES
 from config.settings import get_market_data_profile
@@ -32,8 +32,11 @@ def main():
         secret_key = credentials.require("ALPACA_SECRET_KEY_PAPER")
     except (IdentityError, credentials.MissingSecret) as error:
         sys.exit(f"Setup problem: {error}")
-    trading_client = create_alpaca_trading_client(api_key=api_key, secret_key=secret_key, paper=True)
-    stock_data_client = create_alpaca_shd_client(api_key=api_key, secret_key=secret_key)
+    settings, _ = check_app_settings(configured())
+    trading_client = create_alpaca_trading_client(api_key=api_key, secret_key=secret_key, paper=True,
+                                                  max_calls=settings.trading_max_calls("bot", "paper"))
+    stock_data_client = create_alpaca_shd_client(api_key=api_key, secret_key=secret_key,
+                                                 max_calls=settings.data_max_calls)
 
     lines_before = len(API_LOG.read_text().splitlines()) if API_LOG.exists() else 0
 

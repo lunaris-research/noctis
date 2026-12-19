@@ -70,7 +70,9 @@ def test_settings_problems_are_recorded_and_alerted_once(bot_conn):
            "HEALTH_QUERY_SECONDS": 10, "ORDERS_PROBE_SECONDS": 5, "DIGEST_MINUTES": 60,
            "SUMMARY_LATEST_TIME": "18:00", "SCREEN_RUN_MINUTES": (0, 15), "SCREEN_RETRY_MINUTES": 15,
            "SCREENER_MAX_SECONDS": 30, "SCREENER_VERSION": "1.0.0", "LABEL_TIME_FRAME": "1Min",
-           "LABEL_COST_PER_SHARE": 0.01, "LABEL_RETRY_DAYS": 3}
+           "LABEL_COST_PER_SHARE": 0.01, "LABEL_RETRY_DAYS": 3,
+           "TRADING_ACCOUNT_MAX_CALLS": {"paper": 200, "live": 200},
+           "TRADING_CALL_SHARES": {"bot": 0.7, "fill_stream": 0.2}}
 
     settings, _ = start(bot_conn, raw=raw, notes=notes, extra_problems=["Strategy class Broken couldn't be built"])
 
