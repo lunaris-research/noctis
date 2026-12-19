@@ -12,6 +12,7 @@ from zoneinfo import ZoneInfo
 
 #Local Imports
 import credentials
+import logger
 from app import (Reporter, check_watchdog_settings, configured, enter_environment, record_event, report_crash,
                  utc_now)
 from config.constants import DISCORD_ROUTES, MARKET_TIME_ZONE, PROCESSES
@@ -133,7 +134,7 @@ def watch(now: datetime, settings, *, read_heartbeats, log: WatchdogLog, notify,
         read_heartbeats (callable): Returns {process: newest heartbeat time}; raises when the database can't be read
         log (WatchdogLog): What was alerted today
         notify (callable): Sends (kind, message) and returns True when posted
-        problems (iterable): The watchdog's own setting and routing problems, alerted on change too
+        problems (iterable): The watchdog's own setting, log folder and routing problems, alerted on change too
         save_problems (callable): Saves the problems in bot_events when their alert first goes out
     """
     today = now.astimezone(NEW_YORK).date()
@@ -205,6 +206,7 @@ def run(argv: list, *, now=utc_now, raw: dict | None = None, enter=enter_environ
     if not in_window(moment, settings):
         return 0
     env = enter(PROCESS, argv)
+    problems += logger.LOG_DIR_PROBLEMS
     problems += configure(env.discord, credentials.get("DISCORD_BOT_TOKEN"), DISCORD_ROUTES, process=PROCESS,
                           save_failed=False)
     for problem in problems:

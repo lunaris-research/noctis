@@ -12,6 +12,7 @@ import threading
 import pytest
 
 #Local Imports
+import logger
 from app import Environment, WatchdogSettings
 from watchdog import WatchdogLog, in_window, main, run, watch
 
@@ -257,6 +258,22 @@ def test_discord_routing_problems_are_alerted_with_the_settings_once(tmp_path):
 
     assert discord.sent == [("critical", "The watchdog's settings have problems; it runs with safe values:\n"
                                          "- Unknown kind 'helth' in dev; skipped")]
+
+def test_log_folder_problem_is_alerted_with_the_settings(tmp_path, monkeypatch):
+    """Alert a log folder that couldn't be written with the watchdog's settings problems, after its own, once"""
+    now, discord = utc(25, 15, 30), Discord()
+    monkeypatch.setattr(logger, "LOG_DIR_PROBLEMS", ("NOCTIS_LOG_DIR can't be written (PermissionError), so the "
+                                                     "logs go to logs/",))
+
+    run(["--env", "dev"], now=lambda: now,
+        enter=Recorder(returns=Environment(name="dev", trading_mode="paper", settings_file=".env.dev")),
+        configure=Recorder(returns=["Unknown kind 'helth' in dev; skipped"]),
+        read=lambda: {"bot": now, "fill_stream": now}, notify=discord.send,
+        log=WatchdogLog(tmp_path / "watchdog.log"), save_problems=lambda problems: None)
+
+    assert discord.sent == [("critical", "The watchdog's settings have problems; it runs with safe values:\n"
+                                         "- NOCTIS_LOG_DIR can't be written (PermissionError), so the logs go to "
+                                         "logs/\n- Unknown kind 'helth' in dev; skipped")]
 
 class Crashes:
     """Stands in for run: raises until told it works"""

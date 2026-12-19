@@ -8,18 +8,47 @@ import logging
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 import sys
+import tempfile
 import threading
 import time
 import traceback
 import os
 
 #Local Imports
-from config.constants import MIN_MASK_CHARS
+from config.constants import DEFAULT_LOG_FOLDER, LOG_DIR_VARIABLE, MIN_MASK_CHARS
 from config.settings import MASK_ENV_VARS
 
 BASE_DIR = Path(__file__).resolve().parent.parent
-LOG_DIR = BASE_DIR / "logs"
-LOG_DIR.mkdir(parents=True, exist_ok=True)
+
+def pick_log_dir(environ, base: Path) -> tuple:
+    """Return the log folder, created, from NOCTIS_LOG_DIR, and its problems
+
+    A relative NOCTIS_LOG_DIR counts from base. Unset or blank means base/logs, and so does a folder that can't be
+    created or written, with one problem naming only the variable and the error type, never the path.
+
+    Parameters:
+        environ (dict): The environment variables
+        base (Path): The repo folder
+
+    Returns:
+        (Path, tuple): The folder, and the problems to report at startup (empty when nothing is wrong)
+    """
+    default = base / DEFAULT_LOG_FOLDER
+    raw = (environ.get(LOG_DIR_VARIABLE) or "").strip()
+    problems = ()
+    if raw:
+        folder = base / raw
+        try:
+            folder.mkdir(parents=True, exist_ok=True)
+            tempfile.TemporaryFile(dir=folder).close()
+            return folder, ()
+        except (OSError, ValueError) as error:
+            problems = (f"{LOG_DIR_VARIABLE} can't be written ({type(error).__name__}), so the logs go to "
+                        f"{DEFAULT_LOG_FOLDER}/",)
+    default.mkdir(parents=True, exist_ok=True)
+    return default, problems
+
+LOG_DIR, LOG_DIR_PROBLEMS = pick_log_dir(os.environ, BASE_DIR)
 
 formatter = logging.Formatter(
     "%(asctime)s.%(msecs)03dZ %(levelname)-8s %(name)-8s %(module)s: %(message)s",
@@ -185,6 +214,8 @@ health_log = get_logger("health")
 routine_log = get_logger("routine")
 db_log = get_logger("db")
 api_log = get_logger("api")
+for _problem in LOG_DIR_PROBLEMS:
+    health_log.warning(_problem)
 
 class ChangeLog:
     """Log a problem once when it starts and once when it ends, per key, never on every check (alert on change)"""

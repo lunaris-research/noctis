@@ -6,6 +6,7 @@ problems they give, the wait for the Alpaca keys, and boot's result for the righ
 
 #Local Imports
 import credentials
+import logger
 from app import Booted, Environment, boot, missing_secret_problems, process_secrets, secrets_for, wait_for_secrets
 from app.boot import PROCESS_SECRETS, SCRIPT_SECRETS
 from app.loop import StopFlag
@@ -223,6 +224,19 @@ def test_boot_hands_start_the_environment_every_problem_and_the_token(use_secret
                                           "FMP_API_KEY is in .env.dev, where it isn't read"]
     assert call["extra_problems"][2].startswith("DB_PASSWORD isn't in")
     assert len(call["extra_problems"]) == 3
+
+def test_boot_hands_start_the_log_folder_problem(use_secrets, monkeypatch):
+    """Add a log folder that couldn't be written after the settings file's problems"""
+    use_secrets({**PAPER_KEYS, **OTHER_SECRETS})
+    monkeypatch.setattr(logger, "LOG_DIR_PROBLEMS", ("NOCTIS_LOG_DIR can't be written (PermissionError), so the "
+                                                     "logs go to logs/",))
+    start = Start()
+
+    run_boot(start=start)
+
+    assert start.calls[0]["extra_problems"] == ["FMP_API_KEY is in .env.dev, where it isn't read",
+                                                "NOCTIS_LOG_DIR can't be written (PermissionError), so the logs go "
+                                                "to logs/"]
 
 def test_live_boot_returns_the_live_keys(use_secrets):
     """Wait for and return the live keys, not paper's, for a live run"""

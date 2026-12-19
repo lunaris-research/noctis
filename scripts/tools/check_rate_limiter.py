@@ -1,7 +1,7 @@
 """
 check_rate_limiter.py
 Manual check for the Alpaca rate limiter, after every alpaca-py upgrade. Makes two read-only Alpaca calls (one
-trading API, one market data API) through the rate-limited clients, then prints the new lines from logs/api.log so
+trading API, one market data API) through the rate-limited clients, then prints the new lines from api.log so
 you can confirm each shows a real `remaining=` value.
 
 Run from the repo root with the venv active (paper keys from the dev keyring):
@@ -21,8 +21,9 @@ from alpaca_client import create_alpaca_trading_client, create_alpaca_shd_client
 from config.constants import MARKET_DATA_PLAN, MARKET_DATA_PROFILES
 from config.settings import get_market_data_profile
 from data import get_latest_trades
+from logger import LOG_DIR
 
-API_LOG = REPO_DIR / "logs" / "api.log"
+API_LOG = LOG_DIR / "api.log"
 
 
 def main():
