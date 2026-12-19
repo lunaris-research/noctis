@@ -39,7 +39,8 @@ def _run(argv: list, *, start=boot, build_trading=create_alpaca_trading_client, 
     booted = start(PROCESS, argv, stop=stop, extra_problems=problems)
     if booted is None:
         return
-    trading_client = build_trading(api_key=booted.api_key, secret_key=booted.secret_key, paper=booted.paper)
+    trading_client = build_trading(api_key=booted.api_key, secret_key=booted.secret_key, paper=booted.paper,
+                                   max_calls=booted.settings.trading_max_calls(PROCESS, booted.env.trading_mode))
     data_client = build_data(api_key=booted.api_key, secret_key=booted.secret_key,
                              max_calls=booted.settings.data_max_calls)
     max_seconds = booted.settings.screener_max_seconds

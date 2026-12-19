@@ -222,3 +222,9 @@ def test_counting_calls_doesnt_change_the_limiter(limiter, clock):
     calls = limiter.calls_in_window()
 
     assert (calls, len(limiter.rate_deque)) == (0, 1)
+
+def test_a_limiter_cant_be_built_without_a_call_limit():
+    """Refuse a limiter with no call limit, so none runs on a hidden default"""
+
+    with pytest.raises(TypeError, match="max_calls"):
+        RateLimiter()

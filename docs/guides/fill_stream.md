@@ -323,6 +323,7 @@ All in `config/constants.py`:
 | `CATCH_UP_HOLD_HOURS` | 24 | how long a fill the catch-up can't read keeps being asked for; by then an end-of-day audit has saved it |
 | `UNKNOWN_ORDER_WAIT_SECONDS` | 180 | how long a fill waits for its order row before it's called manual |
 | `ACTIVITY_PAGE_SIZE` | 100 | Alpaca's maximum page of activities |
+| `TRADING_CALL_SHARES["fill_stream"]` | 0.2 | its share of the account's trading calls a minute (40 of 200), enough for a full catch-up (one activities page plus a lookup per open order: 21 with 10 positions and their legs); the stream itself is a websocket and isn't counted, only the catch-up and order lookups are (`docs/guides/execution.md` section 4) |
 
 Nothing here depends on `MARKET_DATA_PLAN`: the trade-updates stream and Alpaca's stop / target fills are real time on every plan.
 

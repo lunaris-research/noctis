@@ -411,6 +411,7 @@ Candles live **in memory only**. The only rows the data module produces are `dat
 
 ## 7. Known limits
 
+- **The data limit is shared by every account of one owner.** Alpaca counts market data calls across all of the owner's accounts, so a dev bot on paper and the prod bot on live would each use the full `data_max_calls` and together could send twice the limit (429s on candles). Don't run the dev bot while prod is live until this is split between environments.
 - **`check_candles` needs pandas `Timestamp`s** for `now` and `as_of`: `quality.py` calls `.tz_convert`, so a plain `datetime` raises `AttributeError`. The engine converts (`pd.Timestamp(now)`) before calling it.
 
 ---

@@ -376,6 +376,8 @@ Methods: `submit_bracket_buy`, `submit_market_sell`, `find_order` (by `client_or
 | `STUCK_ORDER_SECONDS` | `60` | how old a `submitting` / `unknown` row must be before the sweep touches it |
 | `BRACKET_ASSET_CLASSES` | `["stock"]` | asset classes whose buys are sent with a stop and target, so missing legs are a problem |
 | `ALPACA_TIMEOUT_SECONDS` | `10` | timeout on every Alpaca call |
+| `TRADING_ACCOUNT_MAX_CALLS` | `{"paper": 200, "live": 200}` | Alpaca's trading-call limit a minute per account; the environment's `TRADING_MODE` picks the entry. Only the account's tier changes it, never the data plan |
+| `TRADING_CALL_SHARES` | `{"bot": 0.7, "fill_stream": 0.2}` | each process's part of its account's limit: its trading client's rate limiter allows the share × the limit, rounded down (140 and 40), leaving 10% for dashboard trades and scripts. Both checked at startup (`docs/guides/app.md`) |
 
 ---
 

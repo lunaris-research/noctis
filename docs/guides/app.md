@@ -106,10 +106,14 @@ A typo in `constants.py` must not stop the bot. `check_app_settings` looks at ea
 | `LABEL_COST_PER_SHARE` | a number from 0 to 1.0 (`LABEL_COST_MAX`) | 0.01 |
 | `LABEL_RETRY_DAYS` | whole number from 1 to 365 (`LABEL_RETRY_DAYS_MAX`) | 3 |
 | the chosen plan's `data_max_calls` (`MARKET_DATA_PROFILES`) | whole number 1 or more | 180 (under the free plan's 200) |
+| `TRADING_ACCOUNT_MAX_CALLS` | a dict with a whole number from 5 (`TRADING_ACCOUNT_MAX_CALLS_MIN`) to 10,000 (`TRADING_ACCOUNT_MAX_CALLS_MAX`) for `paper` and for `live` | 200 for each missing or bad entry; not a dict → 200 for both |
+| `TRADING_CALL_SHARES` | a dict with a number above 0 for each process (`bot`, `fill_stream`), together at most 1, each worth 1 call a minute or more on every account | `{"bot": 0.7, "fill_stream": 0.2}` |
 
 A `STRATEGY_PRIORITY` name with no runnable strategy is only logged (it's ignored when ordering buys). A strategy class whose constructor raises is skipped by `build_strategies` and reported the same way.
 
 The checked values reach the engine through `CycleInputs` (`buy_order`, `strategy_priority`, `market_data_plan`), so the engine never reads those constants itself. The `LABELS` job passes the three `LABEL_*` values to the labeler the same way.
+
+**Trading calls are shared per account.** Alpaca limits trading calls per account (about 200 a minute; the paper and live accounts each have their own), and the bot and the fill stream use the same account. Each builds its trading client with `settings.trading_max_calls(process, trading_mode)`: its share of its account's limit, rounded down (140 and 40 of 200). The fill stream's 40 covers a full catch-up: one activities page plus a lookup for every open order, two bracket legs per position, so 21 with `MAX_OPEN_POSITIONS` (10) open. The 20 left over are for dashboard trades and scripts. The data plan doesn't change this limit; only the account's tier does, so a tier change edits only `TRADING_ACCOUNT_MAX_CALLS`. Its minimum, `TRADING_ACCOUNT_MAX_CALLS_MIN`, comes from the fallback split (1 ÷ its smallest share, so 5), so a split that falls back still gives every process a call. Scripts use the bot's share: the paper checks refuse to run beside the bot, and the scheduler and `check_rate_limiter.py` make only a few calls.
 
 **The only deliberate stops are identity checks:** an unknown environment, its settings file missing, `TRADING_MODE` not paper / live, an unknown `SECRETS_SOURCE`, or dev / test not on paper against a dev database. They exit with code 78 and write nothing (`docs/guides/credentials.md` section 3b). A missing secret or database setting is a `settings_problem` like the rows above, and the bot runs on: missing Alpaca keys make it wait before building its clients.
 

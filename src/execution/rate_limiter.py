@@ -15,7 +15,6 @@ import requests
 #Local Imports
 from config.constants import (
     ALPACA_TIMEOUT_SECONDS,
-    MAX_CALLS,
     WINDOW_SECONDS,
     RATE_LIMIT_ALERT_THRESHOLD,
     RATE_LIMIT_ALERT_COOLDOWN_SECONDS
@@ -33,7 +32,7 @@ class ApiUsage:
 class RateLimiter:
     """Counts calls and makes the caller wait so no more than max_calls fall in any window_seconds"""
 
-    def __init__(self, max_calls=MAX_CALLS, window_seconds=WINDOW_SECONDS, clock=time.monotonic, sleep=time.sleep):
+    def __init__(self, max_calls: int, window_seconds=WINDOW_SECONDS, clock=time.monotonic, sleep=time.sleep):
         self.max_calls = max_calls
         self.window_seconds = window_seconds
         self.clock = clock

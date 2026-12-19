@@ -8,7 +8,6 @@ from alpaca.trading.client import TradingClient
 from alpaca.data.historical.stock import StockHistoricalDataClient
 
 #Local Imports
-from config.constants import MAX_CALLS
 from execution.rate_limiter import ApiUsage, RateLimiter, RateLimitedSession
 
 
@@ -30,7 +29,7 @@ def api_usage(client) -> ApiUsage:
                         f"Expected a client built through alpaca_client")
     return session.usage()
 
-def _attach_limiter(client, max_calls: int = MAX_CALLS):
+def _attach_limiter(client, max_calls: int):
     """Give a client a rate-limited session; raise AttributeError if alpaca-py's client has no session"""
     if hasattr(client, "_session"):
         client._session = RateLimitedSession(RateLimiter(max_calls=max_calls))
@@ -39,13 +38,15 @@ def _attach_limiter(client, max_calls: int = MAX_CALLS):
             f"{type(client).__name__} has no '_session'. alpaca-py may have changed; rate limiter not attached."
         )
 
-def create_alpaca_trading_client(api_key, secret_key, paper=True):
+def create_alpaca_trading_client(api_key, secret_key, paper=True, *, max_calls: int):
     """Build an Alpaca trading client with its rate limiter
 
     Parameters:
         api_key (str): The Alpaca API key
         secret_key (str): The Alpaca secret key
         paper (bool): True for paper trading, False for live
+        max_calls (int): Calls a minute its rate limiter allows: the process's share of the account's limit
+            (AppSettings.trading_max_calls)
 
     Returns:
         The TradingClient
@@ -54,10 +55,10 @@ def create_alpaca_trading_client(api_key, secret_key, paper=True):
         AttributeError if alpaca-py's client has no session to limit
     """
     trading_client = TradingClient(api_key=api_key, secret_key=secret_key, paper=paper)
-    _attach_limiter(trading_client)
+    _attach_limiter(trading_client, max_calls)
     return trading_client
 
-def create_alpaca_shd_client(api_key, secret_key, max_calls: int = MAX_CALLS):
+def create_alpaca_shd_client(api_key, secret_key, max_calls: int):
     """Build an Alpaca market data client with its rate limiter
 
     Parameters:

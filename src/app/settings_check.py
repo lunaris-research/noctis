@@ -10,8 +10,8 @@ import math
 
 #Local Imports
 from config import constants
-from config.constants import MARKET_DATA_PROFILES, ORDERS_PROBE_MAX_SECONDS
-from config.settings import VERSION_FORMAT
+from config.constants import MARKET_DATA_PROFILES, ORDERS_PROBE_MAX_SECONDS, PROCESSES
+from config.settings import ALLOWED_TRADING_MODES, VERSION_FORMAT
 from data import TIME_FRAMES, kind
 from engine.ordering import BUY_ORDERS
 from logger import health_log
@@ -26,12 +26,16 @@ FALLBACKS = {"BUY_ORDER": BUY_ORDERS[0], "STRATEGY_PRIORITY": (), "MARKET_DATA_P
              "WATCHDOG_STALE_MINUTES": 5, "ORDERS_PROBE_SECONDS": 5, "DIGEST_MINUTES": 60,
              "SUMMARY_LATEST_TIME": "18:00", "SCREEN_RUN_MINUTES": (0, 15), "SCREEN_RETRY_MINUTES": 15,
              "SCREENER_MAX_SECONDS": 30, "SCREENER_VERSION": "1.0.0", "LABEL_TIME_FRAME": "1Min",
-             "LABEL_COST_PER_SHARE": 0.01, "LABEL_RETRY_DAYS": 3}
-DATA_MAX_CALLS_FALLBACK = constants.MAX_CALLS
+             "LABEL_COST_PER_SHARE": 0.01, "LABEL_RETRY_DAYS": 3,
+             "TRADING_ACCOUNT_MAX_CALLS": {"paper": 200, "live": 200},
+             "TRADING_CALL_SHARES": {"bot": 0.7, "fill_stream": 0.2}}
+DATA_MAX_CALLS_FALLBACK = 180
 MINUTES_PER_DAY = 24 * 60
 DIGEST_MIN_MINUTES = 5
 LABEL_COST_MAX = 1.0
 LABEL_RETRY_DAYS_MAX = 365
+TRADING_ACCOUNT_MAX_CALLS_MIN = math.ceil(1 / min(FALLBACKS["TRADING_CALL_SHARES"].values()))
+TRADING_ACCOUNT_MAX_CALLS_MAX = 10_000
 TIME_FORMAT = "%H:%M"
 
 @dataclass(frozen=True)
@@ -63,6 +67,20 @@ class AppSettings:
     label_time_frame: str = "1Min"
     label_cost_per_share: float = 0.01
     label_retry_days: int = 3
+    trading_account_max_calls: dict = field(default_factory=lambda: dict(FALLBACKS["TRADING_ACCOUNT_MAX_CALLS"]))
+    trading_call_shares: dict = field(default_factory=lambda: dict(FALLBACKS["TRADING_CALL_SHARES"]))
+
+    def trading_max_calls(self, process: str, trading_mode: str) -> int:
+        """Return a process's trading calls a minute: its share of its account's limit, rounded down
+
+        Parameters:
+            process (str): One of PROCESSES
+            trading_mode (str): The environment's trading mode, paper or live
+
+        Returns:
+            The calls a minute its trading client's rate limiter allows
+        """
+        return math.floor(self.trading_call_shares[process] * self.trading_account_max_calls[trading_mode])
 
 @dataclass(frozen=True)
 class WatchdogSettings:
@@ -153,6 +171,37 @@ class _Checker:
                 kept.append(name)
         return tuple(kept)
 
+    def account_limits(self) -> dict:
+        """Return TRADING_ACCOUNT_MAX_CALLS for each trading mode, a missing or bad entry falling back on its own
+
+        Returns:
+            {trading mode: calls a minute}
+        """
+        limits = self.pick("TRADING_ACCOUNT_MAX_CALLS", lambda value: isinstance(value, dict),
+                           f"a dict of {ALLOWED_TRADING_MODES}")
+        checked = {}
+        for mode in ALLOWED_TRADING_MODES:
+            fallback = FALLBACKS["TRADING_ACCOUNT_MAX_CALLS"][mode]
+            limit = limits.get(mode)
+            if _is_int(limit) and TRADING_ACCOUNT_MAX_CALLS_MIN <= limit <= TRADING_ACCOUNT_MAX_CALLS_MAX:
+                checked[mode] = limit
+                continue
+            if mode not in limits:
+                self.problems.append(f"TRADING_ACCOUNT_MAX_CALLS[{mode!r}] is missing; using {fallback}")
+            else:
+                self.problems.append(f"TRADING_ACCOUNT_MAX_CALLS[{mode!r}] {limit!r} isn't a whole number from "
+                                     f"{TRADING_ACCOUNT_MAX_CALLS_MIN} to {TRADING_ACCOUNT_MAX_CALLS_MAX}; using "
+                                     f"{fallback}")
+            checked[mode] = fallback
+        return checked
+
+def _shares_fit(shares, limits: dict) -> bool:
+    """Return True when each process has a share above 0, together at most 1, each worth a call a minute or more"""
+    return (isinstance(shares, dict) and set(shares) == set(PROCESSES)
+            and all(_is_number(share) and share > 0 for share in shares.values())
+            and math.fsum(shares.values()) <= 1
+            and all(math.floor(share * limit) >= 1 for share in shares.values() for limit in limits.values()))
+
 def check_app_settings(raw: dict, profiles: dict = MARKET_DATA_PROFILES, entry_models: dict = ENTRY_MODELS) -> tuple:
     """Check the app-wide settings and return the ones to run with, plus every problem found
 
@@ -224,6 +273,10 @@ def check_app_settings(raw: dict, profiles: dict = MARKET_DATA_PROFILES, entry_m
         check.problems.append(f"MARKET_DATA_PROFILES[{plan!r}] data_max_calls {data_max_calls!r} isn't a whole number "
                               f"of 1 or more; using {DATA_MAX_CALLS_FALLBACK}")
         data_max_calls = DATA_MAX_CALLS_FALLBACK
+    account_limits = check.account_limits()
+    shares = check.pick("TRADING_CALL_SHARES", lambda value: _shares_fit(value, account_limits),
+                        f"a number above 0 for each of {list(PROCESSES)}, together at most 1, each worth 1 call a "
+                        f"minute or more on every account")
     settings = AppSettings(buy_order=buy_order, strategy_priority=priority, market_data_plan=plan,
                            profile=profiles[plan], cycle_seconds=cycle_seconds,
                            premarket_job_time=_parse_time(premarket), failed_report_time=_parse_time(report),
@@ -235,7 +288,8 @@ def check_app_settings(raw: dict, profiles: dict = MARKET_DATA_PROFILES, entry_m
                            screen_run_minutes=tuple(runs), screen_retry_minutes=retry, screener_max_seconds=max_seconds,
                            screener_version=version, data_max_calls=data_max_calls,
                            label_time_frame=label_time_frame, label_cost_per_share=label_cost,
-                           label_retry_days=label_retry_days)
+                           label_retry_days=label_retry_days, trading_account_max_calls=account_limits,
+                           trading_call_shares=dict(shares))
     return settings, check.problems
 
 def check_watchdog_settings(raw: dict) -> tuple:
