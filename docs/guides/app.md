@@ -102,11 +102,14 @@ A typo in `constants.py` must not stop the bot. `check_app_settings` looks at ea
 | `SCREEN_RETRY_MINUTES` | whole number 1 or more | 15 |
 | `SCREENER_MAX_SECONDS` | whole number from 1 to under `CYCLE_SECONDS` | 30, or half a cycle when that's less |
 | `SCREENER_VERSION` | three parts, `"1.0.0"` | `"1.0.0"` |
+| `LABEL_TIME_FRAME` | an intraday or built key in `TIME_FRAMES` | `"1Min"` |
+| `LABEL_COST_PER_SHARE` | a number from 0 to 1.0 (`LABEL_COST_MAX`) | 0.01 |
+| `LABEL_RETRY_DAYS` | whole number from 1 to 365 (`LABEL_RETRY_DAYS_MAX`) | 3 |
 | the chosen plan's `data_max_calls` (`MARKET_DATA_PROFILES`) | whole number 1 or more | 180 (under the free plan's 200) |
 
 A `STRATEGY_PRIORITY` name with no runnable strategy is only logged (it's ignored when ordering buys). A strategy class whose constructor raises is skipped by `build_strategies` and reported the same way.
 
-The checked values reach the engine through `CycleInputs` (`buy_order`, `strategy_priority`, `market_data_plan`), so the engine never reads those constants itself.
+The checked values reach the engine through `CycleInputs` (`buy_order`, `strategy_priority`, `market_data_plan`), so the engine never reads those constants itself. The `LABELS` job passes the three `LABEL_*` values to the labeler the same way.
 
 **The only deliberate stops are identity checks:** an unknown environment, its settings file missing, `TRADING_MODE` not paper / live, an unknown `SECRETS_SOURCE`, or dev / test not on paper against a dev database. They exit with code 78 and write nothing (`docs/guides/credentials.md` section 3b). A missing secret or database setting is a `settings_problem` like the rows above, and the bot runs on: missing Alpaca keys make it wait before building its clients.
 

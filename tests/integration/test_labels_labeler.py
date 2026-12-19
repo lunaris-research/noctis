@@ -32,9 +32,9 @@ CALENDAR = {day.date(): {"open": pd.Timestamp(f"{day.date()} 09:30", tz="America
                          "close": pd.Timestamp(f"{day.date()} 16:00", tz="America/New_York").tz_convert("UTC")}
             for day in pd.bdate_range("2026-11-23", "2026-12-11")}
 
-def bars(symbol: str, *rows, start: str = "2026-12-01 15:15") -> pd.DataFrame:
-    """Alpaca-shaped 1Min bars from (open, high, low, close) rows, one minute apart from start (UTC)"""
-    stamps = pd.date_range(start, periods=len(rows), freq="1min", tz="UTC")
+def bars(symbol: str, *rows, start: str = "2026-12-01 15:15", minutes: int = 1) -> pd.DataFrame:
+    """Alpaca-shaped bars from (open, high, low, close) rows, minutes apart from start (UTC)"""
+    stamps = pd.date_range(start, periods=len(rows), freq=f"{minutes}min", tz="UTC")
     frame = pd.DataFrame({"symbol": symbol, "timestamp": stamps, "open": [r[0] for r in rows],
                           "high": [r[1] for r in rows], "low": [r[2] for r in rows], "close": [r[3] for r in rows],
                           "volume": 100.0, "trade_count": 1.0, "vwap": 1.0})
@@ -68,11 +68,12 @@ class Alerts:
     def __call__(self, message):
         self.sent.append(message)
 
-def label(conn, client, now=AFTER_CLOSE, asset_classes=None, alerts=None, watch=None):
+def label(conn, client, now=AFTER_CLOSE, asset_classes=None, alerts=None, watch=None, time_frame="1Min"):
     """Run the labeler once (1-cent cost, live profile, commits counted) and send its alerts as the job does"""
     conn = conn if isinstance(conn, CommitCounter) else CommitCounter(conn)
     run = label_shadow_buys(conn, client, CALENDAR, now, profile=LIVE_PROFILE,
-                            asset_classes=asset_classes or {"momentum": "stock"}, cost_per_share=0.01, retry_days=3)
+                            asset_classes=asset_classes or {"momentum": "stock"}, time_frame=time_frame,
+                            cost_per_share=0.01, retry_days=3)
     for message in label_alerts(run, watch or ChangeLog(signals_log)):
         (alerts or Alerts())(message)
     return run
@@ -109,6 +110,17 @@ def test_shadow_buy_is_labeled_once_with_its_simulated_pnl(bot_conn):
     assert labels(bot_conn) == {signal_id: (Decimal("11.9400"), "simulated", "1.1.0")}
     assert exits(bot_conn) == {signal_id: "take_profit"}
     assert (first.labeled, second.labeled) == (1, 0)
+
+def test_label_time_frame_is_the_candles_requested_and_walked(bot_conn):
+    """Request and walk the time frame the labeler is given, not 1Min"""
+    strategy = add_strategy(bot_conn, mode="shadow")
+    signal_id = add_shadow_buy(bot_conn, strategy, sized=3)
+    client = Bars(bars("AAPL", *TARGET_HIT, minutes=5))
+
+    label(bot_conn, client, time_frame="5Min")
+
+    assert [request.timeframe.value for request in client.requests] == ["5Min"]
+    assert labels(bot_conn) == {signal_id: (Decimal("11.9400"), "simulated", "1.1.0")}
 
 @pytest.mark.parametrize("assignments", ["label_exit = 'trailing_stop', label_pnl = 1",
                                          "label_exit = 'take_profit'"])

@@ -57,6 +57,17 @@ def test_labeler_gets_the_data_client_calendar_profile_and_strategies(bot_conn):
                                                                            state.settings.profile)
     assert first["asset_classes"] == {Buyer.NAME: "stock"}
 
+def test_labeler_gets_the_checked_label_settings(bot_conn):
+    """Give the labeler the time frame, cost per share and retry days the startup check kept, never the raw ones"""
+    label = label_recorder()
+    run = services(bot_conn, label=label)
+    state = bot_state(LABEL_TIME_FRAME="5Min", LABEL_COST_PER_SHARE=0.02, LABEL_RETRY_DAYS="soon")
+
+    tick(state, run, at("08:00"))
+
+    (call,) = label.calls
+    assert (call["time_frame"], call["cost_per_share"], call["retry_days"]) == ("5Min", 0.02, 3)
+
 def test_labeler_outage_alerts_once_and_is_retried_after_the_retry_minutes(bot_conn):
     """Alert a failed labeler run and its recovery once on health, and retry only after AUDIT_RETRY_MINUTES"""
     notes, failures = Notes(), [ConnectionError("no route to Alpaca")]
@@ -64,7 +75,7 @@ def test_labeler_outage_alerts_once_and_is_retried_after_the_retry_minutes(bot_c
     def label(conn, data_client, calendar, now, **kwargs):
         if failures:
             raise failures.pop()
-        return LabelRun()
+        return LabelRun(retry_days=3)
 
     calls = Recorder("labels", ("conn", "data_client", "calendar", "now"))
     run, state = services(bot_conn, notes=notes, label=lambda *a, **k: calls(*a, **k) or label(*a, **k)), bot_state()
@@ -114,12 +125,13 @@ def test_labeler_waits_for_the_strategies_to_load(bot_conn):
 def failing_run(*signal_ids) -> LabelRun:
     """A LabelRun whose buys all failed with one ValueError"""
     buys = [ShadowBuy(signal_id, 1, "buyer", "AAPL", "day", at("10:15"), 98.0, 104.0, 3) for signal_id in signal_ids]
-    return LabelRun(errors=len(buys), failures={"ValueError": [(buy, ValueError("bad candle")) for buy in buys]})
+    return LabelRun(retry_days=3, errors=len(buys),
+                    failures={"ValueError": [(buy, ValueError("bad candle")) for buy in buys]})
 
 def test_label_failures_are_alerted_by_the_job_once_per_cause_and_once_when_gone(bot_conn):
     """Send the labeler's failure alert to health once while the cause lasts, and once when it's gone"""
     notes = Notes()
-    label = label_recorder(results=[failing_run(7, 8), failing_run(7), LabelRun()])
+    label = label_recorder(results=[failing_run(7, 8), failing_run(7), LabelRun(retry_days=3)])
     run, state = services(bot_conn, notes=notes, label=label), bot_state()
 
     for text in ("2026-11-23 08:00", "2026-11-23 16:15", "2026-11-24 16:15"):

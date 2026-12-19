@@ -14,7 +14,7 @@ import pandas as pd
 import pyodbc
 
 #Local Imports
-from config.constants import END_OF_DAY_CLOSE_MINUTES, LABEL_COST_PER_SHARE, LABEL_RETRY_DAYS, LABEL_TIME_FRAME
+from config.constants import END_OF_DAY_CLOSE_MINUTES
 from data import COLUMNS, data_now, get_candles_between, to_minutes
 from errors import UNREADABLE_ERRORS
 from labels.rules import buy_day, expired, simulate, skip_reason
@@ -33,7 +33,7 @@ NO_CANDLES = pd.DataFrame(columns=COLUMNS)
 @dataclass
 class LabelRun:
     """What one run of the labeler did, by shadow buy, and the buys that failed: {cause: [(ShadowBuy, error)]}"""
-    retry_days: int = LABEL_RETRY_DAYS
+    retry_days: int
     labeled: int = 0
     waiting: int = 0
     given_up: int = 0
@@ -42,8 +42,8 @@ class LabelRun:
     failures: dict = field(default_factory=dict)
 
 def label_shadow_buys(conn, data_client, calendar: dict, now: datetime, *, profile: dict, asset_classes: dict,
-                      time_frame: str = LABEL_TIME_FRAME, cost_per_share: float = LABEL_COST_PER_SHARE,
-                      retry_days: int = LABEL_RETRY_DAYS, close_minutes: dict | None = None) -> LabelRun:
+                      time_frame: str, cost_per_share: float, retry_days: int,
+                      close_minutes: dict | None = None) -> LabelRun:
     """Label every shadow buy that has no label yet, committing each one on its own
 
     A buy that can never be simulated is marked skipped. Each trading day's tickers come in one candle request. A

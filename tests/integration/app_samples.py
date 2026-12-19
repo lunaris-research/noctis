@@ -103,7 +103,7 @@ def audit_recorder(order: list | None = None, results=()) -> Recorder:
 
 def label_recorder(order: list | None = None, results=()) -> Recorder:
     """A Recorder standing in for labels.label_shadow_buys: returns the queued LabelRuns, then empty ones"""
-    return Recorder("labels", LABEL_PARAMETERS, order, results, empty=LabelRun)
+    return Recorder("labels", LABEL_PARAMETERS, order, results, empty=lambda: LabelRun(retry_days=3))
 
 def reminder_recorder(order: list | None = None) -> Recorder:
     """A Recorder standing in for audit.audit_reminders"""

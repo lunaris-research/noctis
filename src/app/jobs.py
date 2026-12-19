@@ -431,10 +431,12 @@ def _labels(state: BotState, services: Services, now: datetime) -> bool:
     if not _labels_due(state, now):
         return False
     state.labels_retry_at = now + timedelta(minutes=AUDIT_RETRY_MINUTES)
-    asset_classes = _asset_classes(state)
+    asset_classes, settings = _asset_classes(state), state.settings
     run = with_connection(services, lambda conn: services.label(conn, services.data_client, state.calendar, now,
-                                                                profile=state.settings.profile,
-                                                                asset_classes=asset_classes))
+                                                                profile=settings.profile, asset_classes=asset_classes,
+                                                                time_frame=settings.label_time_frame,
+                                                                cost_per_share=settings.label_cost_per_share,
+                                                                retry_days=settings.label_retry_days))
     state.labels_ran_at, state.labels_retry_at = now, None
     for message in label_alerts(run, state.label_watch):
         services.notify("health", message)

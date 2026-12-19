@@ -55,7 +55,7 @@ Other code imports only from `labels`:
 
 | Name | What it does | Called by |
 |---|---|---|
-| `label_shadow_buys(conn, data_client, calendar, now, *, profile, asset_classes)` | Labels every shadow buy that can be labeled now; returns a `LabelRun` (what it labeled, skipped, gave up and why it stopped) | the `LABELS` job (`app/state.py`) |
+| `label_shadow_buys(conn, data_client, calendar, now, *, profile, asset_classes, time_frame, cost_per_share, retry_days)` | Labels every shadow buy that can be labeled now; returns a `LabelRun` (what it labeled, skipped, gave up and why it stopped) | the `LABELS` job (`app/state.py`) |
 | `label_alerts(run, watch)` | The run's failures as alerts, once per cause and once when it's gone | `app/jobs.py` |
 | `walk(candles, *, time_frame, generated_at, stop, target, ...)`, `label_pnl(outcome, *, quantity, cost_per_share)`, `Exit` | The walk and the label (section 3a); pure, so backtests can reuse them | `labels/rules.py`, tests |
 | `skip_reason`, `simulate`, `expired`, `SimulatedLabel` | The rules: can this buy ever be labeled, its label now, has it waited too long | `labels/labeler.py`, tests |
@@ -124,11 +124,13 @@ A buy's state lives on its own row: labeled (`label_pnl`), skipped or given up (
 
 | Setting | Where | Value | Meaning |
 |---|---|---|---|
-| `LABEL_TIME_FRAME` | `constants.py` | `"1Min"` | the candles walked; finer candles make "stop and target in one candle" rare. Intraday or built only |
+| `LABEL_TIME_FRAME` | `constants.py` | `"1Min"` | the candles walked; finer candles make "stop and target in one candle" rare. Intraday or built only. Not held to the plan's `min_time_frame_minutes`: the labeler reads past candles after the close, when the delayed plan's lag is over |
 | `LABEL_COST_PER_SHARE` | `constants.py` | `0.01` | placeholder slippage per share, charged on each side |
 | `LABEL_RETRY_DAYS` | `constants.py` | `3` | how long a buy waits for its exit before it's given up |
 | `LABEL_VERSION` | `labels/walk.py` | `"1.1.0"` | saved with every label; change it with any rule in section 3a: **major** for a rule that changes labels (entry price, stop / target order, cost per share, the exit time), **minor** for something new saved beside them (1.1.0: `label_exit`), **patch** for a bug fix (`docs/code_style.md`, "Versions") |
 | `END_OF_DAY_CLOSE_MINUTES` | `constants.py` | `{"day": 10}` | the close time, by holding type; a holding type missing here is skipped |
+
+The three `LABEL_*` settings are checked at startup (`docs/guides/app.md` section 3a): a bad or missing one falls back to the value shown and is alerted, and the `LABELS` job passes the checked values in. **Changing `LABEL_COST_PER_SHARE` or `LABEL_TIME_FRAME` is a major `LABEL_VERSION` bump; move its fallback in `app/settings_check.py` `FALLBACKS` with it,** so a later bad edit falls back to the value the version means.
 
 ---
 

@@ -22,7 +22,7 @@ GOOD = {"BUY_ORDER": "strategy_priority", "STRATEGY_PRIORITY": ["momentum", "ict
         "HEALTH_RAW_DAYS": 7, "DB_FULL_ALERT_PCT": 90, "DB_FULL_CLEAR_PCT": 85, "HEALTH_QUERY_SECONDS": 20,
         "ORDERS_PROBE_SECONDS": 3, "DIGEST_MINUTES": 30, "SUMMARY_LATEST_TIME": "18:30",
         "SCREEN_RUN_MINUTES": [0, 20], "SCREEN_RETRY_MINUTES": 10, "SCREENER_MAX_SECONDS": 20,
-        "SCREENER_VERSION": "1.2.0"}
+        "SCREENER_VERSION": "1.2.0", "LABEL_TIME_FRAME": "5Min", "LABEL_COST_PER_SHARE": 0.02, "LABEL_RETRY_DAYS": 5}
 
 def with_value(name, value) -> dict:
     """GOOD with one setting changed"""
@@ -403,3 +403,74 @@ def test_bad_data_max_calls_falls_back_to_the_strictest(limit):
 
     assert (settings.data_max_calls, len(problems)) == (180, 1)
     assert problems[0].startswith("MARKET_DATA_PROFILES['live'] data_max_calls")
+
+def test_label_settings_are_kept_when_good():
+    """Keep the labeler's time frame, cost per share and retry days as set"""
+
+    settings, problems = check_app_settings(GOOD)
+
+    assert (settings.label_time_frame, settings.label_cost_per_share, settings.label_retry_days, problems) == (
+        "5Min", 0.02, 5, [])
+
+def test_label_time_frame_that_is_built_and_a_cost_of_zero_are_kept():
+    """Accept a built time frame and no cost at all"""
+
+    settings, problems = check_app_settings({**GOOD, "LABEL_TIME_FRAME": "1Hour", "LABEL_COST_PER_SHARE": 0})
+
+    assert (settings.label_time_frame, settings.label_cost_per_share, problems) == ("1Hour", 0, [])
+
+@pytest.mark.parametrize("time_frame", ["1Day", "2Min", None, 1, ["1Min"]])
+def test_label_time_frame_that_isnt_intraday_or_built_falls_back(time_frame):
+    """Fall back to 1Min for a session, unknown or non-text time frame"""
+
+    settings, problems = check_app_settings(with_value("LABEL_TIME_FRAME", time_frame))
+
+    assert (settings.label_time_frame, len(problems)) == ("1Min", 1)
+    assert problems[0].startswith("LABEL_TIME_FRAME")
+
+@pytest.mark.parametrize("cost", [-0.01, float("nan"), float("inf"), True, "0.01"])
+def test_label_cost_per_share_that_isnt_a_number_of_zero_or_more_falls_back(cost):
+    """Fall back to 0.01 for a negative, non-finite or non-number cost"""
+
+    settings, problems = check_app_settings(with_value("LABEL_COST_PER_SHARE", cost))
+
+    assert (settings.label_cost_per_share, len(problems)) == (0.01, 1)
+    assert problems[0].startswith("LABEL_COST_PER_SHARE")
+
+@pytest.mark.parametrize("days", [0, -1, 1.5, True, "3"])
+def test_label_retry_days_that_isnt_a_whole_number_of_one_or_more_falls_back(days):
+    """Fall back to 3 for retry days under 1 or not a whole number"""
+
+    settings, problems = check_app_settings(with_value("LABEL_RETRY_DAYS", days))
+
+    assert (settings.label_retry_days, len(problems)) == (3, 1)
+    assert problems[0].startswith("LABEL_RETRY_DAYS")
+
+def test_label_cost_and_retry_days_at_their_upper_limits_are_kept():
+    """Keep a cost of 1.00 per share and 365 retry days"""
+
+    settings, problems = check_app_settings({**GOOD, "LABEL_COST_PER_SHARE": 1.0, "LABEL_RETRY_DAYS": 365})
+
+    assert (settings.label_cost_per_share, settings.label_retry_days, problems) == (1.0, 365, [])
+
+@pytest.mark.parametrize(("name", "value", "fallback"), [("LABEL_COST_PER_SHARE", 1.01, 0.01),
+                                                         ("LABEL_COST_PER_SHARE", 100, 0.01),
+                                                         ("LABEL_RETRY_DAYS", 366, 3),
+                                                         ("LABEL_RETRY_DAYS", 10**9, 3)])
+def test_label_cost_or_retry_days_above_their_limit_falls_back(name, value, fallback):
+    """Fall back for a typo-sized cost or retry days, so a run never overflows or labels every buy at a huge cost"""
+
+    settings, problems = check_app_settings(with_value(name, value))
+
+    assert (getattr(settings, name.lower()), len(problems)) == (fallback, 1)
+
+def test_every_bad_label_setting_is_reported_and_falls_back():
+    """Report each bad label setting on its own line, all three falling back"""
+
+    settings, problems = check_app_settings({**GOOD, "LABEL_TIME_FRAME": "1Day", "LABEL_COST_PER_SHARE": -1,
+                                             "LABEL_RETRY_DAYS": 0})
+
+    assert (settings.label_time_frame, settings.label_cost_per_share, settings.label_retry_days) == ("1Min", 0.01, 3)
+    assert problems == ["LABEL_TIME_FRAME '1Day' isn't an intraday or built time frame; using '1Min'",
+                        "LABEL_COST_PER_SHARE -1 isn't a number from 0 to 1.0; using 0.01",
+                        "LABEL_RETRY_DAYS 0 isn't a whole number from 1 to 365; using 3"]
