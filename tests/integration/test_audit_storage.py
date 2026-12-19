@@ -269,23 +269,25 @@ def test_saved_fill_leaves_out_a_message_saved_unreadable(bot_conn):
     assert get_saved_fill(bot_conn, "exec-1") == {"event_type": "catch_up_fill", "raw_json": '{"readable": true}'}
 
 def test_open_failure_keys_are_one_days_unresolved_problems(bot_conn):
-    """Return (kind, ticker, fill_id) of a day's open failures, so a re-audit finding the same ones stays quiet"""
+    """Return the keys of a day's open failures, so a re-audit finding the same ones stays quiet"""
     open_run = insert_audit(bot_conn, audit_date=DAY, audit_type="end_of_day", counts=COUNTS, status="fail")
     insert_failures(bot_conn, open_run, [Failure("price_mismatch", "ABC", "f1"), Failure("cash", None)])
     other_day = insert_audit(bot_conn, audit_date=DAY + timedelta(days=1), audit_type="end_of_day", counts=COUNTS,
                              status="fail")
     insert_failures(bot_conn, other_day, [Failure("missing_at_alpaca", "XYZ", "f2")])
 
-    assert get_open_failure_keys(bot_conn, DAY) == {("price_mismatch", "ABC", "f1"), ("cash", None, None)}
+    assert get_open_failure_keys(bot_conn, DAY) == {("price_mismatch", "ABC", "f1", None), ("cash", None, None, None)}
 
-def decided_positions(conn) -> None:
-    """Save a run with open positions on ABC, XYZ and MNO (also missing), then a now check finding only XYZ"""
+def decided_positions(conn) -> int:
+    """Save a run with open positions on ABC, XYZ and MNO (also missing), a now check finding XYZ's; return its id"""
+    held = {ticker: add_round_trip(conn, ticker, sold=False) for ticker in ("ABC", "XYZ", "MNO")}
     first = insert_audit(conn, audit_date=DAY, audit_type="end_of_day", counts=COUNTS, status="fail")
-    insert_failures(conn, first, [Failure("eod_position_open", "ABC"), Failure("eod_position_open", "XYZ"),
-                                  Failure("eod_position_open", "MNO"), Failure("missing_in_db", "MNO", "f1")])
+    insert_failures(conn, first, [Failure("eod_position_open", ticker, position_id=position_id)
+                                  for ticker, position_id in held.items()] + [Failure("missing_in_db", "MNO", "f1")])
     later = insert_audit(conn, audit_date=DAY + timedelta(days=1), audit_type="end_of_day", counts=COUNTS,
                          status="fail")
-    insert_failures(conn, later, [Failure("eod_position_open", "XYZ")])
+    insert_failures(conn, later, [Failure("eod_position_open", "XYZ", position_id=held["XYZ"])])
+    return held["XYZ"]
 
 def test_open_position_block_lifts_per_ticker_once_a_later_check_misses_it(bot_conn):
     """Unblock ABC once a later now check misses it; keep XYZ (still open) and MNO (missing in the database)"""
@@ -298,12 +300,29 @@ def test_open_position_block_lifts_per_ticker_once_a_later_check_misses_it(bot_c
 
 def test_open_failure_keys_leave_out_a_decided_open_position(bot_conn):
     """Leave out the open-position keys a later now check decided, so a new one on that ticker is alerted"""
-    decided_positions(bot_conn)
+    xyz = decided_positions(bot_conn)
 
     keys = get_open_failure_keys(bot_conn, DAY + timedelta(days=2), any_day_kinds=("eod_position_open",),
                                  latest_check_kinds=("eod_position_open",))
 
-    assert keys == {("eod_position_open", "XYZ", None)}
+    assert keys == {("eod_position_open", "XYZ", None, xyz)}
+
+def test_closed_position_is_decided_while_another_on_its_ticker_stays_open(bot_conn):
+    """Leave out the closed one of two open positions on ABC, and keep ABC blocked by the other"""
+    closed = add_round_trip(bot_conn, sold=False)
+    still_open = add_round_trip(bot_conn, sold=False, at=IN_DAY + timedelta(minutes=30))
+    first = insert_audit(bot_conn, audit_date=DAY, audit_type="end_of_day", counts=COUNTS, status="fail")
+    insert_failures(bot_conn, first, [Failure("eod_position_open", "ABC", position_id=closed),
+                                      Failure("eod_position_open", "ABC", position_id=still_open)])
+    later = insert_audit(bot_conn, audit_date=DAY + timedelta(days=1), audit_type="end_of_day", counts=COUNTS,
+                         status="fail")
+    insert_failures(bot_conn, later, [Failure("eod_position_open", "ABC", position_id=still_open)])
+
+    keys = get_open_failure_keys(bot_conn, DAY + timedelta(days=2), any_day_kinds=("eod_position_open",),
+                                 latest_check_kinds=("eod_position_open",))
+
+    assert keys == {("eod_position_open", "ABC", None, still_open)}
+    assert get_open_failure_tickers(bot_conn, latest_check_kinds=("eod_position_open",)) == frozenset({"ABC"})
 
 def test_open_failure_tickers_with_nothing_left_out_returns_every_ticker(bot_conn):
     """Return every open failure's ticker when no kinds are left out (an empty list must not hide them all)"""
@@ -319,7 +338,7 @@ def test_open_failure_keys_include_account_kinds_from_any_day(bot_conn):
 
     keys = get_open_failure_keys(bot_conn, DAY + timedelta(days=1), any_day_kinds=("share_mismatch", "cash"))
 
-    assert keys == {("cash", None, None)}
+    assert keys == {("cash", None, None, None)}
 
 def test_adjustments_entered_before_the_starting_point_are_left_out(bot_conn):
     """Count only adjustments entered after the starting run read the cash, whatever date they carry"""

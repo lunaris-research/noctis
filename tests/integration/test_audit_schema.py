@@ -1,18 +1,21 @@
 """
 test_audit_schema.py
 Integration tests for migration 011: audit_log's new columns and rules, audit_failures, cash_adjustments and the
-audit_failure skip code
+audit_failure skip code; and 023's position on an open-position failure
 """
 
 #Standard Library
-from datetime import date
+from datetime import date, datetime
+from decimal import Decimal
 
 #Third Party Libraries
 import pyodbc
 import pytest
 
 #Local Imports
-from risk_samples import as_admin
+from conftest import SQL_DIR, split_batches
+from risk_samples import add_strategy, as_admin, ticker_id
+from storage.fills import insert_position
 
 AUDIT_DATE = date(2026, 11, 24)
 
@@ -27,10 +30,10 @@ def insert_audit(conn, status="pass", not_run_reason=None, counts=0, share_misma
         (AUDIT_DATE, counts, counts, counts, counts, status, not_run_reason, counts, counts, counts, counts,
          share_mismatches, alpaca_cash, expected_cash)).fetchone()[0]
 
-def insert_failure(conn, audit_id, kind="price_mismatch", ticker="AAPL"):
+def insert_failure(conn, audit_id, kind="price_mismatch", ticker="AAPL", position_id=None):
     """Save one audit_failures row as the bot"""
-    conn.execute("INSERT INTO audit_failures (audit_id, kind, ticker, alpaca_fill_id, details) "
-                 "VALUES (?, ?, ?, 'fill-1', '{}')", (audit_id, kind, ticker))
+    conn.execute("INSERT INTO audit_failures (audit_id, kind, ticker, alpaca_fill_id, details, position_id) "
+                 "VALUES (?, ?, ?, 'fill-1', '{}', ?)", (audit_id, kind, ticker, position_id))
 
 def open_failures(conn, audit_id) -> int:
     """Return how many open failed runs v_open_audit_failures shows for one run"""
@@ -157,6 +160,26 @@ def test_end_of_day_position_failure_needs_a_ticker(bot_conn):
 
     with pytest.raises(pyodbc.IntegrityError, match="ck_audit_failures_ticker"):
         insert_failure(bot_conn, audit_id, kind="eod_position_open", ticker=None)
+
+def test_only_an_open_position_failure_has_a_position(bot_conn):
+    """Refuse a position on any failure kind but eod_position_open"""
+    audit_id = insert_audit(bot_conn, status="fail")
+    position_id = insert_position(bot_conn, strategy_id=add_strategy(bot_conn), ticker_id=ticker_id(bot_conn),
+                                  signal_id=None, time_frame="15Min", holding_type="day",
+                                  opened_at=datetime(2026, 11, 24, 15), quantity=10, price=Decimal("5.00"))
+    insert_failure(bot_conn, audit_id, kind="eod_position_open", position_id=position_id)
+
+    with pytest.raises(pyodbc.IntegrityError, match="ck_audit_failures_position"):
+        insert_failure(bot_conn, audit_id, kind="price_mismatch", position_id=position_id)
+
+def test_position_migration_stops_while_an_open_position_failure_is_open(admin_conn):
+    """Stop 023 before it changes anything while an open run holds an open-position failure (it has no position)"""
+    insert_failure(admin_conn, insert_audit(admin_conn, status="fail"), kind="eod_position_open")
+    migration = (SQL_DIR / "migrations" / "023_audit_failure_position.sql").read_text()
+    guarded, = [batch for batch in split_batches(migration) if "THROW" in batch]
+
+    with pytest.raises(pyodbc.Error, match="before migration 023"):
+        admin_conn.execute(guarded)
 
 def test_unknown_failure_kind_is_refused(bot_conn):
     """Refuse a failure kind that isn't on the list"""

@@ -76,18 +76,19 @@ def key_line(key: tuple) -> str:
     """Return a problem key as text
 
     Parameters:
-        key (tuple): (kind, ticker or None, alpaca_fill_id or None)
+        key (tuple): (kind, ticker or None, alpaca_fill_id or None, position_id or None)
 
     Returns:
-        e.g. "price_mismatch on AAPL fill exec-1", "cash"
+        e.g. "price_mismatch on AAPL fill exec-1", "eod_position_open on AAPL position 12", "cash"
     """
-    kind, ticker, fill_id = key
+    kind, ticker, fill_id, position_id = key
     noun = " id" if kind == "unreadable_activity" else " fill"
-    return kind + (f" on {ticker}" if ticker else "") + (f"{noun} {fill_id}" if fill_id else "")
+    return (kind + (f" on {ticker}" if ticker else "") + (f"{noun} {fill_id}" if fill_id else "")
+            + (f" position {position_id}" if position_id else ""))
 
 def _problem_line(failure: Failure, audit_date: date) -> str:
     """Return one bullet line: the problem and its numbers; a carried problem has none, and broken ones are flagged"""
-    line = "• " + key_line((failure.kind, failure.ticker, failure.fill_id))
+    line = "• " + key_line((failure.kind, failure.ticker, failure.fill_id, None))
     if "carried_from" in failure.details:
         return line
     try:

@@ -52,6 +52,12 @@ class Failure:
     ticker: str | None
     fill_id: str | None = None
     details: dict = field(default_factory=dict)
+    position_id: int | None = None
+
+    @property
+    def key(self) -> tuple:
+        """Return what makes it the same problem in another run: (kind, ticker, fill_id, position_id)"""
+        return self.kind, self.ticker, self.fill_id, self.position_id
 
 @dataclass(frozen=True)
 class FillMatch:

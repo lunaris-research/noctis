@@ -547,15 +547,18 @@ CREATE TABLE audit_failures
     ticker           NVARCHAR(10)  NULL,
     alpaca_fill_id   NVARCHAR(128) NULL,
     details          NVARCHAR(MAX) NULL,
+    position_id      INT           NULL,
     CONSTRAINT pk_audit_failures PRIMARY KEY (audit_failure_id),
     CONSTRAINT fk_audit_failures_audit_id FOREIGN KEY (audit_id) REFERENCES audit_log (audit_id),
+    CONSTRAINT fk_audit_failures_position_id FOREIGN KEY (position_id) REFERENCES positions (position_id),
     CONSTRAINT ck_audit_failures_kind CHECK (kind IN ('missing_in_db', 'missing_at_alpaca', 'price_mismatch',
         'quantity_mismatch', 'order_fill_mismatch', 'share_mismatch', 'cash', 'unreadable_activity',
         'untracked_symbol', 'eod_position_open')),
     CONSTRAINT ck_audit_failures_ticker CHECK (
         (kind IN ('cash', 'unreadable_activity', 'untracked_symbol') AND ticker IS NULL)
         OR (kind NOT IN ('cash', 'unreadable_activity', 'untracked_symbol') AND ticker IS NOT NULL)
-    )
+    ),
+    CONSTRAINT ck_audit_failures_position CHECK (position_id IS NULL OR kind = 'eod_position_open')
 );
 GO
 

@@ -253,8 +253,9 @@ def insert_failures(conn, audit_id: int, failures: list):
     cursor = conn.cursor()
     for failure in failures:
         cursor.execute(
-            "INSERT INTO audit_failures (audit_id, kind, ticker, alpaca_fill_id, details) VALUES (?, ?, ?, ?, ?)",
-            (audit_id, failure.kind, failure.ticker, failure.fill_id, json.dumps(failure.details)),
+            "INSERT INTO audit_failures (audit_id, kind, ticker, alpaca_fill_id, details, position_id) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (audit_id, failure.kind, failure.ticker, failure.fill_id, json.dumps(failure.details), failure.position_id),
         )
 
 def insert_not_run(conn, audit_date, audit_type: str, reason: str) -> int:
@@ -299,18 +300,18 @@ def get_latest_audits(conn) -> dict:
             for row in rows}
 
 def _keys_by_audit(conn, audit_ids: list) -> dict:
-    """Return {audit_id: set of (kind, ticker, alpaca_fill_id)} for some runs"""
+    """Return {audit_id: set of (kind, ticker, alpaca_fill_id, position_id)} for some runs"""
     if not audit_ids:
         return {}
     placeholders = ", ".join("?" * len(audit_ids))
     rows = conn.cursor().execute(
-        "SELECT DISTINCT audit_id, kind, ticker, alpaca_fill_id FROM audit_failures "
+        "SELECT DISTINCT audit_id, kind, ticker, alpaca_fill_id, position_id FROM audit_failures "
         f"WHERE audit_id IN ({placeholders})",
         tuple(audit_ids),
     ).fetchall()
     keys = {audit_id: set() for audit_id in audit_ids}
     for row in rows:
-        keys[row.audit_id].add((row.kind, row.ticker, row.alpaca_fill_id))
+        keys[row.audit_id].add((row.kind, row.ticker, row.alpaca_fill_id, row.position_id))
     return keys
 
 def get_open_audits(conn) -> list:
@@ -321,7 +322,7 @@ def get_open_audits(conn) -> list:
 
     Returns:
         A list of {"audit_id", "audit_date", "run_at", "kinds", "keys"}: kinds is a set of failure kinds, keys a set
-        of (kind, ticker, alpaca_fill_id)
+        of (kind, ticker, alpaca_fill_id, position_id)
     """
     rows = conn.cursor().execute(
         "SELECT audit_id, audit_date, run_at FROM v_open_audit_failures ORDER BY run_at, audit_id"
@@ -374,20 +375,20 @@ def resolve_audits(conn, audit_ids: list) -> int:
     return cursor.rowcount
 
 def _decided_later(kinds: tuple) -> str:
-    """Return SQL leaving out failures f of these kinds that a later run's now checks no longer found"""
+    """Return SQL leaving out failures f of these kinds whose position a later run's now checks no longer found"""
     if not kinds:
         return ""
     return (f" AND NOT (f.kind IN ({', '.join('?' * len(kinds))}) AND EXISTS ("
             "SELECT 1 FROM audit_log later WHERE later.audit_id > f.audit_id "
             "AND later.share_mismatches IS NOT NULL AND NOT EXISTS ("
             "SELECT 1 FROM audit_failures g WHERE g.audit_id = later.audit_id AND g.kind = f.kind "
-            "AND g.ticker = f.ticker)))")
+            "AND g.position_id = f.position_id)))")
 
 def get_open_failure_tickers(conn, exclude_kinds: tuple = (), latest_check_kinds: tuple = ()) -> frozenset:
     """Return every ticker with a failure on a run not resolved yet
 
     A failure of latest_check_kinds counts only until a later run with the now checks (share_mismatches not NULL)
-    no longer finds it on that ticker, whether or not its own run is resolved.
+    no longer finds its position, whether or not its own run is resolved.
 
     Parameters:
         conn (Connection): An open database connection
@@ -433,21 +434,21 @@ def get_open_failure_keys(conn, audit_date, any_day_kinds: tuple = (), latest_ch
         audit_date (date): The New York day
         any_day_kinds (tuple): Kinds that belong to the account, not a day (shares, cash): open ones count whatever
             day found them
-        latest_check_kinds (tuple): Kinds left out once a later run with the now checks no longer found them on that
-            ticker, e.g. ("eod_position_open",)
+        latest_check_kinds (tuple): Kinds left out once a later run with the now checks no longer found their
+            position, e.g. ("eod_position_open",)
 
     Returns:
-        A set of (kind, ticker, alpaca_fill_id) tuples; ticker and alpaca_fill_id may be None
+        A set of (kind, ticker, alpaca_fill_id, position_id) tuples; all but kind may be None
     """
     placeholders = ", ".join("?" * len(any_day_kinds))
     any_day = f" OR f.kind IN ({placeholders})" if any_day_kinds else ""
     rows = conn.cursor().execute(
-        "SELECT DISTINCT f.kind, f.ticker, f.alpaca_fill_id FROM audit_failures f "
+        "SELECT DISTINCT f.kind, f.ticker, f.alpaca_fill_id, f.position_id FROM audit_failures f "
         f"JOIN v_open_audit_failures o ON o.audit_id = f.audit_id WHERE (o.audit_date = ?{any_day})"
         f"{_decided_later(latest_check_kinds)}",
         (audit_date, *any_day_kinds, *latest_check_kinds),
     ).fetchall()
-    return {(row.kind, row.ticker, row.alpaca_fill_id) for row in rows}
+    return {(row.kind, row.ticker, row.alpaca_fill_id, row.position_id) for row in rows}
 
 def get_saved_fill(conn, fill_id: str) -> dict | None:
     """Return the saved fill event for one fill ID whose handling never finished (no trades row), if any
