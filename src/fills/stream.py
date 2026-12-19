@@ -22,7 +22,7 @@ from fills.handler import Alert, process_update
 from logger import ChangeLog, trades_log
 from notifications import send
 from storage.connections import CONNECT_ERRORS, get_connection, rollback_quietly
-from storage.events import BOT_CRASHED, insert_bot_event
+from storage.events import BOT_CRASHED, FILL_CATCH_UP, insert_bot_event
 from storage.fills import save_broker_event, save_catch_up_time
 
 def _utc_now() -> datetime:
@@ -184,9 +184,7 @@ class FillStream:
             result = catch_up(conn, self.broker, started, watch=self.unreadable, alert=self._alert_critical,
                               send=lambda found: self.send_alerts([found]))
             if result.found_anything:
-                insert_bot_event(conn, "fill_catch_up", f"{result.fills} missed fills, {result.status_changes} "
-                                                        f"status changes, {result.retried} fills retried, "
-                                                        f"{result.untracked} fills kept raw only")
+                insert_bot_event(conn, FILL_CATCH_UP, result.summary, process=self.process)
                 conn.commit()
             self._save_catch_up_time(conn, result.complete_to, started)
             self.catch_up_problems.recovered(CATCH_UP_DATABASE, "The fill stream's catch-up reaches the database "

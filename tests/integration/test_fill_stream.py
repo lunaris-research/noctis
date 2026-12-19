@@ -144,7 +144,7 @@ def test_each_alert_is_sent_once_per_run(sent):
     assert sent == [("critical", "same problem")]
 
 def test_catch_up_that_finds_something_is_logged_as_a_bot_event(bot_conn, sent):
-    """Write a fill_catch_up bot_events row when the catch-up recorded anything"""
+    """Write a fill_catch_up bot_events row with the stream's process when the catch-up recorded anything"""
     add_bracket(bot_conn, add_strategy(bot_conn))
     stream = make_stream(KeepOpen(bot_conn), sent)
     stream.handle_message(message("fill", "alpaca-buy-1", status="filled", filled=10, execution_id="exec-1",
@@ -152,8 +152,9 @@ def test_catch_up_that_finds_something_is_logged_as_a_bot_event(bot_conn, sent):
 
     make_stream(KeepOpen(bot_conn), sent, LegsCanceled()).catch_up_once()
 
-    event = bot_conn.execute("SELECT details FROM bot_events WHERE event_type = 'fill_catch_up'").fetchone()
-    assert "2 status changes" in event.details
+    event = bot_conn.execute("SELECT process, details FROM bot_events WHERE event_type = 'fill_catch_up'").fetchone()
+    assert (event.process, event.details) == ("fill_stream", "0 missed fills, 2 status changes, 0 fills retried, "
+                                                             "0 fills kept raw only")
 
 def test_catch_up_that_fails_unexpectedly_rolls_back_and_alerts(bot_conn, sent, monkeypatch, caplog):
     """Roll back a catch-up that raised something unexpected, log its type and alert once"""

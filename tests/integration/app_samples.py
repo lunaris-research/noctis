@@ -11,6 +11,7 @@ from app.settings_check import check_app_settings, configured
 from app.state import BotState, Services
 from cycle_samples import CycleConnection, Notes
 from engine_samples import CALENDAR, Buyer, ny
+from fills import CatchUpResult
 from labels import LabelRun
 from monitoring import HealthReading
 from watchlist import Screened
@@ -136,7 +137,7 @@ def services(conn, *, notes=None, broker=None, calendar=None, cycle=None, screen
                     trading_mode="PAPER", screen=screened(screen or (lambda: ["AAPL", "MSFT"])),
                     connect=connect or Connector(conn), notify=(notes or Notes()).send,
                     settle=settle or (lambda conn, broker, now, **kwargs: []),
-                    catch_up=catch_up or (lambda conn, broker, now, **kwargs: None),
+                    catch_up=catch_up or (lambda conn, broker, now, **kwargs: CatchUpResult()),
                     get_calendar=calendar or CalendarSource(), cycle=cycle or CycleRecorder(),
                     retry=(lambda: retries.append(1) or 0) if retries is not None else (lambda: 0),
                     report_failed=(lambda: reports.append(1) or 0) if reports is not None else
