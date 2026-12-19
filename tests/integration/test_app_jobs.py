@@ -25,6 +25,7 @@ from engine_samples import CALENDAR, Buyer, ny
 from execution import BrokerUnavailable, settle_stuck_orders, unsettled_orders
 from execution.broker import BrokerOrder
 from exit_samples import bracket_position
+from fills import CatchUpResult
 from fills.handler import Alert
 from risk_samples import add_strategy, as_admin, ticker_id
 from storage.connections import to_db_time
@@ -879,7 +880,7 @@ def test_audit_settles_and_catches_up_first_on_the_first_tick_with_a_calendar(bo
     order = []
     audit = audit_recorder(order)
     run = services(bot_conn, audit=audit, settle=lambda conn, broker, now, **kwargs: order.append("settle") or [],
-                   catch_up=lambda conn, broker, now, **kwargs: order.append("catch_up"))
+                   catch_up=lambda conn, broker, now, **kwargs: order.append("catch_up") or CatchUpResult())
 
     tick(bot_state(), run, at("08:00"))
 
@@ -934,6 +935,7 @@ def test_audit_is_skipped_when_the_fill_catch_up_fails(bot_conn):
     def catch_up(conn, broker, now, **kwargs):
         if failures:
             raise failures.pop()
+        return CatchUpResult()
 
     run, state = services(bot_conn, audit=audit, notes=notes, catch_up=catch_up), bot_state()
 
@@ -957,12 +959,49 @@ def test_audit_passes_on_the_fill_catch_ups_alerts(bot_conn):
 
     assert "missed fill" in criticals(notes) and ("trades", "manual buy") in notes.sent
 
+def catch_up_events(conn) -> list:
+    """The process and details of every fill_catch_up bot_events row, oldest first"""
+    rows = conn.execute("SELECT process, details FROM bot_events WHERE event_type = 'fill_catch_up' "
+                        "ORDER BY bot_event_id").fetchall()
+    return [tuple(row) for row in rows]
+
+def test_audit_records_a_catch_up_that_found_something_as_a_bot_event(bot_conn):
+    """Write one fill_catch_up row with process bot when the audit's catch-up recorded anything"""
+    found = CatchUpResult(fills=2, status_changes=1, retried=3, untracked=1)
+    run = services(bot_conn, catch_up=lambda conn, broker, now, **kwargs: found)
+
+    tick(bot_state(), run, at("08:00"))
+
+    assert catch_up_events(bot_conn) == [("bot", "2 missed fills, 1 status changes, 3 fills retried, "
+                                                 "1 fills kept raw only")]
+
+def test_audit_records_no_bot_event_for_a_catch_up_that_found_nothing(bot_conn):
+    """Write no fill_catch_up row when the audit's catch-up found and retried nothing"""
+    tick(bot_state(), services(bot_conn), at("08:00"))
+
+    assert catch_up_events(bot_conn) == []
+
+def test_catch_up_row_that_cant_be_saved_doesnt_stop_the_audit(bot_conn):
+    """Log a fill_catch_up row that can't be saved and still run the audit, with no job failure"""
+    audit, notes, connect = audit_recorder(), Notes(), Connector(bot_conn)
+
+    def catch_up(conn, broker, now, **kwargs):
+        connect.errors.append(DOWN)
+        return CatchUpResult(fills=1)
+
+    run = services(bot_conn, audit=audit, notes=notes, connect=connect, catch_up=catch_up)
+
+    tick(bot_state(), run, at("08:00"))
+
+    assert (audit_times(audit), catch_up_events(bot_conn)) == ([at("08:00")], [])
+    assert not any("audit job failed" in message for message in criticals(notes))
+
 def test_audit_runs_after_the_cycle_and_reminders_after_the_audit(bot_conn):
     """Run the cycle (exits) first on an open tick, then the audit, then the reminders"""
     order = []
     run = services(bot_conn, cycle=lambda inputs, state: order.append("cycle"), audit=audit_recorder(order),
                    reminders=reminder_recorder(order), settle=lambda conn, broker, now, **kwargs: [],
-                   catch_up=lambda conn, broker, now, **kwargs: None)
+                   catch_up=lambda conn, broker, now, **kwargs: CatchUpResult())
 
     tick(bot_state(), run, at("10:00"))
 

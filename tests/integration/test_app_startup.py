@@ -18,7 +18,7 @@ from app.startup import CRASH_DETAILS_CHARS, Reporter, report_crash, run_bot, ru
 from app_samples import Connector, CycleRecorder, at, bot_state, criticals, events, lifecycle, routines, services
 from config.constants import DISCORD_ROUTES
 from cycle_samples import Notes
-from fills import catch_up
+from fills import CatchUpResult, catch_up
 from fills.handler import Alert
 import logger
 from monitoring import HealthReading
@@ -122,6 +122,7 @@ def test_startup_settles_orders_then_catches_up_fills(bot_conn):
     def catch_up(conn, broker, now, send, **kwargs):
         calls.append("catch_up")
         send(Alert("critical", "missed fill"))
+        return CatchUpResult()
 
     run = services(bot_conn, notes=notes, settle=lambda conn, broker, now, **kwargs: calls.append("settle") or [],
                    catch_up=catch_up)
@@ -138,7 +139,7 @@ def test_failed_startup_step_is_alerted_recorded_and_the_next_still_runs(bot_con
     def settle(conn, broker, now, **kwargs):
         raise RuntimeError("boom")
 
-    run = services(bot_conn, notes=notes, settle=settle, catch_up=lambda conn, broker, now, **kwargs: calls.append(1))
+    run = services(bot_conn, notes=notes, settle=settle, catch_up=lambda conn, broker, now, **kwargs: calls.append(1) or CatchUpResult())
 
     run_startup(bot_state(), run, at("09:00"))
 

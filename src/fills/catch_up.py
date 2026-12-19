@@ -38,6 +38,16 @@ class CatchUpResult:
         """
         return bool(self.fills or self.status_changes or self.retried or self.untracked)
 
+    @property
+    def summary(self) -> str:
+        """Describe the counts, for the log and the fill_catch_up bot_events row
+
+        Returns:
+            One line of the four counts, e.g. "1 missed fills, 2 status changes, 0 fills retried, 0 fills kept raw only"
+        """
+        return (f"{self.fills} missed fills, {self.status_changes} status changes, {self.retried} fills retried, "
+                f"{self.untracked} fills kept raw only")
+
 def catch_up_start(conn, now: datetime, margin_seconds: int = CATCH_UP_MARGIN_SECONDS) -> datetime:
     """Return the time the catch-up asks Alpaca for fills from
 
@@ -180,6 +190,5 @@ def catch_up(conn, broker, now: datetime, wait_seconds: int = UNKNOWN_ORDER_WAIT
         watch.recovered((kind, name), f"The catch-up no longer has trouble reading {kind} {name}: {ended}.", alert)
     result.complete_to = _complete_to(skipped, start, now)
     if result.found_anything:
-        trades_log.info(f"Catch-up: {result.fills} missed fills, {result.status_changes} status changes, "
-                        f"{result.retried} fills retried, {result.untracked} fills kept raw only")
+        trades_log.info(f"Catch-up: {result.summary}")
     return result

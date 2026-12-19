@@ -18,6 +18,7 @@ SETTINGS_PROBLEM = "settings_problem"
 DIGEST_SENT = "digest_sent"
 MODE_CHANGED = "mode_changed"
 SCREENED_EVENT = "watchlist_screened"
+FILL_CATCH_UP = "fill_catch_up"
 
 @dataclass(frozen=True)
 class LifecycleEvent:

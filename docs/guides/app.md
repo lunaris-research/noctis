@@ -225,6 +225,7 @@ The app writes only `bot_events` rows; everything else is saved by the modules i
 | `bot_crashed` | `report_crash`, when an error escapes a process's `main` after its environment was entered: "RuntimeError: boom" (the watchdog's too, once a day); `FillStream.run` when its listener stops |
 | `settings_problem`, `notifications_problem` | `start_process`, one per problem (a missing secret or a secret left in the settings file included); the watchdog saves its own as `settings_problem` when it first alerts them |
 | `startup_step_failed` | `run_startup` (settle or catch-up failed) |
+| `fill_catch_up` | `catch_up_fills` (at startup and before each audit) when the catch-up found anything: "1 missed fills, 2 status changes, 0 fills retried, 0 fills kept raw only"; the fill stream's catch-up writes the same row under its own process (`docs/guides/fill_stream.md`) |
 | `job_failed`, `job_recovered` | `run_job`, once per outage |
 | `digest_sent` | the digests and summaries jobs, before their messages go out: "trades 2026-11-25 10:00-11:00 ET: day", "summary_trades 2026-11-25: day" |
 | `mode_changed` | the modes job, with `strategy_id`: "momentum: shadow -> live" ("none -> shadow" the first time) |

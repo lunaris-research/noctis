@@ -25,7 +25,7 @@ from logger import db_log, health_log, routine_log
 from monitoring import (DIGEST_KINDS, SUMMARY_KINDS, asset_of, beat, digest_window, digests_sent, record_modes, rollup,
                         saved_modes, send_digests, send_summaries, summaries_sent, summary_due)
 from storage.connections import to_db_time
-from storage.events import insert_bot_event
+from storage.events import FILL_CATCH_UP, insert_bot_event
 from strategies import load_strategies, skip_alert
 from watchlist import Watchlist, build_watchlist, due_run, restore_watchlist, sync_tradable
 
@@ -381,14 +381,19 @@ def _audit_due(state: BotState, now: datetime) -> bool:
 def catch_up_fills(state: BotState, services: Services, now: datetime):
     """Catch up missed fills, sending each alert of what it found at once, so none is lost if it stops partway
 
+    One that found anything is saved as a fill_catch_up bot_events row; a row that can't be saved is only logged.
+
     Parameters:
         state (BotState): What the bot remembers
         services (Services): Clients and functions
         now (datetime): The time now, timezone-aware
     """
-    with_connection(services, lambda conn: services.catch_up(conn, services.broker, to_db_time(now),
-                                                             watch=state.catch_up_watch, alert=_critical(services),
-                                                             send=lambda found: services.notify(*found)))
+    result = with_connection(services, lambda conn: services.catch_up(conn, services.broker, to_db_time(now),
+                                                                      watch=state.catch_up_watch,
+                                                                      alert=_critical(services),
+                                                                      send=lambda found: services.notify(*found)))
+    if result.found_anything:
+        record_event(services, FILL_CATCH_UP, result.summary, process="bot")
 
 def _audit(state: BotState, services: Services, now: datetime) -> bool:
     """Settle stuck orders, catch up fills, then audit each day that needs it; a failure skips it, retried later"""
