@@ -29,8 +29,13 @@ def test_numbers_drop_trailing_zeros_and_keep_cents():
 def test_keys_name_an_activity_id_and_leave_out_a_missing_ticker():
     """Call an unreadable activity's ID an id, and name cash with no ticker"""
 
-    assert (key_line(("unreadable_activity", None, "a-1")), key_line(("cash", None, None))) == (
+    assert (key_line(("unreadable_activity", None, "a-1", None)), key_line(("cash", None, None, None))) == (
         "unreadable_activity id a-1", "cash")
+
+def test_open_position_key_names_its_position():
+    """Name the position of an open-position problem, so two on one ticker can be told apart"""
+
+    assert key_line(("eod_position_open", "AAPL", None, 12)) == "eod_position_open on AAPL position 12"
 
 def test_bad_open_time_is_flagged_not_raised():
     """Show an open-position problem without its numbers when its open time can't be read"""

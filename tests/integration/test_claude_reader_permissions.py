@@ -77,7 +77,7 @@ ALLOWED_COLUMNS = [("strategies", "strategy_id, strategy, time_frame, default_ho
                                  "missing_in_db, missing_at_alpaca, [status], notes, resolved_at, not_run_reason, "
                                  "catch_up_fills, audit_fills, price_mismatches, quantity_mismatches, "
                                  "share_mismatches"),
-                   ("audit_failures", "audit_failure_id, audit_id, kind, ticker, alpaca_fill_id"),
+                   ("audit_failures", "audit_failure_id, audit_id, kind, ticker, alpaca_fill_id, position_id"),
                    ("cash_adjustments", "cash_adjustment_id, effective_date, reason, note, created_at"),
                    ("health_status", "health_status_id, recorded_at, cpu_pct, memory_pct, disk_pct, cycle_seconds, "
                                      "tickers_checked, tickers_bad, api_calls, rate_limit_remaining, errors, "

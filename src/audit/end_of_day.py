@@ -174,7 +174,8 @@ def _open_position_failures(conn) -> list:
     """Return one failure per open position of a holding type closed at the end of the day"""
     return [Failure("eod_position_open", row["ticker"], None,
                     {"position_id": row["position_id"], "holding_type": row["holding_type"],
-                     "opened_at": f"{row['opened_at']:%Y-%m-%d %H:%M:%S}", "quantity": str(row["shares_held"])})
+                     "opened_at": f"{row['opened_at']:%Y-%m-%d %H:%M:%S}", "quantity": str(row["shares_held"])},
+                    row["position_id"])
             for row in get_positions_by_holding_type(conn, list(END_OF_DAY_CLOSE_MINUTES))]
 
 def _expected_cash(conn, alpaca_cash: Decimal) -> Decimal:
@@ -226,15 +227,11 @@ def _resolve_cleared(conn, current: dict) -> tuple:
         elif run["audit_id"] in current["carried_from"] or _rechecked(run, current, _now_checked_after(later)):
             gone.append((run, sorted(run["keys"] - current["keys"], key=str)))
     resolve_audits(conn, [run["audit_id"] for run in cleared] + [run["audit_id"] for run, _ in gone])
-    still_open = _open_position_tickers(conn) if gone else frozenset()
-    gone = [(run, [key for key in keys if not (key[0] in LATEST_CHECK_KINDS and key[1] in still_open)])
+    still_open = get_open_failure_keys(conn, current["audit_date"], any_day_kinds=LATEST_CHECK_KINDS,
+                                       latest_check_kinds=LATEST_CHECK_KINDS) if gone else set()
+    gone = [(run, [key for key in keys if not (key[0] in LATEST_CHECK_KINDS and key in still_open)])
             for run, keys in gone]
     return cleared, [(run, keys) for run, keys in gone if keys]
-
-def _open_position_tickers(conn) -> frozenset:
-    """Return the tickers whose open-position failure the newest check still holds"""
-    others = tuple(kind for kind in (*DAY_KINDS, *NOW_KINDS) if kind not in LATEST_CHECK_KINDS)
-    return get_open_failure_tickers(conn, exclude_kinds=others, latest_check_kinds=LATEST_CHECK_KINDS)
 
 def _carry_forward(conn, audit_date: date, complete: bool, checked: dict) -> tuple:
     """Return (now-check failures taken over from older open runs of its day, their audit_ids), so those can resolve"""
@@ -249,10 +246,10 @@ def _carry_forward(conn, audit_date: date, complete: bool, checked: dict) -> tup
         unchecked = {kind for kind in run["kinds"] & set(NOW_KINDS) if not checked[kind] and kind not in decided}
         if not run["kinds"] & set(DAY_KINDS) or not unchecked:
             continue
-        for kind, ticker, fill_id in sorted(run["keys"], key=str):
+        for key in sorted(run["keys"], key=str):
+            kind, ticker, fill_id, position_id = key
             if kind in unchecked:
-                carried.setdefault((kind, ticker, fill_id),
-                                   Failure(kind, ticker, fill_id, {"carried_from": run["audit_id"]}))
+                carried.setdefault(key, Failure(kind, ticker, fill_id, {"carried_from": run["audit_id"]}, position_id))
         sources.add(run["audit_id"])
     return list(carried.values()), sources
 
@@ -363,7 +360,7 @@ def run_audit(conn, broker, audit_date: date, now: datetime, calendar: dict, *, 
         saved = True
         known = get_open_failure_keys(conn, audit_date, any_day_kinds=ALERT_ONCE_KINDS,
                                       latest_check_kinds=LATEST_CHECK_KINDS)
-        alerted = {fill_id for kind, _, fill_id in known if kind == "missing_in_db"}
+        alerted = {fill_id for kind, _, fill_id, _ in known if kind == "missing_in_db"}
         recorded = _repair(conn, day_fills, moment, lambda alerts: _send_all(alerts, alert, notify), alerted)
         if recorded:
             alert(f"End-of-day audit of {audit_date} recorded {len(recorded)} fill(s) the fill stream missed "
@@ -420,7 +417,7 @@ def run_audit(conn, broker, audit_date: date, now: datetime, calendar: dict, *, 
         resolved, gone = _resolve_cleared(conn, {
             "audit_id": audit_id, "audit_date": audit_date, "share_mismatches": share_count,
             "alpaca_cash": alpaca_cash, "complete": complete, "carried_from": carried_from,
-            "keys": {(failure.kind, failure.ticker, failure.fill_id) for failure in failures}})
+            "keys": {failure.key for failure in failures}})
         conn.commit()
     except pyodbc.Error as error:
         return _database_failed(conn, audit_date, error, watch, alert)
@@ -438,7 +435,7 @@ def run_audit(conn, broker, audit_date: date, now: datetime, calendar: dict, *, 
     if watch.recovered(BATCH_STOPPING_CAUSES):
         alert("The end-of-day audit is running again.")
     to_audit = lambda message: notify("audit", message, None)
-    new = [f for f in failures if (f.kind, f.ticker, f.fill_id) not in known]
+    new = [f for f in failures if f.key not in known]
     if new:
         _post(alert, lambda: pointer(audit_date, new),
               f"Audit of {audit_date} failed: {len(new)} new problem(s); the message couldn't be built ({{error}}). "
@@ -463,7 +460,7 @@ def run_audit(conn, broker, audit_date: date, now: datetime, calendar: dict, *, 
 def open_blocked_tickers(conn) -> frozenset:
     """Return the tickers whose buys open audit failures block
 
-    An open-position failure blocks only until a later now check no longer finds that ticker's position open, even
+    An open-position failure blocks only until a later now check no longer finds that position open, even
     while its run stays open for another problem.
 
     Parameters:

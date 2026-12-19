@@ -34,6 +34,7 @@ BUILD_FILES = [SQL_DIR / "migrations" / "001_initial_schema.sql",
                SQL_DIR / "migrations" / "020_position_closing.sql",
                SQL_DIR / "migrations" / "021_fill_catch_up.sql",
                SQL_DIR / "migrations" / "022_bad_data_skip.sql",
+               SQL_DIR / "migrations" / "023_audit_failure_position.sql",
                SQL_DIR / "views.sql"]
 
 # Never read from .env: this database gets dropped on every run.

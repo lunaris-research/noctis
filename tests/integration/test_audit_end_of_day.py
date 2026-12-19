@@ -394,6 +394,25 @@ def test_day_position_still_open_the_next_day_is_not_alerted_again(conn, strateg
     assert len(alerts.sent) == 1
     assert sum("problems:" in message and "eod_position_open" in message for message in notes.of("audit")) == 1
 
+def hold_second_position(conn, strategy_id):
+    """Fill a second bracket buy of AAPL on NEXT_DAY through the stream, never sold, and return the fill"""
+    add_bracket(conn, strategy_id, number=2)
+    again = fill("alpaca-buy-2", 10, Decimal("5.00"), "exec-buy-2", at="2026-11-03T15:00:00Z")
+    stream(conn, again)
+    return again
+
+def test_second_day_position_on_a_ticker_with_an_open_failure_is_alerted(conn, strategy_id, alerts, notes):
+    """Alert a second open day position on a ticker whose first one is already an open failure"""
+    _, broker = hold_overnight(conn, strategy_id)
+    audit(conn, broker, alerts, notes)
+    again = hold_second_position(conn, strategy_id)
+
+    audit(conn, FakeAuditBroker([fill_activity(again)], positions={"AAPL": 20}), alerts, notes, audit_date=NEXT_DAY,
+          now=NEXT_CLOSE)
+
+    assert alerts.sent[-1] == ("Audit of 2026-11-03 failed: 1 problem(s), buys of AAPL blocked. Details in the audit "
+                               "channel.")
+
 def sell_next_morning(conn, strategy_id):
     """Sell the held AAPL position through the stream on NEXT_DAY's morning and return the fill"""
     add_sell(conn, strategy_id, positions(conn)[0].position_id)
@@ -413,6 +432,20 @@ def test_closed_day_position_clears_the_failure_at_the_next_now_check(conn, stra
     assert open_blocked_tickers(conn) == frozenset()
     assert notes.of("audit")[-1] == "Audit failure of 2026-11-02 resolved (eod_position_open)."
     assert len(alerts.sent) == 1
+
+def test_closing_one_of_two_day_positions_resolves_it_and_keeps_the_ticker_blocked(conn, strategy_id, alerts, notes):
+    """Post the closed position resolved while the ticker's other open day position keeps its buys blocked"""
+    _, broker = hold_overnight(conn, strategy_id)
+    audit(conn, broker, alerts, notes)
+    sell = sell_next_morning(conn, strategy_id)
+    again = hold_second_position(conn, strategy_id)
+
+    audit(conn, FakeAuditBroker([fill_activity(sell), fill_activity(again)], positions={"AAPL": 10}), alerts, notes,
+          audit_date=NEXT_DAY, now=NEXT_CLOSE)
+
+    first = positions(conn)[0].position_id
+    assert f"Audit problems of 2026-11-02 resolved: eod_position_open on AAPL position {first}." in notes.of("audit")
+    assert open_blocked_tickers(conn) == frozenset({"AAPL"})
 
 def test_closed_day_position_lifts_its_block_while_another_problem_keeps_the_day_open(conn, strategy_id, alerts,
                                                                                        notes):
@@ -466,6 +499,18 @@ def test_re_audit_of_the_day_without_the_now_checks_carries_the_day_position_fai
             "eod_position_open on AAPL (shares, cash and positions not checked). Buys of AAPL blocked; sells still go "
             "out.") in notes.of("audit")
     assert second.notes.endswith("; 1 unchecked share, cash or open-position problems carried from earlier runs")
+    assert open_blocked_tickers(conn) == frozenset({"AAPL"})
+
+def test_carried_day_position_failure_isnt_resolved_while_its_position_stays_open(conn, strategy_id, alerts, notes):
+    """Keep a carried open-position failure's position, so a later check still finding it open doesn't resolve it"""
+    buy, _ = hold_overnight(conn, strategy_id)
+    audit(conn, FakeAuditBroker([fill_activity(buy, price="5.01")], positions={"AAPL": 10}), alerts, notes)
+    audit(conn, FakeAuditBroker([fill_activity(buy)]), alerts, notes, check_now=False)
+
+    audit(conn, FakeAuditBroker(positions={"AAPL": 10}), alerts, notes, audit_date=NEXT_DAY, now=NEXT_CLOSE)
+
+    assert [message for message in notes.of("audit") if "resolved" in message] == [
+        "Audit problems of 2026-11-02 resolved: price_mismatch on AAPL fill exec-buy."]
     assert open_blocked_tickers(conn) == frozenset({"AAPL"})
 
 def test_past_day_without_the_now_checks_leaves_shares_and_cash_empty(conn, alerts, notes):
