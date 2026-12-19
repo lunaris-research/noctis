@@ -9,6 +9,7 @@ import time
 
 #Local Imports
 import credentials
+import logger
 from app.environment import Environment, enter_environment
 from app.settings_check import AppSettings
 from app.startup import Reporter, read_git_commit, start_process, stop_process
@@ -149,7 +150,7 @@ def boot(process: str, argv: list, *, stop=None, extra_problems=(), enter=enter_
     An identity problem refuses to start.
 
     The problems handed to start_process are the caller's (e.g. a strategy class that couldn't be built), then the
-    settings file's, then one per missing secret.
+    settings file's, the log folder's, then one per missing secret.
 
     Parameters:
         process (str): One of PROCESSES
@@ -166,7 +167,7 @@ def boot(process: str, argv: list, *, stop=None, extra_problems=(), enter=enter_
     """
     env = enter(process, argv)
     git_commit = commit()
-    problems = [*extra_problems, *env.problems, *missing_secret_problems(process, env)]
+    problems = [*extra_problems, *env.problems, *logger.LOG_DIR_PROBLEMS, *missing_secret_problems(process, env)]
     settings, health_reader = start(process, env, token=credentials.get("DISCORD_BOT_TOKEN"), git_commit=git_commit,
                                     extra_problems=problems)
     keys = wait_for_secrets(credentials.alpaca_key_names(env.trading_mode), process=process,

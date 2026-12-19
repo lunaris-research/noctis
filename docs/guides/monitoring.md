@@ -231,7 +231,7 @@ python src/watchdog.py --env dev
 | no heartbeat at all | `Noctis fill_stream heartbeat is stale: none saved yet. Is it stopped or stuck?` |
 | it's fresh again | `Noctis bot heartbeat is fresh again: last one at 10:44 ET.` |
 | the database can't be read | `The watchdog can't read the database (...); it can't tell whether Noctis is running.` (process alerts stay as they are meanwhile) |
-| its own settings or Discord routes are bad | `The watchdog's settings have problems; it runs with safe values:` + the list (also saved as `settings_problem` rows under process `watchdog` when first alerted) |
+| its own settings, its log folder (`NOCTIS_LOG_DIR`) or Discord routes are bad | `The watchdog's settings have problems; it runs with safe values:` + the list (also saved as `settings_problem` rows under process `watchdog` when first alerted) |
 | it ran again after a crash | `The watchdog runs again.` |
 
 **Why the window doesn't need the market calendar:** the heartbeat runs 24/7, so on a holiday the bot still beats and nothing is stale.
@@ -412,6 +412,7 @@ Each reading is tried on its own. A failure doesn't stop the others:
 - **The failed-save alert list starts empty after a restart**, like `failed_writes` itself: a save still failing is alerted again.
 - **A cycle longer than `CYCLE_SECONDS`** skips ticks (the overrun guard), so the bot beats less often; a tick over `WATCHDOG_STALE_MINUTES` looks stale to the watchdog, which is why its alert asks "stopped or stuck?".
 - **Every alert depends on one credential, the bot token.** The webhook is retired, and the watchdog posts with the same token. If Discord resets the token (it does when it finds one leaked), every post gets 401: an outage, so critical alerts are saved and retried with the same token, and nothing reaches Discord, watchdog included. The only trace is `health.log` ("Discord posting failed (status 401 ...)"). Fix: put the new token in the keyring (`scripts/tools/set_secrets.py`) and restart each process; the saved criticals then go out. A second channel that doesn't use the token is the owner's call.
+- **The watchdog's memory moves with `NOCTIS_LOG_DIR`.** `watchdog.log` sits in the log folder, so on the day a bad `NOCTIS_LOG_DIR` is fixed the watchdog starts from a fresh file: "The watchdog's settings are good again." isn't sent, and an alert still open that day can be sent once more.
 - **The laptop watchdog sleeps with the laptop.** If the laptop is off or asleep, nothing watches; the VM's own watchdog covers this there.
 - **Restart rows saved before migration 017 are ignored**: they have no `process`, so the first restart after 017 reads as a first start.
 - **A digest or summary is never posted twice, but a crash between its saved row and its post loses that one post** (the row says it was sent).

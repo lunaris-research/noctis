@@ -216,6 +216,17 @@ The app-wide settings, each checked at startup with a fallback (section 3a), are
 
 The full list with each fallback is the table in section 3a; the screener's settings are in `docs/guides/watchlist.md`.
 
+**Where the log files go: `NOCTIS_LOG_DIR`.** The logger opens its files when it's first imported, before any settings file is read, so the folder comes from an environment variable, like `NOCTIS_ENV`, never from a settings file:
+
+| `NOCTIS_LOG_DIR` | Logs go to |
+|---|---|
+| Not set, or blank | `logs/` in the repo folder |
+| A relative path, e.g. `var/logs` | That folder under the repo folder, wherever the process was started from |
+| An absolute path | That folder |
+| A folder that can't be created or written, or that takes no new files | `logs/`, with a warning in the console and `errors.log`; the bot and fill stream list it in their startup alert, the watchdog in its settings alert. The warning names only the variable and the error type, never the path |
+
+Every process on a machine (bot, fill stream, watchdog, scheduler) should see the same value: `watchdog.log` and the failed-message logs are read back by later runs. Every log file hides masked values, wherever the folder is. The tests set it to `noctis_test_logs` in the system's temporary folder before anything is imported (`tests/__init__.py`), so a test run never writes into `logs/`.
+
 ---
 
 ## 5. What it saves
