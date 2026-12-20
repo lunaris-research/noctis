@@ -1,6 +1,6 @@
 """
 watchdog.py
-The laptop watchdog: alerts critical once when a process's heartbeat is stale, and once when it's fresh again
+The watchdog (laptop and VM): alerts critical once when a process's heartbeat is stale, and once when it's fresh again
 """
 
 #Standard Library

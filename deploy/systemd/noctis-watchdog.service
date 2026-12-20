@@ -1,0 +1,16 @@
+[Unit]
+Description=Noctis watchdog (one heartbeat check)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=noctis
+Group=noctis
+WorkingDirectory=/opt/noctis/app
+Environment=NOCTIS_ENV=prod NOCTIS_LOG_DIR=/var/log/noctis
+ExecStart=/opt/noctis/app/venv/bin/python src/watchdog.py
+TimeoutStartSec=300
+NoNewPrivileges=yes
+ProtectSystem=full
+PrivateTmp=yes

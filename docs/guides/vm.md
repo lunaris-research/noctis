@@ -1,6 +1,6 @@
 # Setting Up the Production VM on Azure
 
-A step-by-step guide to building Noctis's production home on Azure: one resource group holding an Ubuntu virtual machine (the bot, the fill stream and the watchdog), an Azure SQL database (the real records) and a Key Vault (the secrets). It ends with the code installed on the VM and its unit tests passing there. Running the bot as a service comes later, with the deploy.
+A step-by-step guide to building Noctis's production home on Azure: one resource group holding an Ubuntu virtual machine (the bot, the fill stream and the watchdog), an Azure SQL database (the real records) and a Key Vault (the secrets). It ends with the code installed on the VM and its unit tests passing there; section 9 turns the bot, the fill stream and the watchdog into services at the first deploy.
 
 This is a setup guide, not a module guide: it follows the order you click and type in, not the eight sections of `docs/guide_style.md`. Values in `<angle brackets>` are yours to choose; keep them out of the repo.
 
@@ -33,6 +33,9 @@ This is a setup guide, not a module guide: it follows the order you click and ty
 | `src/credentials/stores.py` | `KeyVaultStore`: how prod reads its secrets |
 | `scripts/tools/predeploy_check.py` | The read-only check that prod is ready |
 | `docs/guides/credentials.md` | Secrets and settings files in detail |
+| `deploy/systemd/` | The services: `noctis-bot`, `noctis-fill-stream`, and `noctis-watchdog` with its timer |
+| `deploy/apt/` | System updates at night: the upgrade timer's time and the reboot time |
+| `tests/unit/test_deploy_files.py` | Checks those files match the code (entry points, exit code 78, stop wait, update times) |
 
 ---
 
@@ -342,15 +345,65 @@ No secrets go in this file: a secret left in it is ignored and reported. `NOCTIS
 
 ---
 
-## 9. What comes later
+## 9. The services (at the first deploy)
 
-- **Services:** the bot, the fill stream and the watchdog as systemd services, and system updates moved to the night (07:00 UTC, reboot if needed at 07:30), all installed at the first deploy.
-- **The first deploy:** a release tag checked out on the VM, `predeploy_check.py --env prod` again, then the services started.
+Do this once the release is checked out and `predeploy_check.py --env prod` passes (8f). Until then nothing runs on its own.
+
+**What each file does**
+
+| File | What it does |
+|---|---|
+| `noctis-bot.service`, `noctis-fill-stream.service` | Start at boot as `noctis`, with `NOCTIS_ENV=prod` and logs in `/var/log/noctis`. A crash restarts after 30 seconds, and each crash in a row waits longer, up to 10 minutes, so a crash loop can't flood Discord; it never gives up, since the bot may hold positions. A refusal (exit 78: a bad settings file) isn't restarted, since it would only refuse again. A stop sends SIGTERM, which the process treats like Ctrl+C: it finishes the tick it's in, and systemd waits up to 10 minutes before killing it. A tick has no time limit (cancels, slow Alpaca answers, a screen, the audit), so the wait is long; a normal stop ends as soon as the tick does |
+| `noctis-watchdog.service` + `.timer` | Run one heartbeat check every 5 minutes on weekdays; the watchdog's own window (`WATCHDOG_START`-`WATCHDOG_END` New York time) decides when it looks. Runs missed while the VM was off aren't caught up |
+| `apt-daily-upgrade.timer.d/override.conf` | Install updates at 08:00 UTC (3 or 4 AM New York), with no random delay. An update missed while the VM was off waits for the next 08:00 instead of running at boot, which could be during the trading day |
+| `52noctis-reboot` | When an update needs a reboot, reboot at 08:30 UTC only. Both times stay before the premarket job and 30 minutes or more from the nightly health rollup (02:00 New York); a unit test checks this in winter and summer time |
+
+**Install them**
+
+```
+cd /opt/noctis/app
+timedatectl
+sudo cp deploy/systemd/noctis-bot.service deploy/systemd/noctis-fill-stream.service deploy/systemd/noctis-watchdog.service deploy/systemd/noctis-watchdog.timer /etc/systemd/system/
+sudo install -d /etc/systemd/system/apt-daily-upgrade.timer.d
+sudo cp deploy/apt/apt-daily-upgrade.timer.d/override.conf /etc/systemd/system/apt-daily-upgrade.timer.d/
+sudo cp deploy/apt/52noctis-reboot /etc/apt/apt.conf.d/
+sudo systemctl daemon-reload
+sudo systemctl enable --now noctis-bot noctis-fill-stream noctis-watchdog.timer
+```
+
+`timedatectl` must show `Time zone: Etc/UTC` (Azure's default): the reboot time is read in the VM's own time zone.
+
+**Check them**
+
+1. `systemctl status noctis-bot noctis-fill-stream`: both `active (running)`. The startup message arrives in Discord.
+2. `systemctl list-timers`: `noctis-watchdog.timer` within 5 minutes (on a weekday) and `apt-daily-upgrade.timer` at 08:00 UTC.
+3. **A clean stop** (outside market hours): `sudo systemctl stop noctis-bot`, then `sudo tail /var/log/noctis/health.log` shows `Stop requested (SIGTERM); finishing the current step first`, and the stop is saved. `sudo systemctl start noctis-bot` again.
+4. **A refusal isn't restarted:** set `TRADING_MODE=wrong` in `.env`, `sudo systemctl restart noctis-bot`, and `systemctl status noctis-bot` shows `failed` with `status=78`, not restarting. Put `TRADING_MODE` back and start it.
+
+**Later changes**
+
+- **Stop, restart and deploy outside market hours.** If a stop does run long and `journalctl -u noctis-bot -n 20` shows `State 'stop-sigterm' timed out. Killing`, the bot was killed mid-tick: start it again right away, so its startup steps finish any close it had begun (a position's stop and target may already be cancelled).
+- **New code:** check out the new tag, then `sudo systemctl restart noctis-bot noctis-fill-stream`.
+- **A changed unit file:** copy it again, `sudo systemctl daemon-reload`, then restart that service.
+- **Output from before logging starts** (an import error): `journalctl -u noctis-bot -n 50`.
+- **Logs:** `/var/log/noctis` belongs to `noctis`, so read it with `sudo` (`sudo tail -n 50 /var/log/noctis/errors.log`).
+
+**Known limits**
+
+- **A failed watchdog run alerts nobody** when it fails before it can post (for example Discord or Key Vault unreachable). `systemctl list-timers` and `systemctl status noctis-watchdog` show it.
+- **A bot killed from outside** (out of memory, `kill -9`) can't send its crash alert. It restarts within 30 seconds, and only its startup message ("restart: ...") shows it happened.
+- **Growing restart delays need systemd 254 or later** (`RestartSteps`, `RestartMaxDelaySec`; Ubuntu 24.04 and later have it). An older systemd ignores them with a warning and restarts every 30 seconds.
+
+---
+
+## 10. What comes later
+
+- **The first deploy:** a release tag checked out on the VM, `predeploy_check.py --env prod` again, then the services (section 9).
 - **The old VM:** removed, with its website, ports and logins, after the first deploy.
 
 ---
 
-## 10. When things go wrong
+## 11. When things go wrong
 
 | Problem | What to check |
 |---|---|
@@ -360,4 +413,6 @@ No secrets go in this file: a secret left in it is ignored and reported. `NOCTIS
 | The check says a secret isn't in Key Vault | Its vault name (dashes, 6c); the VM's "Key Vault Secrets User" role (6b); the vault's network list includes the VM's IP (6a); `KEY_VAULT_URL` in `.env` |
 | The check says `KEY_VAULT_URL ... isn't a Key Vault address` | It must be exactly `https://<vault>.vault.azure.net/` |
 | `Can't open lib 'ODBC Driver 18 for SQL Server'` | 8b didn't finish; `odbcinst -q -d` must list it |
+| A service shows `failed` with `status=78` | An identity refusal: `journalctl -u noctis-bot -n 20` and `sudo tail /var/log/noctis/health.log` say which setting; fix `.env`, then start it |
+| A service keeps restarting | It crashes after starting, each restart a little later: `sudo tail -n 50 /var/log/noctis/errors.log`, and the crash alerts in Discord |
 | The budget alert fires early | Cost analysis by resource: often Defender or a bigger disk switched on by default |

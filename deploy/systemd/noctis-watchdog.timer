@@ -1,0 +1,10 @@
+[Unit]
+Description=Run the Noctis watchdog every 5 minutes on weekdays
+
+[Timer]
+OnCalendar=Mon..Fri *-*-* *:00/5:00 UTC
+Unit=noctis-watchdog.service
+Persistent=false
+
+[Install]
+WantedBy=timers.target

@@ -156,12 +156,12 @@ def test_refused_bot_exits_78_without_a_crash_report(monkeypatch):
     assert (stopped.value.code, crashes) == (78, [])
 
 def test_fill_stream_runs_for_the_booted_account():
-    """Boot with no stop flag, then build the broker and the stream with the booted keys and account"""
+    """Boot with the installed stop flag, then build the broker and the stream with the booted keys and account"""
     boot, build_trading = Boot(), Recorder("trading client")
 
-    run_stream(boot, build_trading)
+    flags = run_stream(boot, build_trading)
 
-    assert boot.calls == [("fill_stream", ["--env", "dev"], {})]
+    assert boot.calls == [("fill_stream", ["--env", "dev"], {"stop": flags[0]})]
     assert build_trading.calls == [((), {"api_key": "fake-key", "secret_key": "fake-secret", "paper": True,
                                          "max_calls": 40})]
     assert (Stream.last.built, Stream.last.ran) == (("trading client", "fake-key", "fake-secret", True, "fill_stream"),
@@ -182,6 +182,15 @@ def test_live_fill_stream_uses_the_live_account():
     run_stream(Boot(env=PROD_LIVE), build_trading)
 
     assert build_trading.calls[0][1]["paper"] is False and Stream.last.built[3] is False
+
+def test_fill_stream_stopped_during_boot_builds_nothing():
+    """Build no client and run no stream when a stop comes during boot's wait for the keys (boot saves the stop)"""
+    build_trading, stops = Recorder("trading client"), []
+    Stream.last = None
+
+    run_stream(Boot(stopped=True), build_trading, stops)
+
+    assert (build_trading.calls, Stream.last, stops) == ([], None, [])
 
 def test_fill_stream_stops_cleanly_on_a_stop_signal_and_records_why():
     """Install the stop handlers on the flag the stream checks, and record the clean stop with its reason"""
@@ -207,6 +216,7 @@ def test_refused_fill_stream_exits_78_without_a_crash_report(monkeypatch):
     """Let the fill stream's refusal exit 78 through main() untouched"""
     crashes = []
     monkeypatch.setattr(fill_stream, "report_crash", lambda process, error: crashes.append(error))
+    monkeypatch.setattr(fill_stream, "_run", partial(fill_stream._run, install=lambda flag: None))
 
     with pytest.raises(SystemExit) as stopped:
         fill_stream.main(["--env", "staging"])
