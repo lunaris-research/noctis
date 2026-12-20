@@ -155,7 +155,7 @@ def boot(process: str, argv: list, *, stop=None, extra_problems=(), enter=enter_
     Parameters:
         process (str): One of PROCESSES
         argv (list): The command-line arguments after the program name
-        stop (StopFlag | None): The bot's stop flag, checked while waiting; None (the fill stream) waits until found
+        stop (StopFlag | None): The process's stop flag, checked while waiting; None waits until found
         extra_problems (iterable): The caller's problems found before this
         enter (callable): Enters the environment, like enter_environment
         start (callable): Records the start, like start_process

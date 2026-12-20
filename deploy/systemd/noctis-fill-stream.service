@@ -1,0 +1,24 @@
+[Unit]
+Description=Noctis fill stream
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=noctis
+Group=noctis
+WorkingDirectory=/opt/noctis/app
+Environment=NOCTIS_ENV=prod NOCTIS_LOG_DIR=/var/log/noctis
+ExecStart=/opt/noctis/app/venv/bin/python src/fill_stream.py
+Restart=on-failure
+RestartSec=30
+RestartSteps=5
+RestartMaxDelaySec=600
+RestartPreventExitStatus=78
+KillSignal=SIGTERM
+TimeoutStopSec=600
+NoNewPrivileges=yes
+ProtectSystem=full
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

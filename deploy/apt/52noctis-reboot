@@ -1,0 +1,4 @@
+// Reboot after an update only at night, never during the trading day (the VM's clock is UTC)
+Unattended-Upgrade::Automatic-Reboot "true";
+Unattended-Upgrade::Automatic-Reboot-WithUsers "true";
+Unattended-Upgrade::Automatic-Reboot-Time "08:30";

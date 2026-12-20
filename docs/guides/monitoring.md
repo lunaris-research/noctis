@@ -25,7 +25,7 @@ A guide to the `monitoring` package: what one heartbeat reads about the machine,
 | `app/jobs.py` | The bot's `HEARTBEAT` job (every tick) and `ROLLUP` job (nightly), and the failed-save and database-full alerts. |
 | `app/stream_upkeep.py` | `StreamUpkeep`: the fill stream's heartbeat, resends and daily report, run after each catch-up. |
 | `app/startup.py` | Saves the restart reason and sends the startup line; `report_crash` saves a `bot_crashed` row. |
-| `watchdog.py` | The laptop watchdog (section 3h). |
+| `watchdog.py` | The watchdog, on the laptop and on the VM (section 3h). |
 | `alpaca_client.py` | `api_usage(client)`: each client's Alpaca calls (from its rate limiter, `docs/guides/execution.md`). |
 | `storage/health.py` | `database_size`, `insert_health_status`, `last_heartbeats`, `rollup_hours`, `delete_rolled_up`. |
 | `storage/events.py` | `last_lifecycle_events`: a process's newest start, stop and crash rows; `last_digests` and `last_modes` for sections 3i-3k. |
@@ -213,9 +213,9 @@ A **crash** or **unknown** restart also goes to `health` (worth a look today): `
 
 ---
 
-## 3h. The laptop watchdog
+## 3h. The watchdog
 
-A process can't report its own crash, so a separate short program checks the heartbeats from outside. On the laptop, Windows **Task Scheduler** (the Windows version of cron) starts it every 5 minutes on weekdays; each run takes about a second and exits. On the VM, a systemd timer or an Azure alert takes over.
+A process can't report its own crash, so a separate short program checks the heartbeats from outside. On the laptop, Windows **Task Scheduler** (the Windows version of cron) starts it every 5 minutes on weekdays; each run takes about a second and exits. On the VM, a systemd timer does the same (`deploy/systemd/noctis-watchdog.timer`, set up in `docs/guides/vm.md` section 9), and an Azure alert from outside covers the VM itself being down.
 
 ```
 python src/watchdog.py --env dev
@@ -413,7 +413,7 @@ Each reading is tried on its own. A failure doesn't stop the others:
 - **A cycle longer than `CYCLE_SECONDS`** skips ticks (the overrun guard), so the bot beats less often; a tick over `WATCHDOG_STALE_MINUTES` looks stale to the watchdog, which is why its alert asks "stopped or stuck?".
 - **Every alert depends on one credential, the bot token.** The webhook is retired, and the watchdog posts with the same token. If Discord resets the token (it does when it finds one leaked), every post gets 401: an outage, so critical alerts are saved and retried with the same token, and nothing reaches Discord, watchdog included. The only trace is `health.log` ("Discord posting failed (status 401 ...)"). Fix: put the new token in the keyring (`scripts/tools/set_secrets.py`) and restart each process; the saved criticals then go out. A second channel that doesn't use the token is the owner's call.
 - **The watchdog's memory moves with `NOCTIS_LOG_DIR`.** `watchdog.log` sits in the log folder, so on the day a bad `NOCTIS_LOG_DIR` is fixed the watchdog starts from a fresh file: "The watchdog's settings are good again." isn't sent, and an alert still open that day can be sent once more.
-- **The laptop watchdog sleeps with the laptop.** If the laptop is off or asleep, nothing watches; the VM's own watchdog covers this there.
+- **The laptop watchdog sleeps with the laptop.** If the laptop is off or asleep, nothing watches; the VM's own watchdog timer covers prod. On the VM, the watchdog can't report the VM itself being down; the Azure availability alert does (`docs/guides/vm.md` section 7).
 - **Restart rows saved before migration 017 are ignored**: they have no `process`, so the first restart after 017 reads as a first start.
 - **A digest or summary is never posted twice, but a crash between its saved row and its post loses that one post** (the row says it was sent).
 - **A summary missed all evening isn't sent the next day**, and a quiet digest window isn't remembered across a restart (it becomes part of the next window, with the same counts).

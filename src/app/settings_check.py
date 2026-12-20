@@ -87,7 +87,7 @@ class AppSettings:
 
 @dataclass(frozen=True)
 class WatchdogSettings:
-    """The laptop watchdog's settings after its check: its weekday New York window and its heartbeat age limit"""
+    """The watchdog's settings after its check: its weekday New York window and its heartbeat age limit"""
     start: time
     end: time
     stale_minutes: int

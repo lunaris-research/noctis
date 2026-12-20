@@ -129,7 +129,7 @@ A refusal:
 
 - writes **nothing** to the database (nothing has connected yet),
 - logs one critical line and posts one critical alert through the bot. When the refusal came before the environment's own store was set (a missing file, a bad `TRADING_MODE` or `SECRETS_SOURCE`), `enter_environment` first points credentials at that environment's store in `REFUSAL_SECRETS_SOURCES` (the keyring for dev and test, Key Vault for prod). Then it sets up notifications for that environment's channels with `DISCORD_BOT_TOKEN` from the store (`save_failed=False`), so the alert goes to its critical channel: `dev-critical` for dev and test; for prod, the trading mode its settings file named (`IdentityError.trading_mode`), or `live-critical` when it named none that could be read (`refusal_channel`). An unknown environment name, or a token that can't be read, means the refusal is only logged. An alert that can't be posted (Discord down) isn't saved; one error line says the log is its only record. A refused process isn't restarted, so a silent refusal would go unnoticed.
-- exits with **code 78**. The VM's systemd unit will list 78 in `RestartPreventExitStatus`, so a refused bot isn't restarted in a loop.
+- exits with **code 78**. The VM's systemd units list 78 in `RestartPreventExitStatus`, so a refused bot isn't restarted in a loop (`deploy/systemd/`, checked by `tests/unit/test_deploy_files.py`).
 
 **Identity comes from the settings file only.** `TRADING_MODE`, `SECRETS_SOURCE`, `KEY_VAULT_URL` and the `DB_*` settings are dropped from the environment variables before the file loads, so a stale `TRADING_MODE=live` or `DB_SERVER` in the shell (or a systemd `Environment=` line) can never pick the account or the database. The file is read with `${NAME}` left as plain text (`interpolate=False`), so a line like `DB_SERVER=${DB_SERVER}` can't pull the shell's value back in either.
 
@@ -230,9 +230,8 @@ Nothing in the database. The secrets live only in the store. At startup `start_p
 - **The database password is still a password**, kept in Key Vault. Logging in to Azure SQL as the VM's managed identity (no password at all) is a later ticket.
 - **A rotated secret needs a restart** (found values are cached).
 - **The bot token is read once at startup**: set it later and only a restart picks it up (the startup problem says so).
-- **The fill stream waits for its Alpaca keys without a stop flag**: Ctrl+C ends it at once (nothing is running yet).
 - **While the bot waits for its Alpaca keys nothing runs, exits included**; Alpaca's stop and target orders still protect open positions.
-- **Each process picks its environment on its own**: the VM's two systemd units must both pass `--env prod` (nothing checks that the bot and the fill stream match).
+- **Each process picks its environment on its own**: the VM's two systemd units both set `NOCTIS_ENV=prod` (`tests/unit/test_deploy_files.py` checks the files; nothing checks the running processes match).
 - **The keyring block is a speed bump**: a command that imports `credentials` without saying "keyring" isn't blocked.
 
 ---
