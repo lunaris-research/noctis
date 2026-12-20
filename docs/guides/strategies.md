@@ -315,7 +315,12 @@ Startup finds a broken strategy only after it's deployed. This script finds it b
 | `python scripts/tools/predeploy_check.py --env dev` | On your computer, before deploying |
 | `python scripts/tools/predeploy_check.py --env prod` | On the server, before the bot starts (the prod password is only there) |
 
-It checks the app settings first (`check_app_settings`), because the market data plan decides which time frames are allowed, then that every secret the bot and the fill stream need is set (never showing one), then every strategy. It also compares the database with the SQL files: a table or column of `sql/schema.sql`, a view of `sql/views.sql` or a skip reason that's missing (or that the bot isn't allowed to see) means a file wasn't run, and exits 1. It doesn't see a missing constraint or an old version of a view. If the comparison itself fails, one line says so and the script exits 3:
+It checks the app settings first (`check_app_settings`), because the market data plan decides which time frames are allowed, then that every secret the bot and the fill stream need is set (never showing one), then every strategy. It also compares the database with the SQL files: a table or column of `sql/schema.sql`, a view of `sql/views.sql` or a skip reason that's missing (or that the bot isn't allowed to see) means a file wasn't run, and exits 1. It doesn't see a missing constraint or an old version of a view. If the comparison itself fails, one line says so and the script exits 3.
+
+Last come the connections, read-only, so no order is placed and no message is posted:
+
+- **Alpaca:** the trading client asks for the account. That proves the keys match `TRADING_MODE`, since paper keys are refused on live. It also checks that the account is active and nothing is blocked. Then the bot's own data code (`data.get_calendar`, `get_candles`, `get_latest_trades`) asks for one candle of the market ticker at the plan's smallest time frame and for its latest trade. That proves the subscription serves `MARKET_DATA_PLAN`: on the `live` plan without paid SIP data, Alpaca refuses the candles. Both clients are built through `alpaca_client` with the bot's share of the trading-call limit and the plan's data limit. The calendar is fetched the way the bot fetches it (`calendar_range`), so it always holds the trading days one candle needs. When the keys are refused, the data isn't asked for. An answer that can't be read is "not checked", and an Alpaca check that breaks becomes one `MISSING` line, so Discord's lines and any earlier problem still count.
+- **Discord:** `notifications.check_connection` asks Discord for the bot itself, which proves the token. Then it reads each channel set in `DISCORD_ROUTES` for the environment. A channel several routes share is asked once. An unset channel is skipped, except `critical`: without it, critical alerts would be saved but never sent. The routes and the `critical` channel are checked even when the token is missing or refused. Whether the bot may post isn't checked. `scripts/tools/discord_check.py` posts a test message to every channel, and the "Noctis bot started" message proves it at each start.
 
 ```
 Pre-deploy check: dev (paper)
@@ -328,17 +333,28 @@ OK       rsi_reversal  15Min  live
 OK       ema_cross  15Min  new: will be registered in shadow mode
 PROBLEM  gap_fill  15Min  shadow: TIME_FRAME is '15Min' in the class but '30Min' in the strategies table
 
+Connections
+OK       Alpaca paper keys: account active, trading allowed
+OK       Alpaca data (delayed plan): SPY 15Min candles on sip, 1 candle
+OK       Alpaca data (delayed plan): SPY latest trade on iex, found
+OK       Discord token (dev): accepted
+OK       Discord critical: channel 111111111111111111 visible
+PROBLEM  Discord health: channel 222222222222222222 refused (404): wrong channel ID
+SKIP     Discord trades/swing: no channel set up yet
+
 Result: fix the problems above before deploying
 ```
+
+No candle or trade yet (a weekend or a holiday) isn't a problem; only a refusal is.
 
 | Exit code | Meaning |
 |---|---|
 | `0` | Everything was checked and passed |
-| `1` | A bad setting, a missing secret, a strategy startup would skip, a missing table, column, view or skip reason, or a database that refuses a read (a missing grant or table: no strategy would load) |
-| `3` | No problem found, but not everything could be checked: the database didn't answer (the settings and classes still are; a class that passes shows `CLASS OK`), its tables couldn't be compared with the SQL files, `strategies.ALL` is empty, or the check itself broke (`logs/health.log` has the details) |
+| `1` | A bad setting, a missing secret, a strategy startup would skip, a missing table, column, view or skip reason, a database that refuses a read (a missing grant or table: no strategy would load), Alpaca refusing the keys or the data plan, an account that isn't active or is blocked, Discord refusing the token or a channel, or no critical channel |
+| `3` | No problem found, but not everything could be checked: the database didn't answer (the settings and classes still are; a class that passes shows `CLASS OK`), its tables couldn't be compared with the SQL files, `strategies.ALL` is empty, Alpaca or Discord didn't answer (a timeout, a server error or a rate limit) or sent an answer that couldn't be read, the Alpaca check itself broke, or the check itself broke (`logs/health.log` has the details) |
 | `78` | The environment didn't load, so nothing was checked |
 
-It never prints a budget. It doesn't check the Alpaca or Discord connection yet.
+It never prints a budget, money, the account number or a secret. It doesn't check the FMP key: a wrong key shows at the first screen, which is alerted and retried. An options data check comes with options.
 
 ---
 
@@ -437,4 +453,4 @@ Each signal is saved by the engine (`docs/guides/engine.md`) with the strategy's
 - `pytest tests/unit/test_strategy_base.py tests/unit/test_strategy_signals.py tests/unit/test_indicators.py`: `check_settings`, `Signal`'s checks, `candles_needed`.
 - `pytest tests/unit/test_momentum.py tests/unit/test_patterns.py`: when momentum buys and sells, its stop and target, and the patterns behind it.
 - `pytest tests/integration/test_strategy_registry.py tests/integration/test_strategy_storage.py` (SQL Express): registering, matching and skipping at startup.
-- `pytest tests/unit/test_predeploy_check.py tests/integration/test_predeploy_rows.py` (the second needs SQL Express): the pre-deploy check's exit codes and output, and that it writes nothing.
+- `pytest tests/unit/test_predeploy_check.py tests/unit/test_notifications_check.py tests/integration/test_predeploy_rows.py` (the last needs SQL Express): the pre-deploy check's exit codes and output, its Alpaca and Discord connection checks with fakes, and that it writes nothing.

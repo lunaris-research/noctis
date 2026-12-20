@@ -13,6 +13,7 @@ import requests
 #Local Imports
 from config.constants import MESSAGE_PROCESSES
 from logger import LOG_DIR, health_log
+from notifications.connection import check_connection
 from notifications.failed import FailedLog
 from notifications.routing import ASSET_KINDS, ASSETS, BOT_KINDS, check_routes, feed
 from notifications.sender import Notifier
