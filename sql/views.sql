@@ -178,6 +178,7 @@ LEFT JOIN
         COUNT(DISTINCT CASE WHEN selected = 1 THEN [date] END) AS days_selected,
         MAX([date]) AS last_appeared
     FROM dbo.watchlist_history
+    WHERE [source] = 'screener'
     GROUP BY ticker_id
 ) w ON w.ticker_id = tk.ticker_id
 LEFT JOIN

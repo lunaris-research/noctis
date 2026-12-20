@@ -21,6 +21,7 @@ from risk_samples import FakeBroker, add_signal, add_strategy, aware, db_now, ev
 from storage.orders import get_open_orders, get_pending_buys, insert_order
 from storage.watchlist import set_ticker_active
 from strategies.signals import Signal
+from watchlist import Candidate
 from watchlist.builder import build_watchlist
 from watchlist.tradable import sync_tradable
 
@@ -198,7 +199,7 @@ def test_empty_tradable_list_changes_nothing(bot_conn):
 
 def test_new_screener_hit_alpaca_cant_trade_stays_off_the_watchlist(bot_conn):
     """Keep a new screener hit Alpaca can't trade off the watchlist"""
-    final = build_watchlist(bot_conn, ["ZZZQ", "KTTA"], date(2026, 11, 9), "biggest-gainers", 3, 20,
+    final = build_watchlist(bot_conn, ["ZZZQ", "KTTA"], date(2026, 11, 9), 3, 20,
                             tradable={"KTTA"}, run_minute=0,
                     screener_version="1.0.0")
 
@@ -206,19 +207,32 @@ def test_new_screener_hit_alpaca_cant_trade_stays_off_the_watchlist(bot_conn):
 
 def test_new_untradable_screener_hit_is_marked_off_right_away(bot_conn):
     """Save a never-seen hit Alpaca can't trade with is_active = 0 the same day, not at tomorrow's sync"""
-    build_watchlist(bot_conn, ["ZZZQ", "KTTA"], date(2026, 11, 9), "biggest-gainers", 3, 20, tradable={"KTTA"},
+    build_watchlist(bot_conn, ["ZZZQ", "KTTA"], date(2026, 11, 9), 3, 20, tradable={"KTTA"},
                     run_minute=0, screener_version="1.0.0")
 
     states = dict(bot_conn.execute("SELECT ticker, is_active FROM tickers WHERE ticker IN ('ZZZQ', 'KTTA')").fetchall())
     details = [row.details for row in events(bot_conn, "ticker_not_tradable")]
     assert (states, details) == ({"ZZZQ": False, "KTTA": True}, ["ZZZQ: screener hit not in Alpaca's tradable list"])
 
+def test_rejected_candidate_alpaca_cant_trade_is_marked_off_quietly(bot_conn):
+    """Save a rejected candidate Alpaca can't trade with is_active = 0 at once, so the next sync has nothing to alert"""
+    notes = []
+    candidates = (Candidate("ZZZR", 1.0, 30.0, rejected_by="price"), Candidate("KTTB", 1.0, 30.0, rejected_by="price"))
+    build_watchlist(bot_conn, ["KTTA"], date(2026, 11, 9), 3, 20, tradable={"KTTA", "KTTB"}, run_minute=0,
+                    screener_version="1.1.0", candidates=candidates)
+
+    changes = sync_tradable(CommitCounter(bot_conn), {"KTTA", "KTTB"}, notify=lambda kind, message, asset=None: notes.append(message))
+
+    details = [row.details for row in events(bot_conn, "ticker_not_tradable")]
+    assert (changes, notes, details) == ({"off": [], "on": []}, [],
+                                         ["ZZZR: screener candidate not in Alpaca's tradable list"])
+
 def test_hit_already_marked_off_gets_no_second_event(bot_conn):
     """Save no second event for a hit already marked not tradable"""
     ticker_id(bot_conn, "ZZZQ")
     set_ticker_active(bot_conn, "ZZZQ", False)
 
-    build_watchlist(bot_conn, ["ZZZQ"], date(2026, 11, 9), "biggest-gainers", 3, 20, tradable=set(), run_minute=0,
+    build_watchlist(bot_conn, ["ZZZQ"], date(2026, 11, 9), 3, 20, tradable=set(), run_minute=0,
                     screener_version="1.0.0")
 
     assert events(bot_conn, "ticker_not_tradable") == []

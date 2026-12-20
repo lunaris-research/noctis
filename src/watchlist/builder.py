@@ -4,12 +4,12 @@ Build the daily watchlist: screener hits first, then popular tickers up to the c
 """
 
 #Standard Library
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 
 #Local Imports
 from logger import routine_log
 from storage.events import SCREENED_EVENT, insert_bot_event
-from storage.watchlist import (get_day_hits, get_inactive_tickers, get_popular_tickers,
+from storage.watchlist import (POPULAR, REJECTED, SCREENER, get_day_hits, get_inactive_tickers, get_popular_tickers,
                                get_screened_runs, get_ticker_states, insert_watchlist_hit, screened_detail,
                                set_ticker_active)
 from watchlist.tradable import TICKER_NOT_TRADABLE
@@ -67,28 +67,33 @@ def combine(screened: list, popular: list, inactive: set, max_tickers: int) -> l
             final.append(ticker)
     return final[:max_tickers]
 
-def _switch_off_untradable(conn, tickers: list):
-    """Set is_active = 0 at once for screener hits Alpaca can't trade that are still marked tradable"""
+def _switch_off_untradable(conn, tickers: list, what: str):
+    """Set is_active = 0 at once for screened tickers Alpaca can't trade that are still marked tradable"""
     states = get_ticker_states(conn)
     for ticker in tickers:
         if states.get(ticker):
             set_ticker_active(conn, ticker, False)
-            insert_bot_event(conn, TICKER_NOT_TRADABLE, f"{ticker}: screener hit not in Alpaca's tradable list")
+            insert_bot_event(conn, TICKER_NOT_TRADABLE, f"{ticker}: {what} not in Alpaca's tradable list")
 
-def build_watchlist(conn, screened: list, today, source: str, min_trades: int, max_tickers: int,
-                    tradable: set | None = None, *, run_minute: int, screener_version: str,
-                    earlier: Watchlist = Watchlist(), skipped: str = "") -> Watchlist:
-    """Make today's watchlist after one screener run and save every hit of that run, plus a watchlist_screened row
+def _values(candidate) -> dict:
+    """Return a screened candidate's saved values, none for a ticker the screener didn't judge"""
+    return {} if candidate is None else {name: value for name, value in asdict(candidate).items() if name != "symbol"}
+
+def build_watchlist(conn, screened: list, today, min_trades: int, max_tickers: int, tradable: set | None = None, *,
+                    run_minute: int, screener_version: str, earlier: Watchlist = Watchlist(), skipped: str = "",
+                    candidates: tuple = ()) -> Watchlist:
+    """Make today's watchlist after one screener run and save the run to watchlist_history, plus a watchlist_screened row
 
     The earlier runs' hits keep their places; this run's new hits come next, then popular tickers up to the cap.
-    Only screener hits are saved to watchlist_history, never popular fills. A hit Alpaca can't trade is left out and
-    set inactive. Run sync_tradable first. Doesn't commit.
+    Saved for the run: every hit with its values, every popular ticker on the list, and every rejected candidate with
+    the filter that removed it. A hit Alpaca can't trade is left out and set inactive, as is a rejected candidate it
+    can't trade (so the next sync has nothing to alert). Run sync_tradable first.
+    Doesn't commit.
 
     Parameters:
         conn (Connection): An open database connection
         screened (list): This run's screener hits
         today (date): The New York trading date
-        source (str): Which screener found the hits, e.g. "biggest-gainers"
         min_trades (int): MIN_TRADES_FOR_POPULAR from constants.py
         max_tickers (int): The most tickers on the list (MAX_TICKERS, or less after the API budget check)
         tradable (set | None): Alpaca's tradable symbols; None skips that filter
@@ -96,6 +101,7 @@ def build_watchlist(conn, screened: list, today, source: str, min_trades: int, m
         screener_version (str): SCREENER_VERSION
         earlier (Watchlist): Today's list before this run; empty for the day's first
         skipped (str): The candidates the screen skipped, by cause (e.g. "yfinance 2"), for the run's record
+        candidates (tuple): The run's Candidates: the hits' values and the rejected candidates
 
     Returns:
         Today's Watchlist, screener hits first
@@ -106,12 +112,23 @@ def build_watchlist(conn, screened: list, today, source: str, min_trades: int, m
     hits = earlier.hits() + [ticker for ticker in screened if ticker not in earlier.screened]
     popular = get_popular_tickers(conn, max_tickers, min_trades, before=today)
     final = combine(hits, popular, inactive, max_tickers)
-    saved = sum(insert_watchlist_hit(conn, ticker, today, source, ticker in final, run_minute=run_minute,
-                                     screener_version=screener_version) for ticker in screened)
+    run = {"run_minute": run_minute, "screener_version": screener_version}
+    judged = {candidate.symbol: candidate for candidate in candidates}
+    saved = sum(insert_watchlist_hit(conn, ticker, today, SCREENER, ticker in final, **run,
+                                     **_values(judged.get(ticker))) for ticker in screened)
+    for ticker in final:
+        if ticker not in hits:
+            insert_watchlist_hit(conn, ticker, today, POPULAR, True, **run)
+    for candidate in candidates:
+        if candidate.rejected_by is not None:
+            insert_watchlist_hit(conn, candidate.symbol, today, REJECTED, False, **run, **_values(candidate))
     insert_bot_event(conn, SCREENED_EVENT, screened_detail(today, run_minute, len(screened), screener_version,
                                                      skipped))
     if tradable is not None:
-        _switch_off_untradable(conn, [ticker for ticker in screened if ticker not in tradable])
+        _switch_off_untradable(conn, [ticker for ticker in screened if ticker not in tradable], "screener hit")
+        _switch_off_untradable(conn, [candidate.symbol for candidate in candidates
+                                      if candidate.rejected_by is not None and candidate.symbol not in tradable],
+                               "screener candidate")
     routine_log.info(f"Watchlist {today} run {run_minute}: {len(final)} tickers ({len(screened)} screened, "
                      f"{saved} hits saved, {len(screened) - saved} duplicates): {final}")
     return Watchlist.of(final, hits)

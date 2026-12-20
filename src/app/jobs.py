@@ -15,7 +15,7 @@ from audit import BATCH_STOPPING_CAUSES, CALENDAR_TRADING_DAYS, audit_time
 from config.constants import (AUDIT_QUIET_MINUTES_BEFORE_CLOSE, AUDIT_RETRY_MINUTES, CALENDAR_DAYS_AHEAD,
                               ENABLED_HOLDING_TYPES, END_OF_DAY_CLOSE_MINUTES, LAST_BUY_MINUTES_BEFORE_CLOSE,
                               MAX_OPEN_POSITIONS, MAX_TICKERS, MIN_TRADES_FOR_POPULAR, SCREEN_FAILED_SHARE_ALERT,
-                              SCREENER_SOURCE, YFINANCE_INFO_SECONDS, YFINANCE_TIMEOUT_SECONDS)
+                              YFINANCE_INFO_SECONDS, YFINANCE_TIMEOUT_SECONDS)
 from data import estimate_data_calls, fit_tickers, is_market_open, session_times
 from engine import ANSWER_WRITE, CycleInputs
 from execution import BrokerUnavailable
@@ -211,10 +211,9 @@ def _screen_and_save(state: BotState, services: Services, today, run: int, max_t
                         + (["tradable filter"] if tradable is None else []))
 
     def build(conn):
-        built = build_watchlist(conn, list(screened.hits), today, SCREENER_SOURCE, MIN_TRADES_FOR_POPULAR,
-                                max_tickers, tradable, run_minute=run,
-                                screener_version=state.settings.screener_version, earlier=state.watchlist,
-                                skipped=skipped)
+        built = build_watchlist(conn, list(screened.hits), today, MIN_TRADES_FOR_POPULAR, max_tickers, tradable,
+                                run_minute=run, screener_version=state.settings.screener_version,
+                                earlier=state.watchlist, skipped=skipped, candidates=screened.candidates)
         conn.commit()
         return built
 

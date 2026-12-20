@@ -168,7 +168,7 @@ Example ($250 budget, $50 slots): five buys in one cycle each get approved and a
 | `fill_override` | **you** | your blacklist / allow-list for the popular fill (0 = never, 1 = always, NULL = automatic) |
 
 - **Once a day**, when the watchlist is built: one `get_all_assets` call, then `sync_tradable` sets `is_active` for every saved ticker **both ways** (0 when Alpaca can't trade it, 1 when it can again). Each change is a `bot_events` row (`ticker_not_tradable` / `ticker_tradable`) and one `health` note lists them. An empty answer from Alpaca changes nothing.
-- A **new** screener hit Alpaca can't trade is kept off the watchlist too (`build_watchlist(..., tradable=...)`): its slot goes to the next popular ticker, and its `tickers` row is set to `is_active = 0` the same day (with a `ticker_not_tradable` row), so no flag is ever a day late.
+- A **new** screener hit Alpaca can't trade is kept off the watchlist too (`build_watchlist(..., tradable=...)`): its slot goes to the next popular ticker, and its `tickers` row is set to `is_active = 0` the same day (with a `ticker_not_tradable` row), so no flag is ever a day late. A rejected screener candidate Alpaca can't trade is switched off the same way (its `tickers` row exists because its `watchlist_history` row needs one).
 - **Backstop:** if Alpaca rejects an order because the **asset** is "not tradable / not active" (the message must name the asset, so an account-level refusal never counts), that ticker is switched off at once, so no other strategy tries it again today.
 - **Trading halts** need no check: a halted stock has no new trades, so `stale_price` catches it.
 - `fill_override = 0` still only blocks the popular fill; a blacklisted ticker in today's gainers has news and gets its slot.

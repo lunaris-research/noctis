@@ -36,6 +36,7 @@ BUILD_FILES = [SQL_DIR / "migrations" / "001_initial_schema.sql",
                SQL_DIR / "migrations" / "022_bad_data_skip.sql",
                SQL_DIR / "migrations" / "023_audit_failure_position.sql",
                SQL_DIR / "migrations" / "024_powerbi_data.sql",
+               SQL_DIR / "migrations" / "025_watchlist_values.sql",
                SQL_DIR / "views.sql"]
 
 # Never read from .env: this database gets dropped on every run.

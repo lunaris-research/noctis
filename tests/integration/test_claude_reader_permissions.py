@@ -65,7 +65,8 @@ ALLOWED_COLUMNS = [("strategies", "strategy_id, strategy, time_frame, default_ho
                    ("trades", "trade_id, alpaca_fill_id, side, quantity, filled_at, fill_price, time_frame, "
                               "exit_reason, position_id, order_id, corrects_trade_id"),
                    ("watchlist_history", "watchlist_history_id, [date], [source], selected, ticker_id, run_minute, "
-                                         "screener_version"),
+                                         "screener_version, price, gain_pct, relative_volume, float_shares, "
+                                         "rejected_by"),
                    ("data_health", "data_health_id, checked_at, time_frame, missing_candles, stale_last_timestamp, "
                                    "zero_volume, duplicates, empty_values, lag_seconds, market_data_plan, [status], "
                                    "ticker_id"),
