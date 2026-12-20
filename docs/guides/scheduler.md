@@ -1,6 +1,6 @@
 # Running Scripts While Away (`scripts/scheduler.py`)
 
-The script scheduler runs the owner's chosen scripts from `scripts/tools/` at set times on trading days, while nobody is at the computer. Each job runs as its own program. Everything it prints is saved to a report. Every failure is told to Discord's `dev-health` channel and to a GitHub ticket. It runs only against the paper account and the `noctis_dev` database. Examples come from `tests/unit/test_scheduler_*.py`; every job, time and number in this guide is made up.
+The script scheduler runs the owner's chosen scripts from `scripts/tools/` at set times on trading days, while nobody is at the computer. Each job runs as its own program. Everything it prints is saved to a report. Every failure is told to Discord as a health alert (the `dev-all` channel on dev) and to a GitHub ticket. It runs only against the paper account and the `noctis_dev` database. Examples come from `tests/unit/test_scheduler_*.py`; every job, time and number in this guide is made up.
 
 **Words used here:**
 
@@ -197,7 +197,7 @@ The record is written to a temporary file, forced onto the disk and then swapped
 
 ## 3e. Alerts and tickets
 
-Every alert goes to the `health` kind (the `dev-health` channel), except a refusal to start, which is critical:
+Every alert goes to the `health` kind (the `dev-all` channel, which takes every kind but critical on dev), except a refusal to start, which is critical (`dev-critical`):
 
 | When | Alert |
 |---|---|
@@ -255,7 +255,7 @@ Step 3: open **Task Scheduler → Create Task** (not "Create Basic Task"):
 
 Step 4: in Windows' power settings, never sleep. A sleeping computer runs nothing.
 
-Step 5: right-click the task → **Run** once on a trading day and watch `dev-health` for the start alert.
+Step 5: right-click the task → **Run** once on a trading day and watch `dev-all` for the start alert.
 
 ---
 
