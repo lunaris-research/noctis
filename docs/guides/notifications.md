@@ -14,11 +14,12 @@ A guide to the `notifications` package: how one `send(kind, message, asset)` cal
 
 | File | Job |
 |---|---|
-| `notifications/__init__.py` | The front door: `configure`, `send`, `retry_failed`, `report_failed`. The rest of the bot imports only from here. |
+| `notifications/__init__.py` | The front door: `configure`, `send`, `retry_failed`, `report_failed`, `check_connection`. The rest of the bot imports only from here. |
 | `notifications/routing.py` | Pure: the lists of environments, kinds and assets; `check_routes` (clean the routing table) and `resolve` (find one message's channel). |
 | `notifications/discord.py` | Pure apart from the HTTP call: `split_message` (fit Discord's 2000 characters) and `post_message` (post one part, wait once on a short rate limit), which returns `None` or a `PostFailure` (`status`, `detail`, and `outage`: network error, 401, 429 or 5xx). |
 | `notifications/sender.py` | `Notifier`: one process's setup (environment, token, routes) and the send, resend and end-of-day report logic. A message is posted by the bot (`_url`, `_post`) when its channel and the token are set; with neither it's logged (and a critical one is saved for resending). |
 | `notifications/failed.py` | `FailedLog`: the append-only file of parts that couldn't be posted (section 5). |
+| `notifications/connection.py` | `check_connection`: the read-only check that Discord accepts the token and shows the bot each channel. |
 | `config/constants.py` | `DISCORD_ROUTES`, `DISCORD_API_BASE`, `DISCORD_MAX_MESSAGE_CHARS`, `DISCORD_TIMEOUT_SECONDS`, `DISCORD_MAX_RETRY_SECONDS`, `DISCORD_MENTION`, `NOTIFY_RETRY_BATCH`, `NOTIFY_FAILED_REPORT_TIME`, `MARKET_TIME_ZONE`, `MESSAGE_PROCESSES` (who may keep a failed-message file). |
 | `credentials` | `DISCORD_BOT_TOKEN` (`app.startup` passes it to `configure` for the bot and the fill stream, the watchdog its own; masked once read). The old webhooks, `DISCORD_CRITICAL_HOOK` included, are retired: one left in a settings file is reported and never read. See `docs/guides/credentials.md`. |
 
@@ -55,6 +56,7 @@ Other code imports only from `notifications`:
 | `retry_failed()` | Resends saved parts, every minute (section 5) | the cycle, the `resend` job, the fill stream's upkeep |
 | `report_failed()` | The daily failed-message line, then rotates the file (section 5) | the `failed_report` job, the fill stream's upkeep |
 | `feed(holding_type, asset_class="stock")` | Picks the asset for a per-asset message (section 3a) | `fills/handler.py`, `monitoring/digests.py` |
+| `check_connection(environment, token, routes, *, http_get=requests.get)` | Asks Discord, with GETs only, for the bot itself (the token) and for each channel set for one environment (a shared channel once). Returns `(status, text)` lines: `OK`; `PROBLEM` for a refusal (401 / 403 token; 403 "the bot can't see it" or 404 "wrong channel ID" channel), a bad route or no `critical` channel; `MISSING` when Discord didn't answer (timeout, 429, 5xx) or the token isn't set; `SKIP` for an unset channel. A missing, refused or unanswered token skips asking about the channels, but the routes and a missing `critical` channel are still checked. Never posts, never shows the token | `scripts/tools/predeploy_check.py` |
 
 Each module takes a `notify` callable shaped like `send`, so tests pass a fake and nothing is posted.
 
@@ -177,7 +179,7 @@ logs/notifications_failed_bot.log           (also ..._fill_stream.log and ..._sc
 
 ## 8. Checking it
 
-- `pytest tests/unit/test_notifications_routing.py tests/unit/test_notifications_discord.py tests/unit/test_notifications_send.py tests/unit/test_notifications_failed.py`
+- `pytest tests/unit/test_notifications_routing.py tests/unit/test_notifications_discord.py tests/unit/test_notifications_send.py tests/unit/test_notifications_failed.py tests/unit/test_notifications_check.py`
 - After you create the server (`docs/guides/discord.md` section 3c): put the token in the keyring as `DISCORD_BOT_TOKEN` (`scripts/tools/set_secrets.py --env dev`), paste the channel IDs into `DISCORD_ROUTES`, and send one test message per channel during the paper check.
 
 - `python scripts/tools/discord_check.py --environment dev` posts one test message to every channel set for an environment and prints PASS or FAIL per channel (the owner runs it).

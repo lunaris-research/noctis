@@ -52,7 +52,7 @@ def run(script, bot_conn, use_secrets):
     use_secrets({name: f"made-up-{name}" for name in secrets_for("test", "paper")}, environment="test")
     env = Environment(name="test", trading_mode="paper", settings_file=".env.test")
     return lambda: script.main(["--env", "test"], load=lambda name: env, connect=lambda: OpenConnection(bot_conn),
-                               classes=[GoodStrategy], raw=configured())
+                               classes=[GoodStrategy], raw=configured(), connections=lambda env, settings: [])
 
 def test_new_strategy_passes_and_is_not_registered(run, bot_conn):
     """Exit 0 for a strategy with no row and leave the tables as they were"""

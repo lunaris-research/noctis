@@ -80,6 +80,7 @@ Other code imports only from `app`. The three entry points (`main.py`, `fill_str
 | `StreamUpkeep` | The fill stream's minute upkeep | `fill_stream.py` |
 | `record_event(...)` | One `bot_events` row on its own connection | the jobs, `watchdog.py` |
 | `Services`, `BotState` | What `main.py` builds once / what the bot remembers between ticks | `main.py` |
+| `calendar_range(today, strategies, margin_days, days_ahead, *, trading_days=0)` | The dates the bot fetches the trading calendar for | the `calendar` job; `scripts/tools/predeploy_check.py` |
 
 `main.py` only builds the clients (through `alpaca_client.py`) and hands them over: importing `app` connects to nothing.
 
