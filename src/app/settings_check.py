@@ -317,12 +317,16 @@ def check_watchdog_settings(raw: dict) -> tuple:
 def _build_entry_model(name: str, entry_models: dict, problems: list):
     """Return the entry model built from entry_models, or pass_all with the problem noted when it can't be built"""
     try:
-        return entry_models[name]()
+        model = entry_models[name]()
     except Exception as error:
         health_log.error(f"Entry model {name!r} couldn't be built", exc_info=error)
         problems.append(f"ENTRY_MODEL {name!r} couldn't be built ({type(error).__name__}: {error}); using "
                         f"{PassAll.NAME!r}")
         return PassAll()
+    if not all(isinstance(getattr(model, part, None), str) for part in ("NAME", "VERSION")):
+        problems.append(f"ENTRY_MODEL {name!r} has no text NAME and VERSION; using {PassAll.NAME!r}")
+        return PassAll()
+    return model
 
 def unknown_priority_names(priority: tuple, runnable: dict) -> list:
     """Return the STRATEGY_PRIORITY names no runnable strategy has (they're ignored when ordering buys)

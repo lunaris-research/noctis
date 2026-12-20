@@ -8,7 +8,7 @@ from datetime import date, datetime
 
 #Local Imports
 from strategies.base import Strategy
-from strategies.registry import check_strategies, load_strategies, skip_alert
+from strategies.registry import check_strategies, load_strategies, save_loaded, skip_alert
 from storage.orders import insert_order
 from storage.strategies import get_strategy_rows, register_strategy
 from storage.watchlist import get_or_create_ticker
@@ -82,6 +82,12 @@ def skip_events(conn):
     return conn.execute("SELECT details, strategy_id FROM bot_events "
                         "WHERE event_type = 'strategy_skipped' ORDER BY bot_event_id").fetchall()
 
+def loaded_events(conn):
+    """Return (strategy_id, details) of every strategy_loaded event"""
+    rows = conn.execute("SELECT strategy_id, details FROM bot_events "
+                        "WHERE event_type = 'strategy_loaded' ORDER BY bot_event_id").fetchall()
+    return [(row.strategy_id, row.details) for row in rows]
+
 def test_new_strategy_is_registered_and_can_run(bot_conn):
     """Register a new strategy (shadow, budget 0) and include it in runnable"""
     runnable, skipped = load_strategies(bot_conn, [RsiStrategy()], DELAYED_PROFILE)
@@ -99,6 +105,44 @@ def test_matching_strategy_runs_without_registering_again(bot_conn):
 
     assert list(runnable) == ["rsi_test"] and skipped == []
     assert bot_conn.execute("SELECT COUNT(*) FROM strategies WHERE strategy = 'rsi_test'").fetchone()[0] == 1
+
+def test_each_loaded_strategy_saves_its_version(bot_conn):
+    """Save one strategy_loaded event per runnable strategy, a new one included, with its row and version"""
+    register_strategy(bot_conn, "rsi_test", "15Min", "day")
+    newer = type("NewerEma", (EmaStrategy,), {"VERSION": "1.2.0"})
+    runnable, _ = load_strategies(bot_conn, [RsiStrategy(), newer()], DELAYED_PROFILE)
+
+    missing = save_loaded(bot_conn, runnable)
+
+    rows = get_strategy_rows(bot_conn)
+    assert missing == []
+    assert loaded_events(bot_conn) == [(rows["rsi_test"]["strategy_id"], "1.0.0"),
+                                       (rows["ema_test"]["strategy_id"], "1.2.0")]
+
+def test_off_strategy_is_loaded(bot_conn):
+    """Save strategy_loaded for an off strategy too: it's loaded so its sells run"""
+    load_strategies(bot_conn, [RsiStrategy()], DELAYED_PROFILE)
+    as_admin(bot_conn, "UPDATE strategies SET mode = 'off' WHERE strategy = 'rsi_test'")
+    runnable, _ = load_strategies(bot_conn, [RsiStrategy()], DELAYED_PROFILE)
+
+    save_loaded(bot_conn, runnable)
+
+    assert [details for _, details in loaded_events(bot_conn)] == ["1.0.0"]
+
+def test_loading_saves_no_loaded_event(bot_conn):
+    """Leave strategy_loaded to save_loaded, which the daily job calls"""
+    load_strategies(bot_conn, [RsiStrategy()], DELAYED_PROFILE)
+
+    assert loaded_events(bot_conn) == []
+
+def test_strategy_without_a_row_is_left_out_and_the_others_saved(bot_conn):
+    """Return a runnable strategy whose row is gone instead of failing the rest"""
+    runnable, _ = load_strategies(bot_conn, [RsiStrategy()], DELAYED_PROFILE)
+
+    missing = save_loaded(bot_conn, {**runnable, "ema_test": EmaStrategy()})
+
+    assert missing == ["ema_test"]
+    assert loaded_events(bot_conn) == [(get_strategy_rows(bot_conn)["rsi_test"]["strategy_id"], "1.0.0")]
 
 def test_row_mismatch_skips_only_that_strategy(bot_conn):
     """Skip a strategy whose row has a different time frame and keep running the others"""

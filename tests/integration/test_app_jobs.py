@@ -8,6 +8,7 @@ cycle, each retried until it works and alerted once on break and once on recover
 from dataclasses import replace
 from datetime import date, timedelta
 from decimal import Decimal
+import json
 
 #Third Party Libraries
 import pyodbc
@@ -17,6 +18,7 @@ import pytest
 from app.jobs import tick
 from app.startup import run_startup
 from audit import AuditReport
+from config.constants import DAILY_HALT_LIMITS, MAX_OPEN_POSITIONS
 from app_samples import (WEDNESDAY, AppBroker, CalendarSource, Connector, CycleRecorder, Recorder, at, audit_recorder,
                          bot_state, criticals, events, reminder_recorder, routines, services, warnings)
 from cycle_samples import CycleConnection, Notes
@@ -27,6 +29,8 @@ from execution.broker import BrokerOrder
 from exit_samples import bracket_position
 from fills import CatchUpResult
 from fills.handler import Alert
+from ml import PassAll
+from risk import limits_in_effect
 from risk_samples import add_strategy, as_admin, ticker_id
 from storage.connections import to_db_time
 from storage.orders import insert_order
@@ -133,6 +137,105 @@ def test_failed_strategy_load_is_retried_alerted_once_and_recovered(bot_conn):
     assert alerts[0].startswith("Couldn't load the strategies") and alerts[1].startswith("Strategies loaded")
     assert [inputs.runnable for inputs in cycle.inputs][0] == {}
     assert sorted(cycle.inputs[-1].runnable) == ["buyer"]
+
+LOADED_KINDS = ("strategy_loaded", "entry_model_loaded", "risk_limits")
+
+def loaded_counts(conn) -> list:
+    """How many rows of each LOADED_KINDS are saved"""
+    return [len(events(conn, kind)) for kind in LOADED_KINDS]
+
+def test_loaded_events_are_saved_once_a_day(bot_conn):
+    """Save the strategy versions, entry model and risk limits on each trading day's first tick, not on later ones"""
+    state, run = bot_state(), services(bot_conn)
+
+    tick(state, run, at("08:00") - timedelta(days=1))
+    tick(state, run, at("08:01") - timedelta(days=1))
+    first_day = loaded_counts(bot_conn)
+    tick(state, run, at("08:00"))
+
+    assert (first_day, loaded_counts(bot_conn)) == ([1, 1, 1], [2, 2, 2])
+    assert events(bot_conn, "entry_model_loaded")[0] == f"{PassAll.NAME}:{PassAll.VERSION}"
+    assert events(bot_conn, "strategy_loaded")[0] == Buyer.VERSION
+    assert json.loads(events(bot_conn, "risk_limits")[0]) == limits_in_effect("PAPER")
+
+def test_no_loaded_events_on_a_day_the_market_is_closed(bot_conn):
+    """Save nothing on a weekend, so the days a version ran are trading days; save on the next trading day"""
+    state, run = bot_state(), services(bot_conn)
+
+    tick(state, run, at("08:00") - timedelta(days=4))
+    tick(state, run, at("09:00") - timedelta(days=4))
+    weekend = loaded_counts(bot_conn)
+    tick(state, run, at("08:00") - timedelta(days=2))
+
+    assert (weekend, loaded_counts(bot_conn)) == ([0, 0, 0], [1, 1, 1])
+
+def test_loaded_events_wait_for_the_calendar(bot_conn):
+    """Save nothing while the calendar can't be fetched (whether today trades is unknown), then save once it loads"""
+    state = bot_state()
+    run = services(bot_conn, calendar=CalendarSource(errors=[RuntimeError("no answer")]))
+
+    tick(state, run, at("08:00"))
+    waiting = loaded_counts(bot_conn)
+    tick(state, run, at("08:01"))
+
+    assert (waiting, loaded_counts(bot_conn)) == ([0, 0, 0], [1, 1, 1])
+
+def test_strategy_without_a_row_is_alerted_and_the_rest_saved(bot_conn):
+    """Send one health alert naming a runnable strategy whose row is gone, and save the day's other rows"""
+    notes, state = Notes(), bot_state()
+    state.runnable = {"ghost_test": Buyer()}
+
+    tick(state, services(bot_conn, notes=notes), at("08:00"))
+
+    assert loaded_counts(bot_conn) == [0, 1, 1]
+    assert [message for message in warnings(notes) if "ghost_test" in message] == [
+        "strategy_loaded not saved for ghost_test: it has no strategies row (removed while the bot runs?)."]
+
+def test_live_bot_saves_the_live_limits(bot_conn):
+    """Save the limits of the mode the bot trades in"""
+    tick(bot_state(), replace(services(bot_conn), trading_mode="LIVE"), at("08:00"))
+
+    assert json.loads(events(bot_conn, "risk_limits")[0]) == limits_in_effect("LIVE")
+
+def test_no_strategies_still_saves_the_entry_model_and_limits(bot_conn):
+    """Save no strategy_loaded when nothing can run, and the other two all the same"""
+    tick(bot_state(), services(bot_conn, strategies=[]), at("08:00"))
+
+    assert loaded_counts(bot_conn) == [0, 1, 1]
+
+def test_failed_loaded_events_never_stop_the_strategies(bot_conn):
+    """Save none of the day's rows when a value can't be worked out, alert health once, keep the strategies running"""
+    notes, state = Notes(), bot_state()
+    broken = replace(services(bot_conn, notes=notes), trading_mode="UNKNOWN")
+
+    tick(state, broken, at("08:00"))
+    failed = loaded_counts(bot_conn)
+    tick(state, services(bot_conn, notes=notes), at("08:01"))
+
+    assert (sorted(state.runnable), failed, loaded_counts(bot_conn)) == (["buyer"], [0, 0, 0], [1, 1, 1])
+    assert [message.split(":")[0] for message in warnings(notes) if "day's loaded" in message] == [
+        "Couldn't save the day's loaded strategies, entry model and risk limits",
+        "The day's loaded strategies, entry model and risk limits are saved again."]
+
+def test_risk_limits_row_reads_with_openjson(bot_conn):
+    """Read a limit out of the saved risk_limits row in SQL, as Power BI does"""
+    tick(bot_state(), services(bot_conn), at("08:00"))
+
+    row = bot_conn.execute("SELECT JSON_VALUE(details, '$.max_open_positions') AS max_open, j.value AS loss "
+                           "FROM bot_events CROSS APPLY OPENJSON(details, '$.daily_halt_limits.day') j "
+                           "WHERE event_type = 'risk_limits' AND j.[key] = 'loss'").fetchone()
+
+    assert (int(row.max_open), float(row.loss)) == (MAX_OPEN_POSITIONS, DAILY_HALT_LIMITS["day"]["loss"])
+
+def test_failed_strategy_load_saves_its_loaded_events_once_it_works(bot_conn):
+    """Save no loaded events while the strategies can't load, then one of each when they do"""
+    state = bot_state()
+    run = services(bot_conn, connect=Connector(bot_conn, errors=[DOWN]))
+
+    tick(state, run, at("08:00"))
+    tick(state, run, at("08:01"))
+
+    assert loaded_counts(bot_conn) == [1, 1, 1]
 
 def test_failed_step_is_recorded_in_bot_events_once(bot_conn):
     """Save one job_failed row when a step breaks and one job_recovered row when it works again"""

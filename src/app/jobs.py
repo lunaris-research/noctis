@@ -6,6 +6,7 @@ The jobs of one tick, each retried until it works and alerted once when it break
 #Standard Library
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+import json
 
 #Local Imports
 from app.clock import NEW_YORK, calendar_range, daily_due, ny_date
@@ -25,8 +26,9 @@ from logger import db_log, health_log, routine_log
 from monitoring import (DIGEST_KINDS, SUMMARY_KINDS, asset_of, beat, digest_window, digests_sent, record_modes, rollup,
                         saved_modes, send_digests, send_summaries, summaries_sent, summary_due)
 from storage.connections import to_db_time
-from storage.events import FILL_CATCH_UP, insert_bot_event
-from strategies import load_strategies, skip_alert
+from risk import limits_in_effect
+from storage.events import ENTRY_MODEL_LOADED, FILL_CATCH_UP, RISK_LIMITS, insert_bot_event
+from strategies import load_strategies, save_loaded, skip_alert
 from watchlist import Watchlist, build_watchlist, due_run, restore_watchlist, sync_tradable
 
 JOB_FAILED = "job_failed"
@@ -117,6 +119,32 @@ def _load_strategies(state: BotState, services: Services, now: datetime) -> bool
     if unknown:
         health_log.info(f"STRATEGY_PRIORITY names no runnable strategy: {unknown}; they're ignored when ordering buys")
     state.runnable = runnable
+    return True
+
+def _loaded(state: BotState, services: Services, now: datetime) -> bool:
+    """Save the day's strategy versions, entry model and risk limits in one commit, on each trading day's first tick"""
+    today = ny_date(now)
+    if state.runnable is None or state.calendar is None or state.done.get("loaded") == today:
+        return False
+    if today not in state.calendar:
+        state.done["loaded"] = today
+        return False
+
+    model = state.settings.entry_model
+    entry_model, limits = f"{model.NAME}:{model.VERSION}", json.dumps(limits_in_effect(services.trading_mode))
+
+    def save(conn):
+        missing = save_loaded(conn, state.runnable)
+        insert_bot_event(conn, ENTRY_MODEL_LOADED, entry_model)
+        insert_bot_event(conn, RISK_LIMITS, limits)
+        conn.commit()
+        return missing
+
+    missing = with_connection(services, save)
+    state.done["loaded"] = today
+    if missing:
+        services.notify("health", f"strategy_loaded not saved for {', '.join(missing)}: it has no strategies row "
+                                  "(removed while the bot runs?).")
     return True
 
 def _data_budget(state: BotState, services: Services, now: datetime) -> bool:
@@ -575,6 +603,9 @@ def _rollup(state: BotState, services: Services, now: datetime) -> bool:
 STRATEGIES = Job("strategies", _load_strategies, "Couldn't load the strategies",
                  "Exits still run; no strategy runs until they load (tried again each tick).",
                  "Strategies loaded: they run again.")
+LOADED = Job("loaded", _loaded, "Couldn't save the day's loaded strategies, entry model and risk limits",
+             "Strategies still run; tried again each tick.",
+             "The day's loaded strategies, entry model and risk limits are saved again.", channel="health")
 CALENDAR = Job("calendar", _calendar, "Couldn't fetch the trading calendar",
                "With no calendar at all no cycle runs (exits included); tried again each tick.",
                "The trading calendar is back: cycles run on it.")
@@ -655,7 +686,7 @@ def tick(state: BotState, services: Services, now: datetime):
         services (Services): Clients and functions
         now (datetime): The tick's time, timezone-aware
     """
-    for job in (STRATEGIES, DATA_BUDGET, CALENDAR, TRADABLE):
+    for job in (STRATEGIES, DATA_BUDGET, CALENDAR, LOADED, TRADABLE):
         run_job(state, services, job, now)
     cycled = False
     if state.calendar is not None:

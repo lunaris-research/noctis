@@ -294,7 +294,7 @@ None of them commit; the caller does.
 
 ### Why skipped days matter later
 
-A skipped strategy has **no signals** that day. For the ML model, that day is **missing data** (we don't know what happened), not "ran and found nothing". The `strategy_skipped` events are how training code will tell the two apart.
+A skipped strategy has **no signals** that day. For the ML model, that day is **missing data** (we don't know what happened), not "ran and found nothing". The `strategy_skipped` events are how training code will tell the two apart, and the `strategy_loaded` events say which version ran each day (a day with a `strategy_loaded` row and no signals did run and found nothing).
 
 ### Turning on a new strategy (what you do by hand)
 
@@ -418,6 +418,9 @@ Strategies save nothing themselves. At startup `load_strategies` writes:
 
 - **A `strategies` row** for a new strategy, in `shadow` mode with `budget = 0` (`register_strategy`).
 - **A `strategy_skipped` row** in `bot_events` for each skip, with its reason.
+Each trading day (and again after a restart; never on a day the market is closed) the app's loaded job calls `save_loaded`, which writes:
+
+- **A `strategy_loaded` row** in `bot_events` for each strategy that can run (an `off` one kept for its sells included), with `strategy_id` and its `VERSION` as the details ("1.0.0"). Power BI counts the days each version ran from the distinct Eastern dates of these rows (a restart can add a second row that day); the mode that day comes from `mode_changed`. A strategy whose row was removed while the bot runs is left out, logged and alerted once (health). `scripts/tools/paper_cycle_check.py` loads its own test strategy, so its runs on paper save rows for that strategy too: they are test runs, never on prod.
 
 Each signal is saved by the engine (`docs/guides/engine.md`) with the strategy's `VERSION` as `signals.strategy_version` and its own features as `strategy.<name>` rows. The storage functions are listed in section 3c.
 
