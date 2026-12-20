@@ -402,9 +402,9 @@ def test_account_number_and_money_are_never_printed(run, capsys):
     output = capsys.readouterr().out
     assert all(value not in output for value in ("PA1234567", "98765", "55555", "44444"))
 
-def test_clients_are_built_with_the_bot_share_and_the_plan_limit(run, outside):
-    """Build the paper clients with the bot's share of the trading limit and the plan's data limit"""
-    settings, _ = check_app_settings(configured())
+def test_clients_are_built_with_the_bot_share_and_the_environments_data_share(run, outside):
+    """Build the paper clients with the bot's share of the trading limit and dev's share of the plan's data limit"""
+    settings, _ = check_app_settings(configured(), environment="dev")
 
     run()
 
@@ -420,13 +420,14 @@ def test_live_environment_uses_the_live_keys_and_client(run, use_secrets, outsid
     """Check a live environment with its live keys on a live client"""
     live = {name: f"made-up-{name}" for name in secrets_for("prod", "live")}
     use_secrets(live, environment="prod")
-    settings, _ = check_app_settings(configured())
+    settings, _ = check_app_settings(configured(), environment="prod")
 
     run(env="prod", load=lambda name: replace(environment(name), trading_mode="live"))
 
     kwargs = outside["build_trading"].calls[0][1]
     assert kwargs["api_key"] == live["ALPACA_API_KEY_LIVE"] and kwargs["paper"] is False
     assert kwargs["max_calls"] == settings.trading_max_calls("bot", "live")
+    assert outside["build_data"].calls[0][1]["max_calls"] == settings.data_max_calls
 
 def test_data_is_asked_for_the_plan_smallest_time_frame_of_the_market_ticker(run, outside):
     """Ask for one closed candle of the market ticker at the plan's smallest time frame, and its latest trade"""

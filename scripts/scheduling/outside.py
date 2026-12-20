@@ -36,7 +36,7 @@ def run_script(job: Job, report_path: Path, header: str) -> RunResult:
 
 def paper_trading_client() -> TradingClient:
     """Build the paper account's trading client from the secret store, limited to the bot's share (never beside it)"""
-    settings, _ = check_app_settings(configured())
+    settings, _ = check_app_settings(configured(), environment="dev")
     return create_alpaca_trading_client(api_key=credentials.require("ALPACA_API_KEY_PAPER"),
                                         secret_key=credentials.require("ALPACA_SECRET_KEY_PAPER"), paper=True,
                                         max_calls=settings.trading_max_calls("bot", "paper"))

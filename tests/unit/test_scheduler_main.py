@@ -450,7 +450,7 @@ def test_outside_loads_only_the_dev_database():
 
 def test_the_schedulers_paper_client_takes_the_bots_trading_share(monkeypatch):
     """Build the scheduler's paper client with the bot's share, since the scheduler never runs beside the bot"""
-    settings, _ = check_app_settings(configured())
+    settings, _ = check_app_settings(configured(), environment="dev")
     built = []
     monkeypatch.setattr(scheduling.outside.credentials, "require", lambda name: f"fake-{name}")
     monkeypatch.setattr(scheduling.outside, "create_alpaca_trading_client", lambda **options: built.append(options))
