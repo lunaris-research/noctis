@@ -68,7 +68,7 @@ def test_a_paper_check_refuses_to_run_beside_the_bot(load, monkeypatch):
 def test_a_paper_check_takes_the_bots_trading_share_and_the_plans_data_limit(load, monkeypatch):
     """Build the paper clients with the bot's share and the plan's data limit; a check never runs beside the bot"""
     helpers = load("paper_helpers")
-    settings, _ = check_app_settings(configured())
+    settings, _ = check_app_settings(configured(), environment="dev")
     built = []
     monkeypatch.setattr(helpers, "bot_is_running", lambda: False)
     monkeypatch.setattr(helpers, "load_dev", lambda: None)

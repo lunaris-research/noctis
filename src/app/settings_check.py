@@ -10,7 +10,7 @@ import math
 
 #Local Imports
 from config import constants
-from config.constants import MARKET_DATA_PROFILES, ORDERS_PROBE_MAX_SECONDS, PROCESSES
+from config.constants import ENVIRONMENT_FILES, MARKET_DATA_PROFILES, ORDERS_PROBE_MAX_SECONDS, PROCESSES
 from config.settings import ALLOWED_TRADING_MODES, VERSION_FORMAT
 from data import TIME_FRAMES, kind
 from engine.ordering import BUY_ORDERS
@@ -28,8 +28,11 @@ FALLBACKS = {"BUY_ORDER": BUY_ORDERS[0], "STRATEGY_PRIORITY": (), "MARKET_DATA_P
              "SCREENER_MAX_SECONDS": 30, "SCREENER_VERSION": "1.1.0", "LABEL_TIME_FRAME": "1Min",
              "LABEL_COST_PER_SHARE": 0.01, "LABEL_RETRY_DAYS": 3,
              "TRADING_ACCOUNT_MAX_CALLS": {"paper": 200, "live": 200},
-             "TRADING_CALL_SHARES": {"bot": 0.7, "fill_stream": 0.2}}
+             "TRADING_CALL_SHARES": {"bot": 0.7, "fill_stream": 0.2},
+             "DATA_CALL_SHARES": {"prod": 0.7, "dev": 0.3, "test": 0.3}}
 DATA_MAX_CALLS_FALLBACK = 180
+DATA_MAX_CALLS_MIN = math.ceil(1 / min(FALLBACKS["DATA_CALL_SHARES"].values()))
+SHARE_DIGITS = 9
 MINUTES_PER_DAY = 24 * 60
 DIGEST_MIN_MINUTES = 5
 LABEL_COST_MAX = 1.0
@@ -80,7 +83,7 @@ class AppSettings:
         Returns:
             The calls a minute its trading client's rate limiter allows
         """
-        return math.floor(self.trading_call_shares[process] * self.trading_account_max_calls[trading_mode])
+        return share_of(self.trading_call_shares[process], self.trading_account_max_calls[trading_mode])
 
 @dataclass(frozen=True)
 class WatchdogSettings:
@@ -97,6 +100,20 @@ def configured() -> dict:
         check reports it missing and falls back
     """
     return {name: getattr(constants, name) for name in FALLBACKS if hasattr(constants, name)}
+
+def share_of(share: float, limit: int) -> int:
+    """Return a share of a calls-a-minute limit, rounded down to whole calls
+
+    The product is rounded to SHARE_DIGITS places first, so 0.7 of 180 is 126, not 125.99999999999999 rounded down.
+
+    Parameters:
+        share (float): The part of the limit, above 0 and at most 1
+        limit (int): The calls a minute being shared
+
+    Returns:
+        The whole calls a minute
+    """
+    return math.floor(round(share * limit, SHARE_DIGITS))
 
 def _is_int(value) -> bool:
     """Return True for an int that isn't a bool"""
@@ -200,9 +217,17 @@ def _shares_fit(shares, limits: dict) -> bool:
     return (isinstance(shares, dict) and set(shares) == set(PROCESSES)
             and all(_is_number(share) and share > 0 for share in shares.values())
             and math.fsum(shares.values()) <= 1
-            and all(math.floor(share * limit) >= 1 for share in shares.values() for limit in limits.values()))
+            and all(share_of(share, limit) >= 1 for share in shares.values() for limit in limits.values()))
 
-def check_app_settings(raw: dict, profiles: dict = MARKET_DATA_PROFILES, entry_models: dict = ENTRY_MODELS) -> tuple:
+def _data_shares_fit(shares, limit: int) -> bool:
+    """Return True when each environment has a share above 0, prod's with any other at most 1, each worth a call"""
+    return (isinstance(shares, dict) and set(shares) == set(ENVIRONMENT_FILES)
+            and all(_is_number(share) and share > 0 for share in shares.values())
+            and all(math.fsum((shares["prod"], share)) <= 1 for name, share in shares.items() if name != "prod")
+            and all(share_of(share, limit) >= 1 for share in shares.values()))
+
+def check_app_settings(raw: dict, *, environment: str, profiles: dict = MARKET_DATA_PROFILES,
+                       entry_models: dict = ENTRY_MODELS) -> tuple:
     """Check the app-wide settings and return the ones to run with, plus every problem found
 
     Each bad or missing setting falls back to its value in FALLBACKS, so a bad edit never stops the bot. The caller
@@ -210,6 +235,7 @@ def check_app_settings(raw: dict, profiles: dict = MARKET_DATA_PROFILES, entry_m
 
     Parameters:
         raw (dict): {setting name: value}, from configured()
+        environment (str): dev, test or prod; its DATA_CALL_SHARES share of the plan's limit is the data_max_calls
         profiles (dict): MARKET_DATA_PROFILES
         entry_models (dict): ENTRY_MODELS; the named entry model is built here, once
 
@@ -269,10 +295,13 @@ def check_app_settings(raw: dict, profiles: dict = MARKET_DATA_PROFILES, entry_m
                                   lambda value: _is_int(value) and 1 <= value <= LABEL_RETRY_DAYS_MAX,
                                   f"a whole number from 1 to {LABEL_RETRY_DAYS_MAX}")
     data_max_calls = profiles[plan].get("data_max_calls")
-    if not (_is_int(data_max_calls) and data_max_calls >= 1):
+    if not (_is_int(data_max_calls) and data_max_calls >= DATA_MAX_CALLS_MIN):
         check.problems.append(f"MARKET_DATA_PROFILES[{plan!r}] data_max_calls {data_max_calls!r} isn't a whole number "
-                              f"of 1 or more; using {DATA_MAX_CALLS_FALLBACK}")
+                              f"of {DATA_MAX_CALLS_MIN} or more; using {DATA_MAX_CALLS_FALLBACK}")
         data_max_calls = DATA_MAX_CALLS_FALLBACK
+    data_shares = check.pick("DATA_CALL_SHARES", lambda value: _data_shares_fit(value, data_max_calls),
+                             f"a number above 0 for each of {list(ENVIRONMENT_FILES)}, prod's with any other at most "
+                             f"1, each worth 1 call a minute or more")
     account_limits = check.account_limits()
     shares = check.pick("TRADING_CALL_SHARES", lambda value: _shares_fit(value, account_limits),
                         f"a number above 0 for each of {list(PROCESSES)}, together at most 1, each worth 1 call a "
@@ -286,7 +315,7 @@ def check_app_settings(raw: dict, profiles: dict = MARKET_DATA_PROFILES, entry_m
                            health_query_seconds=query_seconds, orders_probe_seconds=probe_seconds,
                            digest_minutes=digest_minutes, summary_latest_time=_parse_time(latest),
                            screen_run_minutes=tuple(runs), screen_retry_minutes=retry, screener_max_seconds=max_seconds,
-                           screener_version=version, data_max_calls=data_max_calls,
+                           screener_version=version, data_max_calls=share_of(data_shares[environment], data_max_calls),
                            label_time_frame=label_time_frame, label_cost_per_share=label_cost,
                            label_retry_days=label_retry_days, trading_account_max_calls=account_limits,
                            trading_call_shares=dict(shares))

@@ -33,7 +33,7 @@ def main():
         secret_key = credentials.require("ALPACA_SECRET_KEY_PAPER")
     except (IdentityError, credentials.MissingSecret) as error:
         sys.exit(f"Setup problem: {error}")
-    settings, _ = check_app_settings(configured())
+    settings, _ = check_app_settings(configured(), environment="dev")
     trading_client = create_alpaca_trading_client(api_key=api_key, secret_key=secret_key, paper=True,
                                                   max_calls=settings.trading_max_calls("bot", "paper"))
     stock_data_client = create_alpaca_shd_client(api_key=api_key, secret_key=secret_key,

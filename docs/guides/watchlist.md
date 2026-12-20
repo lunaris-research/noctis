@@ -196,7 +196,7 @@ On day 1 the database only knows that day's screener tickers, so the watchlist i
 
 ## 3g. The data API budget
 
-Alpaca limits the market data API's calls a minute by plan: about 200 on the free (delayed) plan, about 10,000 on the paid (live) one. Each plan's profile in `MARKET_DATA_PROFILES` holds `data_max_calls`, the calls a minute the bot allows itself (180 delayed, 9,000 live, a margin under Alpaca's), and the data client's rate limiter is built with it, so switching `MARKET_DATA_PLAN` changes both.
+Alpaca limits the market data API's calls a minute by plan: about 200 on the free (delayed) plan, about 10,000 on the paid (live) one. Each plan's profile in `MARKET_DATA_PROFILES` holds `data_max_calls`, the calls a minute the bot allows itself (180 delayed, 9,000 live, a margin under Alpaca's), and the data client's rate limiter is built with the environment's share of it (`DATA_CALL_SHARES`, `docs/guides/app.md` section 3a), so switching `MARKET_DATA_PLAN` changes both.
 
 **The estimate** (`data.estimate_data_calls`), for the busiest minute, when every time frame's candles are due at once:
 

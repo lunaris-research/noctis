@@ -92,7 +92,7 @@ def connect_paper():
         secret_key = credentials.require("ALPACA_SECRET_KEY_PAPER")
     except credentials.MissingSecret as error:
         sys.exit(str(error))
-    settings, _ = check_app_settings(configured())
+    settings, _ = check_app_settings(configured(), environment="dev")
     return (create_alpaca_trading_client(api_key=api_key, secret_key=secret_key, paper=True,
                                          max_calls=settings.trading_max_calls("bot", "paper")),
             create_alpaca_shd_client(api_key=api_key, secret_key=secret_key, max_calls=settings.data_max_calls))

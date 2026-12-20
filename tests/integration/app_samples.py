@@ -146,7 +146,7 @@ def services(conn, *, notes=None, broker=None, calendar=None, cycle=None, screen
 
 def bot_state(health_reader=None, **changes) -> BotState:
     """A fresh BotState with constants.py's settings, some changed, and a fake health reader"""
-    settings, _ = check_app_settings({**configured(), **changes})
+    settings, _ = check_app_settings({**configured(), **changes}, environment="dev")
     return BotState(settings=settings, health_reader=health_reader or HealthReaderFake())
 
 def events(conn, event_type: str) -> list:

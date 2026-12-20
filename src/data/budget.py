@@ -45,7 +45,7 @@ def fit_tickers(time_frames: dict, max_tickers: int, cycle_seconds: int, limit: 
         time_frames (dict): {time frame: candles each ticker reads}
         max_tickers (int): MAX_TICKERS
         cycle_seconds (int): CYCLE_SECONDS
-        limit (int): The plan's data_max_calls
+        limit (int): The environment's share of the plan's data_max_calls (AppSettings.data_max_calls)
         held (int): Held tickers the cycle may fetch on top of the list (MAX_OPEN_POSITIONS)
         page_rows (int): Rows Alpaca sends per call
 

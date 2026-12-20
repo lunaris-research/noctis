@@ -270,7 +270,7 @@ def run_checks(env, connect, check, classes: list, raw: dict, missing, connectio
     secret_problems = [problem for process in PROCESSES for problem in missing_secret_problems(process, env)]
 
     print(f"Pre-deploy check: {env.label}\n\nSettings and secrets")
-    settings, setting_problems = check_app_settings(raw)
+    settings, setting_problems = check_app_settings(raw, environment=env.name)
     problems = list(dict.fromkeys([*env.problems, *setting_problems, *secret_problems]))
     for problem in problems:
         show("PROBLEM", problem)

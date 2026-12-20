@@ -9,6 +9,7 @@ from datetime import timedelta
 
 #Third Party Libraries
 import pyodbc
+import pytest
 
 #Local Imports
 from app.environment import Environment
@@ -40,9 +41,10 @@ class Configure:
         self.calls.append((environment, token, routes is DISCORD_ROUTES, process))
         return list(self.problems)
 
-def start(conn, *, raw=None, configure=None, notes=None, connect=None, extra_problems=(), start_monitor=None):
+def start(conn, *, raw=None, configure=None, notes=None, connect=None, extra_problems=(), start_monitor=None,
+          env=PROD_PAPER):
     """Call start_process for the bot with fakes"""
-    return start_process("bot", PROD_PAPER, token="token", git_commit="c" * 40,
+    return start_process("bot", env, token="token", git_commit="c" * 40,
                          connect=connect or Connector(conn), notify=(notes or Notes()).send, raw=raw,
                          extra_problems=extra_problems, configure=configure or Configure(),
                          start_monitor=start_monitor or (lambda process: f"reader for {process}"))
@@ -60,6 +62,14 @@ def test_start_records_the_process_environment_and_commit(bot_conn):
     assert lifecycle(bot_conn, "restart_reason") == [("bot", None, "first start")]
     assert settings.cycle_seconds > 0
 
+@pytest.mark.parametrize(("env", "calls"), [(PROD_PAPER, 126), (DEV, 54)])
+def test_settings_are_checked_with_the_processs_environment(bot_conn, env, calls):
+    """Give a process its environment's share of the data plan's limit: prod 126 and dev 54 of the delayed plan's 180"""
+
+    settings, _ = start(bot_conn, env=env)
+
+    assert settings.data_max_calls == calls
+
 def test_settings_problems_are_recorded_and_alerted_once(bot_conn):
     """Save each settings problem in bot_events and send them in one critical alert; the bot runs on"""
     notes = Notes()
@@ -72,7 +82,8 @@ def test_settings_problems_are_recorded_and_alerted_once(bot_conn):
            "SCREENER_MAX_SECONDS": 30, "SCREENER_VERSION": "1.0.0", "LABEL_TIME_FRAME": "1Min",
            "LABEL_COST_PER_SHARE": 0.01, "LABEL_RETRY_DAYS": 3,
            "TRADING_ACCOUNT_MAX_CALLS": {"paper": 200, "live": 200},
-           "TRADING_CALL_SHARES": {"bot": 0.7, "fill_stream": 0.2}}
+           "TRADING_CALL_SHARES": {"bot": 0.7, "fill_stream": 0.2},
+           "DATA_CALL_SHARES": {"prod": 0.7, "dev": 0.3, "test": 0.3}}
 
     settings, _ = start(bot_conn, raw=raw, notes=notes, extra_problems=["Strategy class Broken couldn't be built"])
 

@@ -64,7 +64,7 @@ def create_alpaca_shd_client(api_key, secret_key, max_calls: int):
     Parameters:
         api_key (str): The Alpaca API key
         secret_key (str): The Alpaca secret key
-        max_calls (int): Calls a minute its rate limiter allows: the market data plan's data_max_calls
+        max_calls (int): Calls a minute its rate limiter allows: the environment's share of the market data plan's data_max_calls (AppSettings.data_max_calls)
 
     Returns:
         The StockHistoricalDataClient

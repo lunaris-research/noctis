@@ -107,7 +107,7 @@ def start_process(process: str, env: Environment, *, token: str | None, git_comm
     Returns:
         (AppSettings, the health reader; an EmptyReader when it couldn't start)
     """
-    settings, problems = check_app_settings(configured() if raw is None else raw)
+    settings, problems = check_app_settings(configured() if raw is None else raw, environment=env.name)
     problems = list(extra_problems) + problems
     try:
         routing = configure(env.discord, token, routes, process=process)
