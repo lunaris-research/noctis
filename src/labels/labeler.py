@@ -151,7 +151,9 @@ def _label(conn, buy: ShadowBuy, candles: pd.DataFrame, error: Exception | None,
             error = unreadable
     try:
         if simulated is not None:
-            if save_label(conn, buy.signal_id, simulated.pnl, simulated.exit_reason, LABEL_VERSION):
+            if save_label(conn, buy.signal_id, simulated.pnl, simulated.exit_reason, LABEL_VERSION,
+                          entry_price=simulated.entry_price, exit_price=simulated.exit_price,
+                          exit_at=simulated.exit_at, quantity=simulated.quantity):
                 conn.commit()
                 run.labeled += 1
         elif expired(buy, now, run.retry_days):

@@ -243,11 +243,13 @@ def test_money_columns_use_agreed_types(bot_conn):
     assert {(row.TABLE_NAME, row.COLUMN_NAME): (row.NUMERIC_PRECISION, row.NUMERIC_SCALE) for row in rows} == {
         ("audit_log", "alpaca_cash"): (19, 4),
         ("audit_log", "expected_cash"): (19, 4),
+        ("audit_log", "alpaca_equity"): (19, 4),
         ("cash_adjustments", "amount"): (19, 4),
     }
 
 @pytest.mark.parametrize("statement", ["UPDATE audit_log SET [status] = 'pass'", "UPDATE audit_log SET notes = 'x'",
-                                       "UPDATE audit_log SET alpaca_cash = 1"])
+                                       "UPDATE audit_log SET alpaca_cash = 1",
+                                       "UPDATE audit_log SET alpaca_equity = 1"])
 def test_bot_can_change_only_resolved_at(bot_conn, statement):
     """Let the bot set resolved_at and nothing else on a saved run, so a bug can't rewrite a result"""
     insert_audit(bot_conn, status="fail")

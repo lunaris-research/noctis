@@ -20,6 +20,7 @@ CLOSE_AT = datetime(2026, 12, 1, 20, 50, tzinfo=timezone.utc)
 """15:50 New York: the bot's end-of-day close time"""
 AS_OF = datetime(2026, 12, 1, 21, 15, tzinfo=timezone.utc)
 """After the close: every candle of the day is in"""
+EXITED_AT = datetime(2026, 12, 1, 16, 0, tzinfo=timezone.utc)
 
 def candles(*rows, start: str = "2026-12-01 15:15") -> pd.DataFrame:
     """Build 1Min candles from (open, high, low, close) rows, one minute apart from start (UTC)"""
@@ -67,6 +68,14 @@ def test_neither_by_the_close_time_exits_at_the_last_candles_close():
     result = run(QUIET_DAY)
     assert (result.entry_price, result.exit_price, result.exit_reason) == (100.0, 101.2, "end_of_day")
 
+def test_exit_at_is_the_start_of_the_candle_that_exits():
+    """Prove exit_at is the start of the exit candle (UTC) for a target, a stop and the end-of-day close"""
+    target = run(candles((100.0, 101.0, 99.5, 100.8), (100.8, 104.2, 100.5, 103.9)))
+    stop = run(candles((100.0, 100.6, 99.7, 100.4), (100.4, 100.6, 99.9, 100.1), (99.4, 99.9, 97.7, 97.9)))
+    assert target.exit_at == datetime(2026, 12, 1, 15, 16, tzinfo=timezone.utc)
+    assert stop.exit_at == datetime(2026, 12, 1, 15, 17, tzinfo=timezone.utc)
+    assert run(QUIET_DAY).exit_at == datetime(2026, 12, 1, 20, 49, tzinfo=timezone.utc)
+
 def test_neither_before_the_day_is_over_gives_no_exit_yet():
     """Prove a buy that hits nothing while the data hasn't reached the close time isn't labeled yet"""
     assert run(QUIET_DAY.iloc[:2], as_of=datetime(2026, 12, 1, 20, 49, tzinfo=timezone.utc)) is None
@@ -92,15 +101,15 @@ def test_candle_not_closed_yet_doesnt_count():
 
 def test_label_pnl_takes_the_cost_off_both_sides_per_share():
     """Prove label_pnl = (exit - entry - 2 x cost) x quantity, to four decimals"""
-    assert label_pnl(Exit(100.0, 98.0, "stop_loss"), quantity=3, cost_per_share=0.01) == Decimal("-6.0600")
-    assert label_pnl(Exit(100.0, 104.0, "take_profit"), quantity=3, cost_per_share=0.01) == Decimal("11.9400")
+    assert label_pnl(Exit(100.0, 98.0, "stop_loss", EXITED_AT), quantity=3, cost_per_share=0.01) == Decimal("-6.0600")
+    assert label_pnl(Exit(100.0, 104.0, "take_profit", EXITED_AT), quantity=3, cost_per_share=0.01) == Decimal("11.9400")
 
 def test_label_pnl_of_a_buy_sized_zero_counts_one_share():
     """Prove a shadow buy the sizer gave 0 shares is labeled as 1 share"""
-    assert label_pnl(Exit(10.0, 10.25, "end_of_day"), quantity=0, cost_per_share=0.01) == Decimal("0.2300")
+    assert label_pnl(Exit(10.0, 10.25, "end_of_day", EXITED_AT), quantity=0, cost_per_share=0.01) == Decimal("0.2300")
 
 @pytest.mark.parametrize("price", [float("nan"), float("inf")])
 def test_label_pnl_of_an_unreadable_price_raises_instead_of_saving_it(price):
     """Prove a NaN or infinite price from a bad candle raises ValueError instead of becoming a label"""
     with pytest.raises(ValueError, match="price"):
-        label_pnl(Exit(100.0, price, "end_of_day"), quantity=1, cost_per_share=0.01)
+        label_pnl(Exit(100.0, price, "end_of_day", EXITED_AT), quantity=1, cost_per_share=0.01)

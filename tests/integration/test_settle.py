@@ -627,6 +627,51 @@ def test_ended_stop_of_a_buy_whose_shares_are_sold_is_not_alerted(conn, alerts):
 
     assert alerts == []
 
+def settled_from(conn) -> dict:
+    """Return {client_order_id: settled_from} of every order that isn't a leg"""
+    rows = conn.execute("SELECT client_order_id, settled_from FROM orders WHERE parent_order_id IS NULL").fetchall()
+    return {row.client_order_id: row.settled_from for row in rows}
+
+@pytest.mark.parametrize("stuck_status", ["submitting", "unknown"])
+def test_settled_order_keeps_the_status_it_was_stuck_at(conn, alerts, stuck_status):
+    """Save the stuck status an order settled from, whether Alpaca has it or never got it"""
+    stuck_buys(conn, "momentum-AAPL-buy-1", "lost")
+    conn.execute("UPDATE orders SET [status] = ? WHERE parent_order_id IS NULL", stuck_status)
+
+    settle(conn, Alpaca(momentum_AAPL_buy_1=alpaca_buy()))
+
+    assert statuses(conn) == {"momentum-AAPL-buy-1": "filled", "lost": "not_sent"}
+    assert settled_from(conn) == {"momentum-AAPL-buy-1": stuck_status, "lost": stuck_status}
+
+def test_order_never_stuck_has_no_settled_from(conn, alerts):
+    """Leave settled_from empty on a buy whose missing legs are repaired: its answer wasn't lost"""
+    add_bracket(conn, add_strategy(conn), legs=False)
+
+    settle(conn, Alpaca(momentum_AAPL_buy_1=alpaca_buy()))
+
+    assert set(settled_from(conn).values()) == {None}
+
+class FillsThenAnswers(Alpaca):
+    """Fills the buy, as the fill stream books it, before Alpaca's lookup answers with the filled order"""
+
+    def __init__(self, conn):
+        super().__init__(momentum_AAPL_buy_1=alpaca_buy())
+        self.conn = conn
+
+    def find_order(self, client_order_id):
+        if not self.asked:
+            process_update(self.conn, fill("alpaca-buy-1", 10, "5.00", "fill-1", client_order_id=client_order_id), NOW)
+        return super().find_order(client_order_id)
+
+def test_order_the_fill_stream_moved_on_during_the_lookup_has_no_settled_from(conn, alerts):
+    """Leave settled_from empty when the fill stream, not settling, replaced the stuck status"""
+    stuck_buys(conn, "momentum-AAPL-buy-1")
+
+    settle(conn, FillsThenAnswers(conn))
+
+    assert statuses(conn) == {"momentum-AAPL-buy-1": "filled"}
+    assert settled_from(conn) == {"momentum-AAPL-buy-1": None}
+
 class FillsButIsNotFound(Alpaca):
     """Fills the buy, as the fill stream books it, while Alpaca's lookup answers that it has no such order"""
 
@@ -649,8 +694,9 @@ def test_buy_that_fills_during_the_lookup_never_becomes_not_sent(conn, alerts, s
 
     settled = settle(conn, FillsButIsNotFound(conn))
 
-    row = conn.execute("SELECT [status], filled_quantity FROM orders WHERE alpaca_order_id = 'alpaca-buy-1'").fetchone()
-    assert (tuple(row), settled) == (("filled", 10), [])
+    row = conn.execute("SELECT [status], filled_quantity, settled_from FROM orders "
+                       "WHERE alpaca_order_id = 'alpaca-buy-1'").fetchone()
+    assert (tuple(row), settled) == (("filled", 10, None), [])
     assert not [message for message in alerts if "Alpaca has no order" in message]
 
 def test_new_buy_alpaca_does_not_show_yet_is_asked_again_before_it_counts_as_not_sent(conn, alerts):

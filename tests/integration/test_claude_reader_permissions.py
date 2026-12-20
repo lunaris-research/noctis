@@ -33,6 +33,7 @@ HIDDEN_COLUMNS = [("strategies", "budget"),
                   ("account_activities", "raw_json"),
                   ("audit_log", "alpaca_cash"),
                   ("audit_log", "expected_cash"),
+                  ("audit_log", "alpaca_equity"),
                   ("audit_failures", "details"),
                   ("cash_adjustments", "amount")]
 
@@ -44,7 +45,8 @@ ALLOWED_COLUMNS = [("strategies", "strategy_id, strategy, time_frame, default_ho
                                "reason, generated_at, taken, [source], strategy_version, git_commit, "
                                "market_data_plan, data_feed, model_version, probability, label_source, "
                                "strategy_id, ticker_id, primary_skip_reason_id, feature_version, label_version, "
-                               "label_status, label_exit"),
+                               "label_status, label_exit, label_entry_price, label_exit_price, label_exit_at, "
+                               "label_quantity"),
                    ("signal_features", "feature_id, signal_id, [name], [value]"),
                    ("signal_skip_reasons", "signal_id, skip_reason_id"),
                    ("risk_decisions", "risk_decision_id, signal_id, sizer, sized_quantity, open_positions, "
@@ -59,7 +61,7 @@ ALLOWED_COLUMNS = [("strategies", "strategy_id, strategy, time_frame, default_ho
                    ("orders", "order_id, client_order_id, alpaca_order_id, side, requested_quantity, filled_quantity, "
                               "order_type, time_in_force, submitted_at, [status], request_price, filled_price, "
                               "reject_reason, strategy_id, ticker_id, signal_id, position_id, parent_order_id, "
-                              "exit_reason"),
+                              "exit_reason, settled_from"),
                    ("trades", "trade_id, alpaca_fill_id, side, quantity, filled_at, fill_price, time_frame, "
                               "exit_reason, position_id, order_id, corrects_trade_id"),
                    ("watchlist_history", "watchlist_history_id, [date], [source], selected, ticker_id, run_minute, "

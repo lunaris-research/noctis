@@ -15,16 +15,17 @@ import pandas as pd
 #Local Imports
 from data import to_minutes
 
-LABEL_VERSION = "1.1.0"
+LABEL_VERSION = "1.2.0"
 """The walk's version, saved with every label it works out"""
 FOUR_PLACES = Decimal("0.0001")
 
 @dataclass(frozen=True)
 class Exit:
-    """Where a simulated buy entered and left, and why it left"""
+    """Where a simulated buy entered and left, why it left, and the start of the candle it left in (UTC)"""
     entry_price: float
     exit_price: float
     exit_reason: str
+    exit_at: datetime
 
 def walk(candles: pd.DataFrame, *, time_frame: str, generated_at: datetime, stop: float | None, target: float | None,
          close_at: datetime, as_of: datetime) -> Exit | None:
@@ -50,12 +51,13 @@ def walk(candles: pd.DataFrame, *, time_frame: str, generated_at: datetime, stop
     entry = float(rows.iloc[0]["open"])
     for row in rows.itertuples():
         if stop is not None and row.low <= stop:
-            return Exit(entry, float(min(stop, row.open)), "stop_loss")
+            return Exit(entry, float(min(stop, row.open)), "stop_loss", row.timestamp.to_pydatetime())
         if target is not None and row.high >= target:
-            return Exit(entry, float(max(target, row.open)), "take_profit")
+            return Exit(entry, float(max(target, row.open)), "take_profit", row.timestamp.to_pydatetime())
     if as_of < close_at:
         return None
-    return Exit(entry, float(rows.iloc[-1]["close"]), "end_of_day")
+    last = rows.iloc[-1]
+    return Exit(entry, float(last["close"]), "end_of_day", last["timestamp"].to_pydatetime())
 
 def label_pnl(outcome: Exit, *, quantity: int, cost_per_share: float) -> Decimal:
     """Return the simulated buy's P/L after costs: (exit - entry - 2 x cost) x quantity

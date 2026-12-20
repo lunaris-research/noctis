@@ -60,8 +60,9 @@ def get_unlabeled_shadow_buys(conn) -> list:
                       target_price=None if row.target_price is None else float(row.target_price),
                       sized_quantity=row.sized_quantity) for row in rows]
 
-def save_label(conn, signal_id: int, label_pnl: Decimal, label_exit: str, label_version: str) -> bool:
-    """Save a simulated label on a signal that has none
+def save_label(conn, signal_id: int, label_pnl: Decimal, label_exit: str, label_version: str, *,
+               entry_price: Decimal, exit_price: Decimal, exit_at: datetime, quantity: int) -> bool:
+    """Save a simulated label and its simulated trade on a signal that has none
 
     A label is written once and never changed. Doesn't commit.
 
@@ -71,12 +72,18 @@ def save_label(conn, signal_id: int, label_pnl: Decimal, label_exit: str, label_
         label_pnl (Decimal): Its simulated P/L after costs, four places
         label_exit (str): How the simulated trade ended: "stop_loss", "take_profit" or "end_of_day"
         label_version (str): The labeler's LABEL_VERSION
+        entry_price (Decimal): The simulated trade's entry price
+        exit_price (Decimal): Its exit price
+        exit_at (datetime): The start of its exit candle, timezone-aware
+        quantity (int): Its size in shares, at least 1
 
     Returns:
         True if the label was saved, False if the signal already had a label or a label_status
     """
-    return _update(conn, "label_pnl = ?, label_exit = ?, label_source = 'simulated', label_version = ?",
-                   (label_pnl, label_exit, label_version), signal_id)
+    return _update(conn, "label_pnl = ?, label_exit = ?, label_entry_price = ?, label_exit_price = ?, "
+                   "label_exit_at = ?, label_quantity = ?, label_source = 'simulated', label_version = ?",
+                   (label_pnl, label_exit, entry_price, exit_price,
+                    exit_at.astimezone(timezone.utc).replace(tzinfo=None), quantity, label_version), signal_id)
 
 def save_label_status(conn, signal_id: int, status: str) -> bool:
     """Take a shadow buy off the labeler's list for good: SKIPPED or GIVEN_UP

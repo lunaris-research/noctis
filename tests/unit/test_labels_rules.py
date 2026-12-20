@@ -58,9 +58,15 @@ def test_a_strategy_not_loaded_or_a_day_not_in_the_calendar_isnt_a_skip():
     """Prove what may change later (a strategy loading again, a calendar reaching that day) is never a skip"""
     assert (check(asset_classes={}), check(calendar={})) == (None, None)
 
-def test_simulate_returns_the_label_and_how_the_trade_ended():
-    """Prove the label is (exit - entry - 2 x cost) x the shadow size, with the exit that ended it"""
-    assert run() == SimulatedLabel(Decimal("11.9400"), "take_profit")
+def test_simulate_returns_the_label_and_the_simulated_trade():
+    """Prove the label is (exit - entry - 2 x cost) x the shadow size, with the trade's exit, prices, time and size"""
+    assert run() == SimulatedLabel(Decimal("11.9400"), "take_profit", Decimal("100.0"), Decimal("104.0"),
+                                   datetime(2026, 12, 1, 15, 16, tzinfo=timezone.utc), 3)
+
+@pytest.mark.parametrize("sized", [0, None])
+def test_simulate_counts_a_buy_sized_zero_or_unsized_as_one_share(sized):
+    """Prove a shadow buy with 0 shares or no risk decision is simulated, and saved, as 1 share"""
+    assert run(replace(BUY, sized_quantity=sized)).quantity == 1
 
 @pytest.mark.parametrize("changes", [{"asset_classes": {}}, {"calendar": {}},
                                      {"as_of": datetime(2026, 12, 1, 15, 16, tzinfo=timezone.utc)}])

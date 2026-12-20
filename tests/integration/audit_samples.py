@@ -48,10 +48,11 @@ def dated_activity(activity_type, net_amount, on=DAY, number=1) -> dict:
             "date": on.isoformat(), "net_amount": str(net_amount), "status": "executed"}
 
 class FakeAuditBroker:
-    """Stands in for AlpacaBroker: lists the activities, cash and positions it was given, or raises"""
+    """Stands in for AlpacaBroker: lists the activities, cash, equity and positions it was given, or raises"""
 
-    def __init__(self, activities=(), cash="1000", positions=None, error=None):
+    def __init__(self, activities=(), cash="1000", positions=None, error=None, equity="1000"):
         self.activities = list(activities)
+        self.equity = Decimal(equity)
         self.cash = None if cash is None else Decimal(cash)
         self.positions = positions or {}
         self.error = error
@@ -68,7 +69,7 @@ class FakeAuditBroker:
 
     def get_account(self):
         self._check()
-        return BrokerAccount(Decimal("1000"), Decimal("1000"), Decimal("1000"), cash=self.cash)
+        return BrokerAccount(self.equity, Decimal("1000"), Decimal("1000"), cash=self.cash)
 
     def get_positions(self):
         self._check()

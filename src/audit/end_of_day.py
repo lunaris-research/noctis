@@ -412,7 +412,8 @@ def run_audit(conn, broker, audit_date: date, now: datetime, calendar: dict, *, 
                  + (f"; {len(carried)} unchecked share, cash or open-position problems carried from earlier runs" if carried
                     else ""))
         audit_id = insert_audit(conn, audit_date=audit_date, audit_type=audit_type, counts=counts, status=status,
-                                notes=notes, alpaca_cash=alpaca_cash, expected_cash=expected_cash)
+                                notes=notes, alpaca_cash=alpaca_cash, expected_cash=expected_cash,
+                                alpaca_equity=None if account is None else account.equity)
         insert_failures(conn, audit_id, failures)
         resolved, gone = _resolve_cleared(conn, {
             "audit_id": audit_id, "audit_date": audit_date, "share_mismatches": share_count,

@@ -24,6 +24,7 @@ A guide to the `labels` package and the label views: how each buy signal gets it
 | `sql/views.sql` | `v_signal_labels`, `v_training_signals` (and `v_feature_missing_rates`, see `docs/guides/ml.md`). |
 | `sql/migrations/015_model_slot_labels.sql` | `signals.label_version`; the `entry_model` skip code. |
 | `sql/migrations/018_label_exit.sql` | `signals.label_exit`: how a simulated trade ended (`stop_loss`, `take_profit`, `end_of_day`), only with a label; for the daily shadow summary. |
+| `sql/migrations/024_powerbi_data.sql` | `signals.label_entry_price`, `label_exit_price`, `label_exit_at`, `label_quantity`: the simulated trade behind each label, all four or none, only with a label. |
 
 The labeler lives in its own package, not in `ml/`, on purpose: everything in `ml/` runs at decision time and must never see the future, and the labeler's whole job is to look at candles **after** the signal. Keeping them apart means no feature can import code that reads future prices.
 
@@ -44,7 +45,7 @@ signal (buy) ──save─┤                                          ├──
 ```
 
 - **Live buys:** nothing is stored. `v_signal_labels` reads the closed position (derived values live in views). An open position, a buy that never filled, and every sell have no label.
-- **Shadow buys:** the labeler stores `label_pnl`, `label_exit` (how the simulated trade ended), `label_source = 'simulated'` and `label_version`, because candles can't be re-read from the database. Labels saved before `LABEL_VERSION` 1.1.0 have no `label_exit`. It writes once (`WHERE label_pnl IS NULL`) and never changes a label.
+- **Shadow buys:** the labeler stores `label_pnl`, `label_exit` (how the simulated trade ended), the simulated trade (`label_entry_price`, `label_exit_price`, `label_exit_at` = the start of the exit candle in UTC, `label_quantity` = the shadow size or 1), `label_source = 'simulated'` and `label_version`, because candles can't be re-read from the database. With them a simulated trade has a return %, holding time and exit day. Labels saved before `LABEL_VERSION` 1.1.0 have no `label_exit`, and before 1.2.0 no trade columns. It writes once (`WHERE label_pnl IS NULL`) and never changes a label.
 - **`v_signal_labels`** shows both kinds, one row per labeled buy. It shows P/L, so Claude's reader role can't read it.
 
 ---
@@ -127,7 +128,7 @@ A buy's state lives on its own row: labeled (`label_pnl`), skipped or given up (
 | `LABEL_TIME_FRAME` | `constants.py` | `"1Min"` | the candles walked; finer candles make "stop and target in one candle" rare. Intraday or built only. Not held to the plan's `min_time_frame_minutes`: the labeler reads past candles after the close, when the delayed plan's lag is over |
 | `LABEL_COST_PER_SHARE` | `constants.py` | `0.01` | placeholder slippage per share, charged on each side |
 | `LABEL_RETRY_DAYS` | `constants.py` | `3` | how long a buy waits for its exit before it's given up |
-| `LABEL_VERSION` | `labels/walk.py` | `"1.1.0"` | saved with every label; change it with any rule in section 3a: **major** for a rule that changes labels (entry price, stop / target order, cost per share, the exit time), **minor** for something new saved beside them (1.1.0: `label_exit`), **patch** for a bug fix (`docs/code_style.md`, "Versions") |
+| `LABEL_VERSION` | `labels/walk.py` | `"1.2.0"` | saved with every label; change it with any rule in section 3a: **major** for a rule that changes labels (entry price, stop / target order, cost per share, the exit time), **minor** for something new saved beside them (1.1.0: `label_exit`; 1.2.0: the trade columns), **patch** for a bug fix (`docs/code_style.md`, "Versions") |
 | `END_OF_DAY_CLOSE_MINUTES` | `constants.py` | `{"day": 10}` | the close time, by holding type; a holding type missing here is skipped |
 
 The three `LABEL_*` settings are checked at startup (`docs/guides/app.md` section 3a): a bad or missing one falls back to the value shown and is alerted, and the `LABELS` job passes the checked values in. **Changing `LABEL_COST_PER_SHARE` or `LABEL_TIME_FRAME` is a major `LABEL_VERSION` bump; move its fallback in `app/settings_check.py` `FALLBACKS` with it,** so a later bad edit falls back to the value the version means.
@@ -140,7 +141,7 @@ The labeler writes **only** the label columns of `signals`, each once (`bot_role
 
 | Column | Written when |
 |---|---|
-| `label_pnl`, `label_exit`, `label_source = 'simulated'`, `label_version` | A shadow buy gets its label |
+| `label_pnl`, `label_exit`, `label_entry_price`, `label_exit_price`, `label_exit_at`, `label_quantity`, `label_source = 'simulated'`, `label_version` | A shadow buy gets its label |
 | `label_status` (`skipped`, `given_up`) | A shadow buy can never be labeled, with a `bot_events` row (`shadow_label_skipped`, `shadow_label_given_up`) |
 
 Live buys store nothing: their labels come from closed positions, through `v_signal_labels` (section 1).
@@ -185,4 +186,4 @@ The full list of what a shadow buy can become is the table in section 3b. A run 
 - `pytest tests/unit/test_labels_walk.py`
 - `pytest tests/integration/test_labels_labeler.py tests/integration/test_label_views.py tests/integration/test_app_labels.py` (SQL Express)
 - Paper check (owner, counts only, after a session's close on dev):
-  - shadow buys by label state: `read_db.py "SELECT s.label_source, s.label_version, s.label_status, COUNT(s.signal_id) AS buys FROM signals s JOIN skip_reasons r ON r.skip_reason_id = s.primary_skip_reason_id WHERE s.side = 'buy' AND r.code = 'shadow' GROUP BY s.label_source, s.label_version, s.label_status" --db dev` (expect `simulated` / `1.1.0` for the day's buys; `skipped` / `given_up` for the ones taken off the list; all NULL only for buys still waiting)
+  - shadow buys by label state: `read_db.py "SELECT s.label_source, s.label_version, s.label_status, COUNT(s.signal_id) AS buys FROM signals s JOIN skip_reasons r ON r.skip_reason_id = s.primary_skip_reason_id WHERE s.side = 'buy' AND r.code = 'shadow' GROUP BY s.label_source, s.label_version, s.label_status" --db dev` (expect `simulated` / `1.2.0` for the day's buys; `skipped` / `given_up` for the ones taken off the list; all NULL only for buys still waiting)

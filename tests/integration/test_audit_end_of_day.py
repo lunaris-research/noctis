@@ -519,7 +519,15 @@ def test_past_day_without_the_now_checks_leaves_shares_and_cash_empty(conn, aler
     audit(conn, FakeAuditBroker(), alerts, notes, check_now=False)
 
     row, = audit_rows(conn)
-    assert (row.share_mismatches, row.alpaca_cash, row.expected_cash) == (None, None, None)
+    assert (row.share_mismatches, row.alpaca_cash, row.expected_cash, row.alpaca_equity) == (None, None, None, None)
+
+def test_audit_saves_alpacas_equity_from_the_account_it_reads(conn, alerts, notes):
+    """Save Alpaca's equity beside its cash, from the same account read"""
+
+    audit(conn, FakeAuditBroker(equity="1234.56"), alerts, notes)
+
+    row, = audit_rows(conn)
+    assert row.alpaca_equity == Decimal("1234.5600")
 
 def seed_cash_baseline(conn, cash="1000"):
     """Save an earlier passing run that read Alpaca's cash, as the starting point"""

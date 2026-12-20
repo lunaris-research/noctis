@@ -304,6 +304,8 @@ Why resending is safe even when a lookup fails: Alpaca refuses a second order wi
 | doesn't answer | unchanged; the pass stops and the rest wait for the next one | no |
 | refuses the lookup (any 4xx but 404, 401 and 403) | unchanged; the others still settle; tried again next cycle | critical, once, and once when it settles |
 
+A settled order keeps the status it was stuck at in `orders.settled_from` (`submitting` or `unknown`; migration 024), since its new status overwrites it: that's the only record that its answer was lost. Every other order leaves it NULL, including one the fill stream moved on while Alpaca was being asked.
+
 The 60 seconds leave room for `place_order`'s own retries (up to ~45 s). The engine calls it at the start of every cycle, so the first cycle after a restart settles what the last run left.
 
 **Missing legs.** When Alpaca's answer to a buy can't be saved, the fill stream can still move the buy on from `submitting`, and then its stop and target have no rows. The exits can't cancel a leg they don't know, and Alpaca refuses a sell while the legs hold the shares. So each pass also looks for bot buys with no leg rows that still work or hold shares, and asks Alpaca:

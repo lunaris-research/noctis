@@ -18,7 +18,7 @@ from notifications import send
 from storage.connections import is_connection_error, rollback_quietly
 from storage.exits import get_open_position, get_unfinished_cancels
 from storage.fills import FINAL_STATUSES, get_order_position, update_order_from_broker
-from storage.orders import DONE_STATUSES, get_buys_without_legs, get_stuck_orders, mark_not_sent
+from storage.orders import DONE_STATUSES, get_buys_without_legs, get_stuck_orders, mark_not_sent, save_settled_from
 
 class SettleWatch:
     """What settling remembers between passes, so each problem is alerted once (lost on a restart: alerted again)"""
@@ -78,7 +78,8 @@ def settle_stuck_orders(conn, broker, now: datetime | None = None, stuck_seconds
                         watch: SettleWatch | None = None) -> list:
     """Look up orders left at "submitting" or "unknown" and copy Alpaca's version onto them, then save missing legs
 
-    An order Alpaca has gets its ID, status and legs saved; one Alpaca never got becomes "not_sent". A buy that works
+    An order Alpaca has gets its ID, status and legs saved; one Alpaca never got becomes "not_sent". Either way
+    settled_from keeps the status it was stuck at. A buy that works
     or holds shares but has no leg rows gets them from Alpaca, linked to its position; when Alpaca has none either,
     that's alerted once and nothing is sold. Legs saved with the stop already ended while the buy holds shares are
     alerted too. If Alpaca doesn't answer, the pass stops there: the rest wait for the next pass, which asks about that
@@ -190,6 +191,7 @@ def _settle(conn, broker, row: dict, now: datetime) -> str | None:
     client_order_id, order_id = row["client_order_id"], row["order_id"]
     booked = []
     found = broker.find_order(client_order_id)
+    save_settled_from(conn, order_id, row["status"])
     if found is None:
         new_status = "not_sent"
         if not mark_not_sent(conn, order_id, row["status"]):
