@@ -30,7 +30,7 @@ from fills.handler import Alert
 from risk_samples import add_strategy, as_admin, ticker_id
 from storage.connections import to_db_time
 from storage.orders import insert_order
-from watchlist import Screened, ScreenerUnavailable, Watchlist, build_watchlist
+from watchlist import Candidate, Screened, ScreenerUnavailable, Watchlist, build_watchlist
 
 DOWN = pyodbc.OperationalError("08001", "TCP Provider: No connection could be made")
 RUN_0 = {"run_minute": 0, "screener_version": "1.0.0"}
@@ -226,14 +226,14 @@ def test_cycle_is_told_which_watchlist_tickers_the_screener_found(bot_conn):
 
 def save_runs(conn, *runs):
     """Save today's runs as the open did: MSFT and AAPL at the first, nothing new after"""
-    earlier = build_watchlist(conn, ["MSFT", "AAPL"], WEDNESDAY, "biggest-gainers", 3, 20, **RUN_0)
+    earlier = build_watchlist(conn, ["MSFT", "AAPL"], WEDNESDAY, 3, 20, **RUN_0)
     for run in runs:
-        earlier = build_watchlist(conn, [], WEDNESDAY, "biggest-gainers", 3, 20, earlier=earlier, run_minute=run,
+        earlier = build_watchlist(conn, [], WEDNESDAY, 3, 20, earlier=earlier, run_minute=run,
                                   screener_version="1.0.0")
 
 def popular(conn, *tickers):
     """Make tickers popular: screened on a day before Wednesday"""
-    build_watchlist(conn, list(tickers), WEDNESDAY - timedelta(days=1), "biggest-gainers", 3, 20, **RUN_0)
+    build_watchlist(conn, list(tickers), WEDNESDAY - timedelta(days=1), 3, 20, **RUN_0)
 
 def failing_screen(attempts: list, fails: int = 1, hits=("MSFT",)):
     """A screen that counts its calls and raises ScreenerUnavailable the first `fails` times"""
@@ -457,7 +457,7 @@ def test_screen_without_the_tradable_list_says_so(bot_conn):
     tick(bot_state(), run, at("09:30"))
 
     assert events(bot_conn, "watchlist_screened") == [
-        "2026-11-25 run 0: 1 hits, skipped tradable filter, screener 1.0.0"]
+        "2026-11-25 run 0: 1 hits, skipped tradable filter, screener 1.1.0"]
 
 def test_failed_restore_is_tried_again_before_any_screen(bot_conn):
     """Restore on the next tick when the database was down, so the open's saved run isn't screened again"""
@@ -548,7 +548,19 @@ def test_skipped_candidates_are_shown_and_recorded(bot_conn):
     tick(bot_state(), run, at("09:30"))
 
     assert any("skipped yfinance 2" in message for message in routines(notes))
-    assert events(bot_conn, "watchlist_screened") == ["2026-11-25 run 0: 1 hits, skipped yfinance 2, screener 1.0.0"]
+    assert events(bot_conn, "watchlist_screened") == ["2026-11-25 run 0: 1 hits, skipped yfinance 2, screener 1.1.0"]
+
+def test_a_run_saves_the_screens_candidates(bot_conn):
+    """Save the screen's hit values and rejected candidates with the run"""
+    candidates = (Candidate("MSFT", 5.0, 20.0, 10.0, 5_000_000.0), Candidate("CHEAP", 1.0, 30.0, rejected_by="price"))
+    run = services(bot_conn, **watchlist_job(screen=lambda: Screened(("MSFT",), {}, 1, candidates)))
+
+    tick(bot_state(), run, at("09:30"))
+
+    rows = bot_conn.execute("SELECT t.ticker, wh.float_shares, wh.rejected_by FROM watchlist_history wh JOIN tickers t "
+                            "ON t.ticker_id = wh.ticker_id WHERE wh.[source] IN ('screener', 'rejected') "
+                            "ORDER BY wh.watchlist_history_id").fetchall()
+    assert [tuple(row) for row in rows] == [("MSFT", 5_000_000, None), ("CHEAP", None, "price")]
 
 def test_yesterdays_watchlist_is_not_used_today(bot_conn):
     """Give the cycle no watchlist from an earlier day while today's can't be built"""

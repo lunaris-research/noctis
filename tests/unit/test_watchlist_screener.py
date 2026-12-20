@@ -12,7 +12,7 @@ import pytest
 import requests
 
 #Local Imports
-from watchlist import ScreenerUnavailable, screen
+from watchlist import Candidate, ScreenerUnavailable, screen
 from watchlist import screener as screener_module
 
 FILTERS = {"price_min": 2, "price_max": 20, "change_min": 10, "relative_volume_min": 5,
@@ -83,6 +83,67 @@ def test_hits_pass_every_filter_in_fmps_order():
                       volumes={"QUIET": 2.0}, floats={"HUGE": 50_000_000})
 
     assert run(lookups).hits == ("BBB", "AAA")
+
+def test_each_candidate_keeps_its_values_and_the_filter_that_removed_it():
+    """Keep every readable gainer in FMP's order with the values known when it was judged and the filter that removed it"""
+    lookups = Lookups([gainer("HIT"), gainer("CHEAP", price=1, change=5), gainer("SLOW", change=5), gainer("QUIET"),
+                       gainer("NEW"), gainer("HUGE"), gainer("NOFLOAT"), gainer("DOWN"), gainer("BUG")],
+                      volumes={"QUIET": 2.0, "NEW": None, "DOWN": ConnectionError("down"), "BUG": RuntimeError("bug")},
+                      floats={"HUGE": 50_000_000, "NOFLOAT": None})
+
+    assert run(lookups).candidates == (
+        Candidate("HIT", 5.0, 20.0, 10.0, 5_000_000, None),
+        Candidate("CHEAP", 1, 5, None, None, "price"),
+        Candidate("SLOW", 5.0, 5, None, None, "change"),
+        Candidate("QUIET", 5.0, 20.0, 2.0, None, "relative_volume"),
+        Candidate("NEW", 5.0, 20.0, None, None, "relative_volume"),
+        Candidate("HUGE", 5.0, 20.0, 10.0, 50_000_000, "float"),
+        Candidate("NOFLOAT", 5.0, 20.0, 10.0, None, "float"),
+        Candidate("DOWN", 5.0, 20.0, None, None, "lookup_failed"),
+        Candidate("BUG", 5.0, 20.0, None, None, "lookup_failed"),
+    )
+
+@pytest.mark.parametrize("shares", [float("nan"), float("inf")])
+def test_a_float_that_isnt_finite_is_kept_as_none(shares):
+    """Reject a candidate whose float isn't finite on the float filter and keep no float, so its row saves"""
+    lookups = Lookups([gainer("AAA"), gainer("BBB")], floats={"AAA": shares})
+
+    assert run(lookups).candidates[0] == Candidate("AAA", 5.0, 20.0, 10.0, None, "float")
+
+@pytest.mark.parametrize("shares", ["5000000", True])
+def test_a_float_of_the_wrong_type_is_a_failed_lookup(shares):
+    """Count a float that isn't a number as a failed yfinance read, so a format change isn't mistaken for a quiet day"""
+    lookups = Lookups([gainer("AAA"), gainer("BBB")], floats={"AAA": shares})
+
+    screened = run(lookups)
+
+    assert (screened.candidates[0], screened.skipped) == (Candidate("AAA", 5.0, 20.0, 10.0, None, "lookup_failed"),
+                                                          {"yfinance": 1})
+
+def test_a_failed_float_lookup_keeps_the_relative_volume_read_before_it():
+    """Keep the relative volume already read when the float lookup then fails"""
+    lookups = Lookups([gainer("AAA"), gainer("BBB")], floats={"AAA": ConnectionError("down")})
+
+    assert run(lookups).candidates[0] == Candidate("AAA", 5.0, 20.0, 10.0, None, "lookup_failed")
+
+def test_a_repeat_that_passes_replaces_one_that_failed():
+    """Screen a symbol FMP lists twice when either entry passes price and change, judged on the passing entry"""
+    lookups = Lookups([gainer("AAA", price=1), gainer("AAA"), gainer("BBB", change=5), gainer("BBB", price=1)])
+
+    screened = run(lookups)
+
+    assert (screened.hits, screened.candidates) == (("AAA",), (Candidate("AAA", 5.0, 20.0, 10.0, 5_000_000, None),
+                                                               Candidate("BBB", 5.0, 5, None, None, "change")))
+
+def test_candidates_left_at_the_time_limit_are_out_of_time():
+    """Mark candidates the time limit left unchecked out_of_time, keeping a relative volume read before time ran out"""
+    lookups = Lookups([gainer("AAA"), gainer("BBB"), gainer("CCC")], seconds=(0, 16, 0))
+
+    assert run(lookups, max_seconds=30).candidates == (
+        Candidate("AAA", 5.0, 20.0, 10.0, 5_000_000, None),
+        Candidate("BBB", 5.0, 20.0, 10.0, None, "out_of_time"),
+        Candidate("CCC", 5.0, 20.0, None, None, "out_of_time"),
+    )
 
 def test_fmp_outage_raises():
     """Raise ScreenerUnavailable when FMP doesn't answer, so the run is retried instead of looking like a quiet day"""

@@ -4,7 +4,7 @@ Screen for momentum tickers: Financial Modeling Prep (FMP) for today's gainers, 
 """
 
 #Standard Library
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import date, datetime
 from zoneinfo import ZoneInfo
 import math
@@ -30,6 +30,11 @@ UNREADABLE = "unreadable"
 YFINANCE = "yfinance"
 UNEXPECTED = "error"
 OUT_OF_TIME = "out_of_time"
+PRICE = "price"
+CHANGE = "change"
+RELATIVE_VOLUME = "relative_volume"
+FLOAT = "float"
+LOOKUP_FAILED = "lookup_failed"
 MIN_FAILED_FOR_OUTAGE = 2
 
 class ScreenerUnavailable(Exception):
@@ -42,14 +47,28 @@ LOOKUP_ERRORS = (YFinanceEmpty, requests.exceptions.RequestException, yf.excepti
                  OSError) + READ_ERRORS
 
 @dataclass(frozen=True)
+class Candidate:
+    """One readable FMP gainer: the values known when it was judged, and the filter that removed it (None for a hit)
+
+    rejected_by: price, change, relative_volume, float, lookup_failed or out_of_time.
+    """
+    symbol: str
+    price: float
+    gain_pct: float
+    relative_volume: float | None = None
+    float_shares: float | None = None
+    rejected_by: str | None = None
+
+@dataclass(frozen=True)
 class Screened:
-    """One screen's hits in FMP's order, the candidates skipped by cause, and how many lookups ran
+    """One screen's hits in FMP's order, the candidates skipped by cause, how many lookups ran, and every candidate
 
     Skip causes: unreadable, yfinance, error, out_of_time. Failed lookups count as run.
     """
     hits: tuple = ()
     skipped: dict = field(default_factory=dict)
     checked: int = 0
+    candidates: tuple = ()
 
     @property
     def failed(self) -> int:
@@ -178,24 +197,37 @@ def _is_number(value) -> bool:
     """Return True for a finite int or float that isn't a bool"""
     return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
 
-def _candidate(entry, filters: dict) -> tuple:
-    """Return (symbol, passes the price and change filters) for one FMP entry; raise one of READ_ERRORS if unreadable"""
+def _candidate(entry, filters: dict) -> Candidate:
+    """Return one FMP entry judged on the price and change filters; raise one of READ_ERRORS if unreadable"""
     symbol, price, change = entry["symbol"], entry["price"], entry["changesPercentage"]
     if not isinstance(symbol, str) or not symbol or not fits_ticker(symbol):
         raise ValueError(f"symbol {symbol!r}")
     if not _is_number(price) or not _is_number(change):
         raise ValueError(f"{symbol}: price {price!r}, change {change!r}")
-    return symbol, filters["price_min"] <= price <= filters["price_max"] and change > filters["change_min"]
+    rejected_by = (PRICE if not filters["price_min"] <= price <= filters["price_max"]
+                   else CHANGE if change <= filters["change_min"] else None)
+    return Candidate(symbol, price, change, rejected_by=rejected_by)
 
-def _check(symbol: str, filters: dict, relative_volume, float_shares, late) -> bool | None:
-    """Return whether a candidate passes the volume and float filters, None if time ran out; raise on a failed lookup"""
+def _check(records: dict, symbol: str, filters: dict, relative_volume, float_shares, late) -> str | None:
+    """Return what removed a candidate (OUT_OF_TIME included) or None, keeping values as read; raise on a failed lookup"""
     volume = relative_volume(symbol)
+    records[symbol] = replace(records[symbol], relative_volume=volume)
     if volume is None or volume <= filters["relative_volume_min"]:
-        return False
+        return RELATIVE_VOLUME
     if late():
-        return None
+        return OUT_OF_TIME
     shares = float_shares(symbol)
-    return shares is not None and filters["float_min"] <= shares <= filters["float_max"]
+    if shares is None or (isinstance(shares, float) and not math.isfinite(shares)):
+        return FLOAT
+    if not _is_number(shares):
+        raise ValueError(f"float {shares!r} isn't a number")
+    records[symbol] = replace(records[symbol], float_shares=shares)
+    return None if filters["float_min"] <= shares <= filters["float_max"] else FLOAT
+
+def _out_of_time(records: dict, symbols: list):
+    """Mark the candidates time ran out on"""
+    for symbol in symbols:
+        records[symbol] = replace(records[symbol], rejected_by=OUT_OF_TIME)
 
 def screen(filters: dict, max_seconds: float, *, gainers=get_gainers, relative_volume=get_relative_volume,
            float_shares=get_float_shares, clock=time.monotonic) -> Screened:
@@ -224,40 +256,45 @@ def screen(filters: dict, max_seconds: float, *, gainers=get_gainers, relative_v
     skipped = {}
     skip = lambda cause, count=1: skipped.__setitem__(cause, skipped.get(cause, 0) + count)
     entries = gainers(max_seconds)
-    candidates = []
+    records = {}
     for entry in entries:
         try:
-            symbol, passes = _candidate(entry, filters)
+            candidate = _candidate(entry, filters)
         except READ_ERRORS as error:
             health_log.warning(f"Screener skipped an unreadable FMP entry: {type(error).__name__}: {error}")
             skip(UNREADABLE)
             continue
-        if passes and symbol not in candidates:
-            candidates.append(symbol)
+        known = records.get(candidate.symbol)
+        if known is None or (known.rejected_by is not None and candidate.rejected_by is None):
+            records[candidate.symbol] = candidate
     if entries and skipped.get(UNREADABLE) == len(entries):
         raise ScreenerUnavailable(f"none of FMP's {len(entries)} entries could be read (unreadable)")
+    candidates = [symbol for symbol, candidate in records.items() if candidate.rejected_by is None]
     late = lambda: clock() - started > max_seconds
     hits, checked = [], 0
     for index, symbol in enumerate(candidates):
         if late():
             skip(OUT_OF_TIME, len(candidates) - index)
+            _out_of_time(records, candidates[index:])
             break
-        passes, failure = False, None
+        rejected_by, failure = None, None
         try:
-            passes = _check(symbol, filters, relative_volume, float_shares, late)
+            rejected_by = _check(records, symbol, filters, relative_volume, float_shares, late)
         except LOOKUP_ERRORS as error:
             health_log.warning(f"Screener skipped {symbol}: yfinance failed: {type(error).__name__}: {error}")
             failure = YFINANCE
         except Exception:
             health_log.exception(f"Screener skipped {symbol}: an unexpected error")
             failure = UNEXPECTED
-        if passes is None:
+        records[symbol] = replace(records[symbol], rejected_by=LOOKUP_FAILED if failure else rejected_by)
+        if rejected_by == OUT_OF_TIME:
             skip(OUT_OF_TIME, len(candidates) - index)
+            _out_of_time(records, candidates[index:])
             break
         checked += 1
         if failure:
             skip(failure)
-        elif passes:
+        elif rejected_by is None:
             hits.append(symbol)
     if candidates and not checked:
         raise ScreenerUnavailable(f"the {max_seconds}s time limit passed before any of {len(candidates)} candidates "
@@ -268,4 +305,4 @@ def screen(filters: dict, max_seconds: float, *, gainers=get_gainers, relative_v
                                   f"error {skipped.get(UNEXPECTED, 0)})")
     routine_log.info(f"Screener: {len(hits)} hits from {len(candidates)} candidates, skipped {skipped or 'none'}: "
                      f"{hits}")
-    return Screened(tuple(hits), skipped, checked)
+    return Screened(tuple(hits), skipped, checked, tuple(records.values()))

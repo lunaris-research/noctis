@@ -64,7 +64,7 @@ Other code imports only from `watchlist`:
 
 | Name | What it does | Called by |
 |---|---|---|
-| `screen(filters, max_seconds)` | One screen: FMP's gainers checked with yfinance; returns `Screened` (hits and skipped counts) or raises `ScreenerUnavailable` (section 6) | `main.py` builds it into the services; the watchlist job calls it |
+| `screen(filters, max_seconds)` | One screen: FMP's gainers checked with yfinance; returns `Screened` (hits, skipped counts and every `Candidate` with its values and the filter that removed it) or raises `ScreenerUnavailable` (section 6) | `main.py` builds it into the services; the watchlist job calls it |
 | `due_run(...)` | Which screener run is due now, or None (section 3d) | `app/jobs.py` |
 | `build_watchlist(conn, screened, today, ...)` | Today's list after one run; saves the run's hits and its `watchlist_screened` row (section 3c) | `app/jobs.py` |
 | `restore_watchlist(conn, today, ...)` | Today's list rebuilt from what was saved, after a restart | `app/jobs.py` |
@@ -133,8 +133,11 @@ Each change writes a `fill_override_changed` row in `bot_events` with the ticker
 
 1. **Load** inactive tickers and the ranked popular list. It asks for a full 20 popular tickers, in case some are also today's screener hits.
 2. **Combine** (`combine`): screener hits, then popular, skipping repeats and inactive tickers, cut at 20. Screener hits come first in the list, so the cap can only ever cut popular tickers (unless the screener alone finds more than 20).
-3. **Save every screener hit** to `watchlist_history`, with `selected` = whether it made the final list. A hit cut by the cap is still saved with `selected = 0`, so the screener's history is complete.
-4. **Record the run**: every hit is saved with its `run_minute` (which run found it) and `screener_version`, and one `bot_events` row `watchlist_screened` ("2026-11-25 run 15: 3 hits, skipped yfinance 2, screener 1.0.0") is saved even when the run found nothing, in the same transaction as its hits. A restart reads these rows to know which runs are done.
+3. **Save the run** to `watchlist_history` (section 5), each row with its `source`:
+   - every screener hit as `screener`, with `selected` = whether it made the final list (a hit cut by the cap is still saved, `selected = 0`) and the values the screener judged it on: FMP's price and gain %, the relative volume and the float;
+   - every popular ticker on the list as `popular` (`selected = 1`, no values), so each run's full list can be rebuilt later;
+   - every candidate the screen removed as `rejected` (`selected = 0`), with the values known when it was removed and `rejected_by`, the filter that removed it: `price`, `change`, `relative_volume`, `float`, `lookup_failed` (yfinance failed) or `out_of_time`. FMP's list for a past moment can't be fetched again, so this is the only record of what the screener turned down. A value too big for its column (DECIMAL(19,4), BIGINT) is saved empty and logged, so one odd candidate can't fail the run's save. A rejected candidate Alpaca can't trade is set `is_active = 0` at once (a `ticker_not_tradable` row, no alert), like a hit, so the next morning's sync has nothing to report.
+4. **Record the run**: every row is saved with its `run_minute` (which run found it) and `screener_version`, and one `bot_events` row `watchlist_screened` ("2026-11-25 run 15: 3 hits, skipped yfinance 2, screener 1.1.0") is saved even when the run found nothing, in the same transaction as its rows. A restart reads these rows to know which runs are done.
 5. **Log** one line to `routine.log`:
 
 ```
@@ -143,11 +146,11 @@ Watchlist 2026-11-02 run 0: 3 tickers (2 screened, 2 hits saved, 0 duplicates): 
 
 6. **Return** a `Watchlist`: `tickers` (the list, screener hits first) and `screened` (the hits that made it; the rest are the popular fill). The caller commits and sends the Discord message. The app keeps it for the day and passes it whole to each cycle (`CycleInputs.watchlist`), so the list and its screener hits can never drift apart, where they become the `screened` / `popular` features (`docs/guides/ml.md` section 3e). A ticker a strategy runs on only because it holds it is neither.
 
-**Popular fills are never saved as hits.** Ranking counts days in `watchlist_history`. If fills were saved, every popular ticker would gain a day just by being popular and rank itself higher forever.
+**Only `screener` rows count as days found.** Ranking, `v_ticker_stats` and the restart rebuild read only `source = 'screener'`. If popular rows counted, every popular ticker would gain a day just by being popular and rank itself higher forever.
 
 **Popular ranking counts days before today** (`get_popular_tickers(before=today)`), so today's own hits never move a ticker up and a rebuild later in the day ranks the same way.
 
-**After a restart**, the bot doesn't screen the runs already done: the gainers found later in the day would be different tickers. `restore_watchlist` returns a `Restored`: the list rebuilt from what today's runs saved (today's hits with `selected = 1`, each once in the order first saved, then the same popular fill, cut at the cap) and `runs`, the run minutes done today (from the `watchlist_screened` rows). With nothing saved today it's the popular fill alone and no runs, so the bot screens. A new day starts with an empty `Watchlist` until it's built.
+**After a restart**, the bot doesn't screen the runs already done: the gainers found later in the day would be different tickers. `restore_watchlist` returns a `Restored`: the list rebuilt from what today's runs saved (today's `screener` rows with `selected = 1`, each once in the order first saved, then the same popular fill, cut at the cap) and `runs`, the run minutes done today (from the `watchlist_screened` rows). With nothing saved today it's the popular fill alone and no runs, so the bot screens. A new day starts with an empty `Watchlist` until it's built.
 
 **Running the same run twice on the same day** is harmless: the second time its hits are duplicates (same date, ticker, source and run), so they're logged and skipped (`0 hits saved, 1 duplicates`).
 
@@ -181,7 +184,7 @@ earlier days:  04:00 ................ 09:40      (the same slots; a day with no 
 ratio = today's sum / average of the earlier days' sums
 ```
 
-So at the open the ratio is pre-market volume against earlier pre-markets, and at 09:45 it includes the first 15 minutes. It's None (the ticker is filtered out, not counted as a failure) with fewer earlier days than the lookback, no closed bar today yet, no earlier volume, or a volume that isn't a number. `SCREENER_VERSION` 1.0.0 is this rule.
+So at the open the ratio is pre-market volume against earlier pre-markets, and at 09:45 it includes the first 15 minutes. It's None (the ticker is filtered out, not counted as a failure) with fewer earlier days than the lookback, no closed bar today yet, no earlier volume, or a volume that isn't a number. A float that isn't finite (NaN, infinity) is treated like a missing one: filtered out, saved as no float. A float of the wrong type (text, true / false) counts as a failed yfinance read, so a format change is alerted like an outage, not mistaken for a quiet day. A relative volume read before a failed float lookup is still saved. When FMP lists a symbol twice, it's screened if either entry passes price and change. `SCREENER_VERSION` 1.0.0 is this rule; 1.1.0 (minor) adds the saved values and the `popular` and `rejected` rows, with the same filters.
 
 ---
 
@@ -220,9 +223,8 @@ calls = ceil(60 / CYCLE_SECONDS)                         one latest-price reques
 |---|---|---|
 | `MAX_TICKERS` | 20 | the most tickers per day (the data API budget can lower it for the day, section 3g) |
 | `MIN_TRADES_FOR_POPULAR` | 3 | closed trades needed before trade results affect ranking or blacklisting |
-| `SCREENER_SOURCE` | `"biggest-gainers"` | saved with each hit so different screeners can be told apart later |
 | `DEFAULT_FILTERS` | price 2-20, change > 10%, relative volume > 5, float 1-10M | what a gainer must pass to be a hit (relative volume: section 3e) |
-| `SCREENER_VERSION` | `"1.0.0"` | saved with each hit; bump it (`docs/code_style.md` "Versions") when the filters or source change, so hits picked by different rules stay apart |
+| `SCREENER_VERSION` | `"1.1.0"` | saved with each row; bump it (`docs/code_style.md` "Versions") when the filters or source change, so hits picked by different rules stay apart |
 | `SCREEN_RUN_MINUTES` | `(0, 15)` | when the screener runs, in minutes after the calendar's open (half days work); each from 0 to 1439 |
 | `SCREEN_RETRY_MINUTES` | 15 | how long a failed screen waits before it's tried again |
 | `SCREENER_MAX_SECONDS` | 30 | the longest one screen may take: FMP's answer (retries included) and the candidates; candidates not checked by then are skipped and counted. Must be under `CYCLE_SECONDS`; a bad value falls back to 30 or half a cycle, whichever is less |
@@ -232,7 +234,7 @@ calls = ceil(60 / CYCLE_SECONDS)                         one latest-price reques
 | `YFINANCE_INFO_SECONDS` | 120 | the longest the float lookup can realistically take (`get_info` takes no timeout; in yfinance 0.2.58 it makes several requests of up to 30 s each), used to stop screening early enough before the sweep |
 | `RELATIVE_VOLUME_LOOKBACK_DAYS`, `RELATIVE_VOLUME_INTERVAL` | 10, `"5m"` | the earlier days relative volume averages, and the bar size it reads (section 3e) |
 
-All but `MAX_TICKERS`, `MIN_TRADES_FOR_POPULAR`, `SCREENER_SOURCE` and `DEFAULT_FILTERS` are checked at startup (`docs/guides/app.md` section 3a): a bad value falls back with a critical alert.
+All but `MAX_TICKERS`, `MIN_TRADES_FOR_POPULAR` and `DEFAULT_FILTERS` are checked at startup (`docs/guides/app.md` section 3a): a bad value falls back with a critical alert.
 
 ---
 
@@ -247,13 +249,13 @@ All but `MAX_TICKERS`, `MIN_TRADES_FOR_POPULAR`, `SCREENER_SOURCE` and `DEFAULT_
 | `is_active` | **tradability.** 0 = Alpaca says it can't be traded (delisted, halted, unsupported) | the bot, from Alpaca's tradable list each morning (both ways), and at once on a not-tradable rejection |
 | `fill_override` | **your performance call.** NULL = automatic, 0 = blacklisted from popular fill, 1 = allowed | only you. The database refuses the bot. |
 
-**`watchlist_history`:** one row per screener hit per day and run: date, ticker, source, `run_minute`, `screener_version`, and `selected` (did it make the final list).
+**`watchlist_history`:** one row per ticker per day, run and source (section 3c): date, ticker, `source` (`screener`, `popular` or `rejected`), `run_minute`, `screener_version`, `selected` (did it make the final list), and for screener and rejected rows `price`, `gain_pct`, `relative_volume` and `float_shares` (empty when not known) plus `rejected_by` on rejected rows. Rows saved before `SCREENER_VERSION` 1.1.0 are all `screener` rows with no values (migration 025 renamed their old source, `biggest-gainers`).
 
 **`v_ticker_stats`:** a view that adds everything up per ticker. This is where you look before deciding on a manual override:
 
 | column | meaning |
 |---|---|
-| `days_appeared` | days the screener found it |
+| `days_appeared` | days the screener found it (`screener` rows only) |
 | `days_selected` | days it made the final list from the screener |
 | `last_appeared` | most recent screener day |
 | `closed_positions` | closed trades |
@@ -270,7 +272,7 @@ SELECT * FROM v_ticker_stats ORDER BY days_appeared DESC;
 
 | event | when |
 |---|---|
-| `watchlist_screened` | every saved screener run, even one with no hits ("2026-11-25 run 15: 3 hits, skipped yfinance 2, screener 1.0.0"); a restart reads them to know which runs are done |
+| `watchlist_screened` | every saved screener run, even one with no hits ("2026-11-25 run 15: 3 hits, skipped yfinance 2, screener 1.1.0"); a restart reads them to know which runs are done |
 | `ticker_not_tradable` / `ticker_tradable` | a ticker switched off or back on by the daily sync, or a screener hit Alpaca can't trade (`docs/guides/order_review.md` section 3e) |
 | `data_budget_capped` | the data API budget capped the list for the day (section 3g) |
 

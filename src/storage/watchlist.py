@@ -16,6 +16,11 @@ from storage.connections import is_duplicate_error
 from storage.events import SCREENED_EVENT
 
 SCREENER_VERSION_LENGTH = 20
+SCREENER = "screener"
+POPULAR = "popular"
+REJECTED = "rejected"
+DECIMAL_LIMIT = 10 ** 15 - 1
+BIGINT_LIMIT = 2 ** 63
 RUN_DETAIL = re.compile(r"\d{4}-\d{2}-\d{2} run (\d+):")
 
 def get_or_create_ticker(conn, ticker, today):
@@ -50,8 +55,16 @@ def get_or_create_ticker(conn, ticker, today):
         db_log.info(f"{ticker} succesfully created at {today}")
     return ticker_id
 
-def insert_watchlist_hit(conn, ticker, today, source, selected, *, run_minute: int, screener_version: str):
-    """Save one screener hit to watchlist_history
+def _fitting(ticker: str, name: str, value, limit: int):
+    """Return the value, or None (logged) when it's too big for its column"""
+    if value is None or abs(value) < limit:
+        return value
+    db_log.warning(f"watchlist_history: {ticker} {name} {value!r} doesn't fit its column; saved empty")
+    return None
+
+def insert_watchlist_hit(conn, ticker, today, source, selected, *, run_minute: int, screener_version: str,
+                         price=None, gain_pct=None, relative_volume=None, float_shares=None, rejected_by=None):
+    """Save one watchlist_history row: a screener hit, a popular fill or a rejected candidate
 
     Creates the ticker first if needed. A repeat of the same (date, ticker, source, run_minute)
     is logged and skipped. Doesn't commit.
@@ -60,10 +73,15 @@ def insert_watchlist_hit(conn, ticker, today, source, selected, *, run_minute: i
         conn (Connection): An open database connection
         ticker (str): The ticker symbol
         today (date): The New York trading date of the hit
-        source (str): Which screener found it, e.g. "biggest-gainers"
+        source (str): SCREENER, POPULAR or REJECTED
         selected (bool): True if the ticker made the final watchlist
         run_minute (int): The run that found it, in minutes after the open (SCREEN_RUN_MINUTES)
         screener_version (str): SCREENER_VERSION, the filters and source that picked it
+        price (float | None): FMP's price when screened
+        gain_pct (float | None): FMP's gain % when screened
+        relative_volume (float | None): The relative volume the screener read
+        float_shares (float | None): The float the screener read
+        rejected_by (str | None): The filter that removed a rejected candidate
 
     Returns:
         True if saved, False if it was a duplicate
@@ -73,12 +91,16 @@ def insert_watchlist_hit(conn, ticker, today, source, selected, *, run_minute: i
     """
     cursor = conn.cursor()
     ticker_id = get_or_create_ticker(conn, ticker, today)
+    values = {"price": price, "gain_pct": gain_pct, "relative_volume": relative_volume}
+    values = {name: _fitting(ticker, name, value, DECIMAL_LIMIT) for name, value in values.items()}
+    shares = _fitting(ticker, "float_shares", float_shares, BIGINT_LIMIT)
 
     try:
         cursor.execute(
-            "INSERT INTO watchlist_history ([date], [source], selected, ticker_id, run_minute, screener_version) "
-            "VALUES (?, ?, ?, ?, ?, ?)",
-            (today, source, selected, ticker_id, run_minute, screener_version)
+            "INSERT INTO watchlist_history ([date], [source], selected, ticker_id, run_minute, screener_version, price, "
+            "gain_pct, relative_volume, float_shares, rejected_by) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (today, source, selected, ticker_id, run_minute, screener_version, values["price"], values["gain_pct"],
+             values["relative_volume"], None if shares is None else int(shares), rejected_by)
         )
         db_log.debug(f"Added {ticker} to watchlist_history")
     except IntegrityError as e:
@@ -109,13 +131,13 @@ def get_popular_tickers(conn, limit, min_trades, before: date | None = None):
     cursor.execute(
         "SELECT TOP (?) s.ticker FROM v_ticker_stats s "
         "CROSS APPLY (SELECT COUNT(DISTINCT w.[date]) AS days FROM watchlist_history w "
-        "WHERE w.ticker_id = s.ticker_id AND w.[date] < ?) d "
+        "WHERE w.ticker_id = s.ticker_id AND w.[source] = ? AND w.[date] < ?) d "
         "WHERE s.is_active = 1 AND d.days > 0 "
         "AND ISNULL(s.fill_override, "
         "CASE WHEN s.closed_positions >= ? AND s.total_realized_pnl < 0 THEN 0 ELSE 1 END) = 1 "
         "ORDER BY d.days DESC, "
         "CASE WHEN s.closed_positions >= ? THEN s.profitable_trades ELSE 0 END DESC, s.ticker",
-        (limit, before or date.max, min_trades, min_trades),
+        (limit, SCREENER, before or date.max, min_trades, min_trades),
     )
     return [row[0] for row in cursor.fetchall()]
 
@@ -131,7 +153,7 @@ def get_day_hits(conn, day: date) -> list:
     """
     rows = conn.cursor().execute(
         "SELECT t.ticker, wh.selected FROM watchlist_history wh JOIN tickers t ON t.ticker_id = wh.ticker_id "
-        "WHERE wh.[date] = ? ORDER BY wh.watchlist_history_id", (day,)).fetchall()
+        "WHERE wh.[date] = ? AND wh.[source] = ? ORDER BY wh.watchlist_history_id", (day, SCREENER)).fetchall()
     return [(row.ticker, bool(row.selected)) for row in rows]
 
 def get_inactive_tickers(conn):
