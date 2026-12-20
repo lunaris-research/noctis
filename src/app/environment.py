@@ -16,7 +16,7 @@ from dotenv import dotenv_values
 #Local Imports
 import credentials
 from config.constants import (DEFAULT_ENVIRONMENT, DEV_DATABASE, DEV_DB_SERVERS, DISCORD_ROUTES, ENVIRONMENT_FILES,
-                              ENVIRONMENT_VARIABLE, REFUSAL_SECRETS_SOURCE, REFUSED_EXIT_CODE)
+                              ENVIRONMENT_VARIABLE, REFUSAL_SECRETS_SOURCES, REFUSED_EXIT_CODE)
 from config.settings import ALLOWED_TRADING_MODES
 from logger import health_log, mask
 from notifications import configure as configure_notifications
@@ -25,7 +25,7 @@ from storage.connections import DATABASE_SETTINGS, database_setting_problems
 
 REPO_DIR = Path(__file__).resolve().parent.parent.parent
 DEV_ENVIRONMENTS = ("dev", "test")
-FILE_ONLY_SETTINGS = ("TRADING_MODE", "SECRETS_SOURCE") + DATABASE_SETTINGS
+FILE_ONLY_SETTINGS = ("TRADING_MODE", "SECRETS_SOURCE", credentials.VAULT_URL_SETTING) + DATABASE_SETTINGS
 ENV_FLAG = "--env"
 
 class IdentityError(Exception):
@@ -153,11 +153,18 @@ def load_environment(name: str, *, root: Path = REPO_DIR, environ=os.environ,
     trading_mode = _pick(environ, "TRADING_MODE", ALLOWED_TRADING_MODES, file_name)
     try:
         source = _pick(environ, "SECRETS_SOURCE", tuple(credentials.STORES), file_name)
+        if source == credentials.KEY_VAULT_SOURCE and name in DEV_ENVIRONMENTS:
+            raise IdentityError(f"{name} can't read secrets from Key Vault (it holds prod's keys); set SECRETS_SOURCE "
+                                f"in {file_name} to keyring")
         configure(name, source)
         _check_dev_guard(name, trading_mode, environ)
     except IdentityError as error:
         error.trading_mode = trading_mode
         raise
+    if source == credentials.KEY_VAULT_SOURCE and not credentials.VAULT_URL_PATTERN.fullmatch(
+            environ.get(credentials.VAULT_URL_SETTING, "")):
+        problems.append(f"{credentials.VAULT_URL_SETTING} is missing or isn't a Key Vault address "
+                        "(https://<name>.vault.azure.net/) in the settings file; secrets can't be read until it's set")
     problems += database_setting_problems(environ)
     return Environment(name=name, trading_mode=trading_mode, settings_file=file_name, problems=tuple(problems))
 
@@ -224,7 +231,7 @@ def _prepare_refusal_alert(process: str, name: str, error: IdentityError, config
         return
     try:
         if not credentials.is_configured():
-            configure(name, REFUSAL_SECRETS_SOURCE)
+            configure(name, REFUSAL_SECRETS_SOURCES[name])
         configure_notifications(refusal_channel(name, error), credentials.get("DISCORD_BOT_TOKEN"), DISCORD_ROUTES,
                                 process=process, save_failed=False)
     except Exception as failure:
@@ -237,7 +244,7 @@ def enter_environment(process: str, argv: list, *, environ=os.environ, load=load
     """Pick and load a process's environment, refusing to start (exit 78) on an identity problem
 
     A refusal that came before the environment's own store was set (a missing file, a bad TRADING_MODE or
-    SECRETS_SOURCE) first points credentials at REFUSAL_SECRETS_SOURCE for a known environment name. Then
+    SECRETS_SOURCE) first points credentials at the environment's store in REFUSAL_SECRETS_SOURCES. Then
     notifications are set up for that environment's channels with the bot token from the store, so the alert goes to
     its critical channel (refusal_channel). An unknown name has no store or channel: its refusal is only logged.
 

@@ -23,6 +23,10 @@ DEV_SETTINGS = {"TRADING_MODE": "paper", "SECRETS_SOURCE": "keyring", "DB_SERVER
                 "DB_NAME": "noctis_dev", "DB_USER": "noctis_bot", "DB_TRUST_SERVER_CERT": "yes"}
 PROD_SETTINGS = {**DEV_SETTINGS, "TRADING_MODE": "live", "DB_SERVER": "noctis.database.windows.net",
                  "DB_NAME": "noctis", "DB_TRUST_SERVER_CERT": "no"}
+VAULT_URL = "https://noctis-example.vault.azure.net/"
+PROD_VAULT_SETTINGS = {**PROD_SETTINGS, "SECRETS_SOURCE": "keyvault", "KEY_VAULT_URL": VAULT_URL}
+KEY_VAULT_URL_PROBLEM = ("KEY_VAULT_URL is missing or isn't a Key Vault address (https://<name>.vault.azure.net/) in "
+                         "the settings file; secrets can't be read until it's set")
 DEV = Environment(name="dev", trading_mode="paper", settings_file=".env.dev")
 
 class FakeDiscord:
@@ -192,6 +196,45 @@ def test_unknown_secrets_source_refuses(tmp_path, source):
     with pytest.raises(IdentityError, match=f"SECRETS_SOURCE {source!r} in .env.dev isn't one of"):
         load(tmp_path, settings={**DEV_SETTINGS, "SECRETS_SOURCE": source}, configure=configure)
     assert configure.calls == []
+
+@pytest.mark.parametrize("name, file_name", [("dev", ".env.dev"), ("test", ".env.test")])
+def test_dev_and_test_refuse_key_vault(tmp_path, name, file_name):
+    """Refuse SECRETS_SOURCE keyvault outside prod, before configuring credentials, so dev can't read prod's keys"""
+    configure = Configure()
+
+    with pytest.raises(IdentityError, match=f"{name} can't read secrets from Key Vault"):
+        load(tmp_path, name=name, file_name=file_name, configure=configure,
+             settings={**DEV_SETTINGS, "SECRETS_SOURCE": "keyvault", "KEY_VAULT_URL": VAULT_URL})
+    assert configure.calls == []
+
+def test_prod_reads_its_secrets_from_key_vault(tmp_path):
+    """Point prod's credentials at Key Vault and load KEY_VAULT_URL, with no problem"""
+    env, environ, configure = load(tmp_path, name="prod", file_name=".env", settings=PROD_VAULT_SETTINGS)
+
+    assert (configure.calls, environ["KEY_VAULT_URL"], env.problems) == ([("prod", "keyvault")], VAULT_URL, ())
+
+@pytest.mark.parametrize("url", ["", "http://noctis-example.vault.azure.net/", "https://example.com/",
+                                 "https://noctis-example.vault.azure.net/secrets"])
+def test_missing_or_bad_key_vault_url_is_a_problem(tmp_path, url):
+    """Report a missing or malformed KEY_VAULT_URL as a startup problem, without its value"""
+    env, _, _ = load(tmp_path, name="prod", file_name=".env", settings={**PROD_VAULT_SETTINGS, "KEY_VAULT_URL": url})
+
+    assert env.problems == (KEY_VAULT_URL_PROBLEM,)
+
+def test_key_vault_url_only_in_the_shell_is_dropped_and_reported(tmp_path):
+    """Never take the vault's address from the shell: drop it and report it missing"""
+    settings = {name: value for name, value in PROD_VAULT_SETTINGS.items() if name != "KEY_VAULT_URL"}
+
+    env, environ, _ = load(tmp_path, name="prod", file_name=".env", settings=settings,
+                           environ={"KEY_VAULT_URL": VAULT_URL})
+
+    assert ("KEY_VAULT_URL" in environ, env.problems) == (False, (KEY_VAULT_URL_PROBLEM,))
+
+def test_keyring_prod_does_not_need_a_key_vault_url(tmp_path):
+    """Ask for KEY_VAULT_URL only when the secrets come from Key Vault"""
+    env, _, _ = load(tmp_path, name="prod", file_name=".env", settings=PROD_SETTINGS)
+
+    assert env.problems == ()
 
 @pytest.mark.parametrize("name, file_name", [("dev", ".env.dev"), ("test", ".env.test")])
 def test_dev_and_test_refuse_the_live_account(tmp_path, name, file_name):
@@ -385,6 +428,16 @@ def test_refusal_before_the_store_is_set_sets_it_up_for_the_alert():
 
     assert (calls, codes) == ([("test", DEV_SETTINGS["SECRETS_SOURCE"])], [78])
 
+def test_prod_refusal_reads_its_bot_token_from_key_vault():
+    """Point a prod refusal at Key Vault, where prod's bot token lives on the VM"""
+    calls = []
+
+    enter_environment("bot", ["--env", "prod"], environ={}, load=failing_load("TRADING_MODE 'Lvie' in .env"),
+                      configure=lambda name, source: calls.append((name, source)), notify=posted,
+                      exit=lambda code: None)
+
+    assert calls == [("prod", "keyvault")]
+
 def test_refusal_of_an_unknown_environment_sets_up_no_store():
     """Leave credentials alone for an unknown environment name (there's no service to read)"""
     calls = []
@@ -429,9 +482,10 @@ def test_refusal_alert_goes_to_the_critical_channel_through_the_bot(fake_store):
     assert (discord.posts, codes) == ([(critical_url("dev"), {"Authorization": "Bot fake-bot-token"})], [78])
 
 @pytest.mark.parametrize("trading_mode, channel", [("paper", "paper"), ("live", "live"), (None, "live")])
-def test_prod_refusal_goes_to_its_trading_modes_channel(fake_store, trading_mode, channel):
+def test_prod_refusal_goes_to_its_trading_modes_channel(fake_store, monkeypatch, trading_mode, channel):
     """Send prod's refusal to the trading mode its settings file named, or to live when it named none it could read"""
     fake_store({"DISCORD_BOT_TOKEN": "fake-bot-token"}, environment="prod")
+    monkeypatch.setitem(environment.REFUSAL_SECRETS_SOURCES, "prod", "keyring")
     discord = FakeDiscord()
 
     enter_environment("bot", ["--env", "prod"], environ={},
