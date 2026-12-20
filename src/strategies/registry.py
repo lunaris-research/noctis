@@ -14,6 +14,7 @@ from storage.strategies import (SEEDED_STRATEGIES, count_open_positions, count_w
 from strategies.base import Strategy
 
 STRATEGY_SKIPPED = "strategy_skipped"
+STRATEGY_LOADED = "strategy_loaded"
 
 def compare_with_row(strategy, row_name: str, row: dict) -> list:
     """Return every difference between a strategy's settings and its strategies row
@@ -201,6 +202,28 @@ def load_strategies(conn, strategies: list, profile: dict) -> tuple:
 
     health_log.info(f"Strategies loaded: {len(runnable)} can run ({sorted(runnable)}), {len(skipped)} skipped")
     return runnable, skipped
+
+def save_loaded(conn, runnable: dict) -> list:
+    """Save one strategy_loaded event per runnable strategy, with its strategy_id and VERSION; doesn't commit
+
+    A runnable strategy's name is its row's (startup skips any other), so a missing row means it was removed since.
+
+    Parameters:
+        conn (Connection): An open database connection
+        runnable (dict): {name: Strategy} from load_strategies
+
+    Returns:
+        The names with no strategies row, left out and logged
+    """
+    rows = get_strategy_rows(conn) if runnable else {}
+    missing = []
+    for name, strategy in runnable.items():
+        if name not in rows:
+            health_log.warning(f"strategy_loaded not saved for {name}: it has no strategies row")
+            missing.append(name)
+            continue
+        insert_bot_event(conn, STRATEGY_LOADED, details=strategy.VERSION, strategy_id=rows[name]["strategy_id"])
+    return missing
 
 def skip_alert(skipped: list) -> str | None:
     """Return the Discord message for the skipped strategies

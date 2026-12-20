@@ -58,6 +58,7 @@ Other code imports only from `risk`:
 | `decide(request, context)` | Sizes a buy and runs every guardrail; returns a `Decision` (quantity and skip codes) | `order_review/review.py` |
 | `decide_sell(mode, held, broker)` | The one sell rule: the smaller of the database's shares and Alpaca's, or a skip | `engine/orders.py` |
 | `save_risk_decision(...)` | Saves what risk knew when it decided one signal (section 5) | `engine/saving.py` |
+| `limits_in_effect(trading_mode)` | The limits in effect as a plain dict (a copy), saved as the `risk_limits` row each trading day (section 5) | `app/jobs.py` |
 | `RiskRequest`, `Decision`, `RiskContext` and its parts | The shapes going in and out | the engine and `order_review` |
 
 A buy goes through `decide` only by way of `order_review.review_order`, which adds the pre-order checks (`docs/guides/order_review.md`). Risk never fetches its own data: everything it needs is in the `RiskContext` the cycle built.
@@ -296,6 +297,15 @@ All in **dollars**, so any % can be worked out later (`strategy_daily_pnl / trad
 `risk_decision_parameters`, one row per parameter used: `position_fraction` always, plus `drawdown_limit` (live strategies) and `cooldown_<reason>` (after an exit from that ticker today), each with what was proposed, what was used, and whether it was clamped, rate limited or fell back.
 
 The decision's time is its signal's `generated_at`.
+
+**The limits in effect**, each trading day (and again after a restart): a `risk_limits` row in `bot_events` whose details are `limits_in_effect(trading_mode)` as JSON. It has the hard limits (`max_leverage`, `max_open_positions`, `max_positions_per_ticker`, `max_ticker_fraction`, `max_order_fraction`, `daily_halt_limits`, `kill_switch_fraction`, `shadow_budget`), the trading mode's `risk_equity_cap`, and `risk_parameters` (each tunable one's provider, value, bounds and daily change). A headroom chart uses the newest row of each day; a restart can add a second one, and a limit changes only with a restart. Each row's top-level limits:
+
+```sql
+SELECT e.occurred_at, j.[key] AS limit_name, j.value
+FROM bot_events e
+CROSS APPLY OPENJSON(e.details) j
+WHERE e.event_type = 'risk_limits' AND j.type <> 5;  -- 5 = object: daily_halt_limits and risk_parameters need a second OPENJSON
+```
 
 ### Example analysis queries (SQL practice)
 

@@ -299,6 +299,23 @@ def test_model_that_cant_be_built_falls_back_to_pass_all():
     assert (settings.entry_model.NAME, type(settings.entry_model)) == ("pass_all", PassAll)
     assert len(problems) == 1 and "broken" in problems[0] and "FileNotFoundError" in problems[0]
 
+class NoVersion(PassAll):
+    """Fake entry model with no VERSION"""
+    VERSION = None
+
+class NumberName(PassAll):
+    """Fake entry model whose NAME isn't text"""
+    NAME = 7
+
+@pytest.mark.parametrize("model", [NoVersion, NumberName])
+def test_model_without_a_text_name_and_version_falls_back_to_pass_all(model):
+    """Replace a model that can't say what it is by pass_all and report it, since its version is saved"""
+    settings, problems = check_app_settings(with_value("ENTRY_MODEL", "nameless"),
+                                            entry_models={**ENTRY_MODELS, "nameless": model})
+
+    assert (type(settings.entry_model), len(problems)) == (PassAll, 1)
+    assert "nameless" in problems[0] and "NAME and VERSION" in problems[0]
+
 WATCHDOG = {"WATCHDOG_START": "09:15", "WATCHDOG_END": "16:15", "WATCHDOG_STALE_MINUTES": 10}
 
 def test_watchdog_settings_are_kept_when_good():

@@ -19,6 +19,8 @@ DIGEST_SENT = "digest_sent"
 MODE_CHANGED = "mode_changed"
 SCREENED_EVENT = "watchlist_screened"
 FILL_CATCH_UP = "fill_catch_up"
+ENTRY_MODEL_LOADED = "entry_model_loaded"
+RISK_LIMITS = "risk_limits"
 
 @dataclass(frozen=True)
 class LifecycleEvent:

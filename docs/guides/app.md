@@ -122,11 +122,12 @@ The checked values reach the engine through `CycleInputs` (`buy_order`, `strateg
 
 ## 3b. A tick
 
-Every job runs in `run_job`: a job that raises is logged with its traceback, sent as **one** alert on its `Job.channel` (critical, or health for the watchlist, labeler, digests, summaries and mode check, which block no sell) and saved once as `job_failed` in `bot_events`. It's tried again on every tick, and the tick it works again sends one recovery alert (`job_recovered`). One broken job never stops the others.
+Every job runs in `run_job`: a job that raises is logged with its traceback, sent as **one** alert on its `Job.channel` (critical, or health for the watchlist, loaded, labeler, digests, summaries and mode check, which block no sell) and saved once as `job_failed` in `bot_events`. It's tried again on every tick, and the tick it works again sends one recovery alert (`job_recovered`). One broken job never stops the others.
 
 | Job | When | If it fails |
 |---|---|---|
 | strategies | until loaded once (`load_strategies` + skip alert: health, critical when a skipped strategy holds open positions or has a buy still working) | exits still run; no strategy runs |
+| loaded | after the calendar, once the strategies load: on each trading day's first tick (and again after a restart), `strategy_loaded`, `entry_model_loaded` and `risk_limits` in one commit; nothing on a day the market is closed or while there's no calendar; a runnable strategy whose row is gone is left out with one health alert | health alert; strategies still run; none of the day's rows are saved until it works |
 | data_budget | once, after the strategies load: the watchlist's cap from the data API budget (`docs/guides/watchlist.md` section 3g) | health alert; strategies run, the list stays at `MAX_TICKERS` |
 | calendar | when there's none, and again at `PREMARKET_JOB_TIME` each day | no calendar at all → no cycle (the old one is kept if a refresh fails) |
 | tradable | once a day from `PREMARKET_JOB_TIME` (`sync_tradable`) | yesterday's `is_active` stays |
@@ -249,6 +250,9 @@ The app writes only `bot_events` rows; everything else is saved by the modules i
 | `digest_sent` | the digests and summaries jobs, before their messages go out: "trades 2026-11-25 10:00-11:00 ET: day", "summary_trades 2026-11-25: day" |
 | `mode_changed` | the modes job, with `strategy_id`: "momentum: shadow -> live" ("none -> shadow" the first time) |
 | `watchlist_screened` | `build_watchlist`, one per screener run with its hits: "2026-11-25 run 15: 3 hits, skipped yfinance 2, screener 1.0.0" |
+| `strategy_loaded` | the loaded job (`save_loaded`), one per runnable strategy each trading day, with `strategy_id`: its `VERSION`, "1.0.0" (`docs/guides/strategies.md` section 5) |
+| `entry_model_loaded` | the loaded job, each trading day: the entry model's "name:version", "pass_all:1.0.0" |
+| `risk_limits` | the loaded job, each trading day: `risk.limits_in_effect` as JSON, read in SQL with `OPENJSON` (`docs/guides/risk.md` section 5) |
 | `data_budget_capped` | the strategies job, when the data API budget caps the watchlist (`docs/guides/watchlist.md` section 3g) |
 
 The rows of the bot and its fill stream carry their **`process`** (`bot`, `fill_stream`, `watchdog`; migration 017), so the details hold only what the columns don't. Rows saved before 017 have no process.

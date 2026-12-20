@@ -109,12 +109,13 @@ One row per alert the redesigned bot sends. "Recovery" says whether a matching "
 | Manual sell, sell fill without a position, position count off | `fills.handler` | critical | no |
 | Manual trade recorded | `fills.handler` | trades (its asset) | no |
 | A job failed (calendar, audit, cycle steps, heartbeat, ...) | `app.run_job` | critical | yes |
-| The watchlist (a failed screen or save), labeler, digests, summaries or mode check job failed | `app.run_job` (`Job.channel`) | health | yes |
+| The watchlist (a failed screen or save), loaded (the day's strategy versions, entry model and risk limits), labeler, digests, summaries or mode check job failed | `app.run_job` (`Job.channel`) | health | yes |
 | The data API budget caps the watchlist (the estimate counts the list plus `MAX_OPEN_POSITIONS` held tickers) | `app` data_budget job | critical | no (once per start, again at each start while it holds) |
 | The data API budget couldn't be worked out | `app.run_job` (`data_budget`) | health | yes |
 | A saved screener run had most of its candidates fail or some run out of time ("Screener run N: ...") | `app` watchlist job (`BotState.watch`) | health | yes ("Screener runs are clean again") |
 | Startup found problems (settings, routing) | `app.startup` | critical | no (once per start) |
 | A strategy skipped at startup | `app` strategies job | health; critical if it holds open positions or has a buy still working | no (once per start) |
+| A runnable strategy has no `strategies` row, so its `strategy_loaded` isn't saved | `app` loaded job | health | no (once per trading day) |
 | A strategy failing on a ticker, a candle fetch or a time frame's run failing, data checks failing | `engine.run_strategies` | health; critical when the ticker (or a ticker of that time frame's strategies) is held, since its sell signal stops. One escalation to critical if a position opens while it still fails; the recovery goes where the failure went | yes |
 | SPY candles missing, a strategy missing from the snapshot | `engine.report_gaps` | health | yes |
 | A feature failing, the entry model failing | `engine` features / entry slot | health | yes |
