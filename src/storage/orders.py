@@ -251,6 +251,22 @@ def mark_not_sent(conn, order_id: int, read_status: str, read_filled: int = 0) -
     db_log.debug(f"orders updated: order_id {order_id} is not_sent")
     return True
 
+def save_settled_from(conn, order_id: int, stuck_status: str):
+    """Record that settling is replacing an order's stuck status, the only trace that its answer was lost
+
+    Saved only while the order is still at that status, so one the fill stream moved on meanwhile keeps none. Call it
+    before the status changes. Doesn't commit.
+
+    Parameters:
+        conn (Connection): An open database connection
+        order_id (int): The order's row
+        stuck_status (str): The status it was stuck at: "submitting" or "unknown"
+    """
+    cursor = conn.cursor()
+    cursor.execute("UPDATE orders SET settled_from = ? WHERE order_id = ? AND [status] = ? AND settled_from IS NULL",
+                   (stuck_status, order_id, stuck_status))
+    db_log.debug(f"orders settled_from saved: order_id {order_id} from {stuck_status} ({cursor.rowcount} row)")
+
 def get_stuck_orders(conn, before: datetime) -> list:
     """Return orders still "submitting" or "unknown" that were saved before a time
 

@@ -107,7 +107,7 @@ def test_shadow_buy_is_labeled_once_with_its_simulated_pnl(bot_conn):
     first = label(bot_conn, Bars(bars("AAPL", *TARGET_HIT)))
     second = label(bot_conn, Bars(bars("AAPL", (100.0, 100.1, 90.0, 90.0))))
 
-    assert labels(bot_conn) == {signal_id: (Decimal("11.9400"), "simulated", "1.1.0")}
+    assert labels(bot_conn) == {signal_id: (Decimal("11.9400"), "simulated", "1.2.0")}
     assert exits(bot_conn) == {signal_id: "take_profit"}
     assert (first.labeled, second.labeled) == (1, 0)
 
@@ -120,12 +120,37 @@ def test_label_time_frame_is_the_candles_requested_and_walked(bot_conn):
     label(bot_conn, client, time_frame="5Min")
 
     assert [request.timeframe.value for request in client.requests] == ["5Min"]
-    assert labels(bot_conn) == {signal_id: (Decimal("11.9400"), "simulated", "1.1.0")}
+    assert labels(bot_conn) == {signal_id: (Decimal("11.9400"), "simulated", "1.2.0")}
 
 @pytest.mark.parametrize("assignments", ["label_exit = 'trailing_stop', label_pnl = 1",
                                          "label_exit = 'take_profit'"])
 def test_label_exit_is_one_of_the_walks_exits_and_needs_a_label(bot_conn, assignments):
     """Prove the database refuses an exit the walk never gives and an exit with no label (migration 018)"""
+    strategy = add_strategy(bot_conn, mode="shadow")
+    signal_id = add_shadow_buy(bot_conn, strategy)
+
+    with pytest.raises(pyodbc.IntegrityError):
+        bot_conn.execute(f"UPDATE signals SET {assignments} WHERE signal_id = ?", signal_id)
+
+def test_label_saves_the_simulated_trade(bot_conn):
+    """Save the simulated trade's entry and exit price, the exit candle's start (UTC) and its size with the label"""
+    strategy = add_strategy(bot_conn, mode="shadow")
+    signal_id = add_shadow_buy(bot_conn, strategy, sized=3)
+
+    label(bot_conn, Bars(bars("AAPL", *TARGET_HIT)))
+
+    row = bot_conn.execute("SELECT label_entry_price, label_exit_price, label_exit_at, label_quantity FROM signals "
+                           "WHERE signal_id = ?", signal_id).fetchone()
+    assert tuple(row) == (Decimal("100.0000"), Decimal("104.0000"), datetime(2026, 12, 1, 15, 16), 3)
+
+@pytest.mark.parametrize("assignments", [
+    "label_entry_price = 100, label_exit_price = 104, label_exit_at = '2026-12-01 15:16', label_quantity = 3",
+    "label_pnl = 1, label_entry_price = 100, label_exit_price = 104, label_exit_at = '2026-12-01 15:16'",
+    "label_pnl = 1, label_entry_price = 100, label_exit_price = 104, label_exit_at = '2026-12-01 15:16', "
+    "label_quantity = 0",
+])
+def test_simulated_trade_is_all_or_nothing_and_needs_a_label(bot_conn, assignments):
+    """Prove the database refuses the trade columns without a label, a partial set, and a size below 1"""
     strategy = add_strategy(bot_conn, mode="shadow")
     signal_id = add_shadow_buy(bot_conn, strategy)
 
@@ -140,6 +165,7 @@ def test_buy_with_no_risk_decision_counts_one_share(bot_conn):
     label(bot_conn, Bars(bars("AAPL", *TARGET_HIT)))
 
     assert labels(bot_conn)[signal_id][0] == Decimal("3.9800")
+    assert bot_conn.execute("SELECT label_quantity FROM signals WHERE signal_id = ?", signal_id).fetchone()[0] == 1
 
 def test_live_buys_sells_and_other_skips_are_left_alone(bot_conn):
     """Label only shadow buys: live buys keep their actual label, sells and other skips get nothing"""

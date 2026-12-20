@@ -25,7 +25,7 @@ A guide to the daily watchlist: where tickers come from, how popular tickers are
 | `storage/watchlist.py` | Database reads and writes. |
 | `data/budget.py` | `estimate_data_calls`, `fit_tickers`: the data API budget (section 3g). |
 | `sql/views.sql` | `v_ticker_stats`. |
-| `sql/migrations/003_ticker_fill_override.sql`, `019_watchlist_runs.sql` | `fill_override`; which run found a hit, and the screener version. |
+| `sql/migrations/003_ticker_fill_override.sql`, `019_watchlist_runs.sql`, `024_powerbi_data.sql` | `fill_override`; which run found a hit, and the screener version; the `fill_override_changed` trigger. |
 | `config/constants.py` | The settings in section 4. |
 
 ---
@@ -124,6 +124,8 @@ ISNULL(fill_override, CASE WHEN closed_positions >= 3 AND total_realized_pnl < 0
 UPDATE tickers SET fill_override = 0    WHERE ticker = 'XYZ';  -- blacklist from popular fill
 UPDATE tickers SET fill_override = 1    WHERE ticker = 'XYZ';  -- allow despite losses
 UPDATE tickers SET fill_override = NULL WHERE ticker = 'XYZ';  -- back to automatic```
+
+Each change writes a `fill_override_changed` row in `bot_events` with the ticker and the old and new value (for example "XYZ fill override changed from NULL to 0"). Saving the same value writes nothing.
 
 ---
 

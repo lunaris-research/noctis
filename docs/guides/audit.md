@@ -26,6 +26,7 @@ A guide to the end-of-day audit: after every close, the bot compares its records
 | `config/constants.py` | `AUDIT_MINUTES_AFTER_CLOSE`, `AUDIT_CATCH_UP_MAX_DAYS`, `ACTIVITY_LOOKBACK_DAYS`, `AUDIT_REPEAT_MINUTES`, `CASH_TOLERANCE`. |
 | `sql/migrations/011_eod_audit.sql` | `audit_log`'s new columns, `audit_failures`, `cash_adjustments`, skip code `audit_failure`; the bot can update only `audit_log.resolved_at`. |
 | `sql/migrations/013_eod_position_open.sql` | The `eod_position_open` failure kind. |
+| `sql/migrations/024_powerbi_data.sql` | `audit_log.alpaca_equity`. |
 
 ---
 
@@ -223,6 +224,7 @@ All in `config/constants.py`:
 | `missing_at_alpaca`, `price_mismatches`, `quantity_mismatches` | fill problems |
 | `share_mismatches` | tickers whose shares differ; NULL when shares weren't checked |
 | `alpaca_cash`, `expected_cash` | the cash check; NULL when cash wasn't checked |
+| `alpaca_equity` | Alpaca's equity, from the same account read as the cash; NULL when the account wasn't read (an earlier day in a catch-up batch). Kept because Alpaca's own history is lost if a paper account is reset |
 | `resolved_at` | when a failed run was resolved (by a re-audit or by you) |
 
 `audit_failures`, one row per problem: `kind`, `ticker` (NULL for cash, unreadable activities and untracked symbols), `alpaca_fill_id`, `details` (JSON with both sides' numbers), `position_id` (only on `eod_position_open`, migration 023). Append-only for the bot. `account_activities` holds every activity raw (append-only).

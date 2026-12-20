@@ -210,7 +210,8 @@ def get_dated_activities(conn, start: datetime, end: datetime) -> list:
              "ticker": row.ticker} for row in rows]
 
 def insert_audit(conn, *, audit_date, audit_type: str, counts: dict, status: str, notes: str | None = None,
-                 alpaca_cash: Decimal | None = None, expected_cash: Decimal | None = None) -> int:
+                 alpaca_cash: Decimal | None = None, expected_cash: Decimal | None = None,
+                 alpaca_equity: Decimal | None = None) -> int:
     """Save one audit run that ran and return its audit_id
 
     Doesn't commit.
@@ -224,6 +225,7 @@ def insert_audit(conn, *, audit_date, audit_type: str, counts: dict, status: str
         notes (str | None): A readable summary
         alpaca_cash (Decimal | None): Alpaca's cash, None when cash wasn't checked
         expected_cash (Decimal | None): The cash the database expected, None when cash wasn't checked
+        alpaca_equity (Decimal | None): Alpaca's equity, None when the account wasn't read
 
     Returns:
         The new audit_id as an int
@@ -231,9 +233,9 @@ def insert_audit(conn, *, audit_date, audit_type: str, counts: dict, status: str
     columns = ", ".join(COUNT_COLUMNS)
     cursor = conn.cursor()
     cursor.execute(
-        f"INSERT INTO audit_log (audit_date, audit_type, [status], notes, alpaca_cash, expected_cash, {columns}) "
-        f"OUTPUT INSERTED.audit_id VALUES (?, ?, ?, ?, ?, ?, {', '.join('?' * len(COUNT_COLUMNS))})",
-        (audit_date, audit_type, status, notes, alpaca_cash, expected_cash,
+        f"INSERT INTO audit_log (audit_date, audit_type, [status], notes, alpaca_cash, expected_cash, alpaca_equity, "
+        f"{columns}) OUTPUT INSERTED.audit_id VALUES (?, ?, ?, ?, ?, ?, ?, {', '.join('?' * len(COUNT_COLUMNS))})",
+        (audit_date, audit_type, status, notes, alpaca_cash, expected_cash, alpaca_equity,
          *(counts[column] for column in COUNT_COLUMNS)),
     )
     audit_id = cursor.fetchone()[0]
