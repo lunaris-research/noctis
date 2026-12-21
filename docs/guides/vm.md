@@ -44,7 +44,7 @@ This is a setup guide, not a module guide: it follows the order you click and ty
 ```
 Azure subscription
  └─ resource group
-     ├─ VM (Ubuntu 26.04, B2als_v2) ── managed identity ──► Key Vault (secrets, read only)
+     ├─ VM (Ubuntu 24.04, B2als_v2) ── managed identity ──► Key Vault (secrets, read only)
      │    ├─ bot            ─┐
      │    ├─ fill stream     ├──► Azure SQL (S0) ◄── your laptop (Power BI, admin)
      │    └─ watchdog timer ─┘
@@ -107,7 +107,7 @@ Portal → **Virtual machines** → **Create** → **Azure virtual machine**.
 | | Name | `<vm>` |
 | | Availability options | No infrastructure redundancy required |
 | | Security type | Trusted launch |
-| | Image | **Ubuntu Server 26.04 LTS** (x64, Gen2) |
+| | Image | **Ubuntu Server 24.04 LTS** (x64, Gen2); Python 3.14 comes from the deadsnakes PPA (8a) |
 | | Size | **Standard_B2als_v2** (2 vCPUs, 4 GiB; **See all sizes** to find it). Not B2s (being retired) or B2s_v2 (8 GiB, twice the price). If it isn't offered, Standard_B2ls_v2 is the same on Intel for about $3 more |
 | | Authentication type | **SSH public key** |
 | | Username | `<admin user>` (your own login with sudo; the bot gets its own user later) |
@@ -262,11 +262,14 @@ SSH in (4d), then run these on the VM.
 
 ```
 sudo apt update && sudo apt full-upgrade -y
-sudo apt install -y python3-venv python3-dev git unixodbc-dev
-python3 --version
+sudo apt install -y git unixodbc-dev
+sudo add-apt-repository -y ppa:deadsnakes/ppa
+sudo apt update
+sudo apt install -y python3.14 python3.14-venv python3.14-dev
+python3.14 --version
 ```
 
-Expect Python 3.14.
+Expect Python 3.14, the version the code is developed on. Ubuntu 24.04's own `python3` is 3.12: leave it alone (the system's tools use it) and use `python3.14` for the bot. deadsnakes is a widely used community package source for newer Python versions on Ubuntu.
 
 ### 8b. Microsoft's database driver
 
@@ -279,7 +282,7 @@ sudo ACCEPT_EULA=Y apt install -y msodbcsql18
 odbcinst -q -d
 ```
 
-The last line should list `[ODBC Driver 18 for SQL Server]`. **If the first `curl` gets a 404 or the install fails,** Microsoft's repository doesn't serve 26.04 yet: delete the VM and recreate it with Ubuntu 24.04 LTS, then install Python 3.14 from the deadsnakes PPA (`sudo add-apt-repository ppa:deadsnakes/ppa`, then `sudo apt install python3.14 python3.14-venv python3.14-dev`) and use `python3.14` wherever this guide says `python3`.
+The last line should list `[ODBC Driver 18 for SQL Server]`.
 
 ### 8c. The bot's own user and folders
 
@@ -288,16 +291,16 @@ sudo adduser --system --group --home /opt/noctis --shell /usr/sbin/nologin nocti
 sudo install -d -o noctis -g noctis -m 750 /var/log/noctis
 ```
 
-`noctis` can't log in and has no sudo: the bot runs as it, so a bug in the bot can't change the system.
+`noctis` can't log in and has no sudo: the bot runs as it, so a bug in the bot can't change the system. Its home, `/opt/noctis`, is readable only by `noctis`, so your admin user can't `cd` into it: from here on every command runs as `noctis` (`sudo -u noctis ...`) with full paths, or through `sudo`.
 
 ### 8d. The code
 
 ```
 sudo -u noctis git clone https://github.com/<org>/<repo>.git /opt/noctis/app
-cd /opt/noctis/app
-sudo -u noctis git checkout redesign
-sudo -u noctis python3 -m venv venv
-sudo -u noctis venv/bin/pip install -r requirements.txt
+sudo -u noctis git -C /opt/noctis/app checkout redesign
+sudo -u noctis python3.14 -m venv /opt/noctis/app/venv
+sudo -u noctis /opt/noctis/app/venv/bin/python --version
+sudo -u noctis /opt/noctis/app/venv/bin/pip install -r /opt/noctis/app/requirements.txt
 ```
 
 ### 8e. The settings file
@@ -327,16 +330,15 @@ No secrets go in this file: a secret left in it is ignored and reported. `NOCTIS
 1. **Unit tests, the first run on Linux:**
 
    ```
-   cd /opt/noctis/app
-   sudo -u noctis venv/bin/python -m pytest tests/unit -q
+   sudo -u noctis sh -c 'cd /opt/noctis/app && venv/bin/python -m pytest tests/unit -q' 2>&1 | tail -40
    ```
 
-   They need no database, no keys and no network. Save the list of failures (`... -q 2>&1 | tail -40`) for the code fixes; a test that fails only on Linux is a real bug to fix before deploy.
+   They need no database, no keys and no network; they run from the app folder, hence the `sh -c`. One test is skipped on Linux (it only applies to Windows). A test that fails only on Linux is a real bug to fix before deploy.
 
 2. **The VM can read its secrets and reach everything (read-only):**
 
    ```
-   sudo -u noctis venv/bin/python scripts/tools/predeploy_check.py --env prod
+   sudo -u noctis sh -c 'cd /opt/noctis/app && venv/bin/python scripts/tools/predeploy_check.py --env prod'
    ```
 
    Exit code 0 means the settings, every secret in Key Vault, the database (migrations and views) and the Alpaca and Discord connections are good. It writes nothing.
@@ -361,12 +363,11 @@ Do this once the release is checked out and `predeploy_check.py --env prod` pass
 **Install them**
 
 ```
-cd /opt/noctis/app
 timedatectl
-sudo cp deploy/systemd/noctis-bot.service deploy/systemd/noctis-fill-stream.service deploy/systemd/noctis-watchdog.service deploy/systemd/noctis-watchdog.timer /etc/systemd/system/
+sudo cp /opt/noctis/app/deploy/systemd/noctis-bot.service /opt/noctis/app/deploy/systemd/noctis-fill-stream.service /opt/noctis/app/deploy/systemd/noctis-watchdog.service /opt/noctis/app/deploy/systemd/noctis-watchdog.timer /etc/systemd/system/
 sudo install -d /etc/systemd/system/apt-daily-upgrade.timer.d
-sudo cp deploy/apt/apt-daily-upgrade.timer.d/override.conf /etc/systemd/system/apt-daily-upgrade.timer.d/
-sudo cp deploy/apt/52noctis-reboot /etc/apt/apt.conf.d/
+sudo cp /opt/noctis/app/deploy/apt/apt-daily-upgrade.timer.d/override.conf /etc/systemd/system/apt-daily-upgrade.timer.d/
+sudo cp /opt/noctis/app/deploy/apt/52noctis-reboot /etc/apt/apt.conf.d/
 sudo systemctl daemon-reload
 sudo systemctl enable --now noctis-bot noctis-fill-stream noctis-watchdog.timer
 ```
@@ -383,7 +384,7 @@ sudo systemctl enable --now noctis-bot noctis-fill-stream noctis-watchdog.timer
 **Later changes**
 
 - **Stop, restart and deploy outside market hours.** If a stop does run long and `journalctl -u noctis-bot -n 20` shows `State 'stop-sigterm' timed out. Killing`, the bot was killed mid-tick: start it again right away, so its startup steps finish any close it had begun (a position's stop and target may already be cancelled).
-- **New code:** check out the new tag, then `sudo systemctl restart noctis-bot noctis-fill-stream`.
+- **New code:** `sudo -u noctis git -C /opt/noctis/app fetch --tags`, `sudo -u noctis git -C /opt/noctis/app checkout <tag>`, `sudo -u noctis /opt/noctis/app/venv/bin/pip install -r /opt/noctis/app/requirements.txt`, then `sudo systemctl restart noctis-bot noctis-fill-stream`.
 - **A changed unit file:** copy it again, `sudo systemctl daemon-reload`, then restart that service.
 - **Output from before logging starts** (an import error): `journalctl -u noctis-bot -n 50`.
 - **Logs:** `/var/log/noctis` belongs to `noctis`, so read it with `sudo` (`sudo tail -n 50 /var/log/noctis/errors.log`).
