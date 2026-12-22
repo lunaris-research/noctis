@@ -14,8 +14,9 @@ import pandas as pd
 #Local Imports
 from data import NEW_YORK
 
-WATCHLIST_SOURCES = ("screened", "popular", "held")
-"""How a ticker got on a strategy's list: a screener hit, the popular fill, or only a position it holds"""
+WATCHLIST_SOURCES = ("screened", "popular", "fixed", "held")
+"""How a ticker got on a strategy's list: a screener hit, the popular fill, the strategy's own TICKERS, or only a
+position it holds"""
 
 @dataclass(frozen=True)
 class BotInputs:
@@ -36,7 +37,7 @@ class MarketInputs:
 
     holding_type is the signal's (or, for the exit slot, the position's); market_candles are MARKET_TICKER's candles
     on the same time frame (None when the fetch brought none); bot is None without a risk snapshot; watchlist_source
-    is "screened", "popular" or "held" (on the list only for a position). Every field is required.
+    is "screened", "popular", "fixed" (the strategy's own TICKERS) or "held" (on the list only for a position). Every field is required.
     """
     ticker: str
     time_frame: str

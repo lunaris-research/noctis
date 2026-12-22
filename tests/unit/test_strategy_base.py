@@ -510,3 +510,42 @@ def test_every_listed_strategy_is_a_strategy_class():
 
     assert all(isinstance(entry, type) and issubclass(entry, Strategy) for entry in ALL)
     assert len(ALL) == len(set(ALL))
+
+def test_strategy_without_tickers_has_none():
+    """Give a strategy no tickers of its own unless it names them, so it trades only the watchlist"""
+
+    assert CompleteStrategy().TICKERS == ()
+
+def test_named_tickers_pass_check_settings():
+    """Accept a tuple of different upper-case symbols up to the 10 characters a tickers row holds"""
+    strategy = strategy_with(TICKERS=("F", "BRK.B", "ABCDEFGHIJ"))
+
+    strategy.check_settings(DELAYED_PROFILE)
+
+@pytest.mark.parametrize("tickers", [["F"], "F", ("f",), ("",), ("ABCDEFGHIJK",), ("F", "F"), ("F", 7), (" F",),
+                                     ("1F",)])
+def test_bad_tickers_fail_check_settings(tickers):
+    """Reject TICKERS that aren't a tuple of different upper-case symbols of at most 10 characters"""
+    strategy = strategy_with(TICKERS=tickers)
+
+    with pytest.raises(ValueError, match="TICKERS .* is invalid"):
+        strategy.check_settings(DELAYED_PROFILE)
+
+def test_strategy_without_environments_runs_everywhere():
+    """Leave a strategy free to load in any environment unless it names some"""
+
+    assert CompleteStrategy().ENVIRONMENTS is None
+
+def test_named_environments_pass_check_settings():
+    """Accept a tuple of different known environments"""
+    strategy = strategy_with(ENVIRONMENTS=("dev", "test"))
+
+    strategy.check_settings(DELAYED_PROFILE)
+
+@pytest.mark.parametrize("environments", [(), ["dev"], "dev", ("staging",), ("dev", "dev"), (7,)])
+def test_bad_environments_fail_check_settings(environments):
+    """Reject ENVIRONMENTS that aren't None or a tuple of different known environments"""
+    strategy = strategy_with(ENVIRONMENTS=environments)
+
+    with pytest.raises(ValueError, match="ENVIRONMENTS .* is invalid"):
+        strategy.check_settings(DELAYED_PROFILE)

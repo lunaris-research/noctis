@@ -137,6 +137,31 @@ def test_strategy_runs_its_watchlist_and_held_tickers_with_its_shares(bot_conn):
 
     assert {ticker: position for ticker, (_, position) in recorder.seen.items()} == {"AAPL": 0, "MSFT": 5}
 
+class FixedRecorder(Recorder):
+    """Test-only strategy: a recorder with tickers of its own"""
+    NAME = "fixed_recorder"
+    TICKERS = ("NVDA", "AAPL")
+
+def test_strategy_runs_its_own_tickers_beside_the_watchlist_and_its_positions(bot_conn):
+    """Add a strategy's TICKERS to the watchlist and its positions, each ticker once"""
+    recorder = FixedRecorder()
+    recorder_id = add_strategy(bot_conn, name="fixed_recorder")
+
+    run(bot_conn, FakeDataClient("AAPL", "MSFT", "NVDA"), [(recorder, recorder_id)],
+        positions={(recorder_id, "MSFT"): 5})
+
+    assert {ticker: position for ticker, (_, position) in recorder.seen.items()} == {"AAPL": 0, "MSFT": 5, "NVDA": 0}
+
+def test_strategy_running_only_for_its_sells_skips_its_own_tickers(bot_conn):
+    """Give an off strategy only the tickers it holds, never its TICKERS, so it can't buy them"""
+    recorder = FixedRecorder()
+    recorder_id = add_strategy(bot_conn, name="fixed_recorder", mode="off")
+
+    run(bot_conn, FakeDataClient("AAPL", "MSFT", "NVDA"), [(recorder, recorder_id)],
+        positions={(recorder_id, "MSFT"): 5}, held_only=frozenset({recorder_id}))
+
+    assert set(recorder.seen) == {"MSFT"}
+
 def test_strategy_failing_on_one_ticker_still_runs_the_rest_and_alerts_once(bot_conn):
     """Keep running a strategy's other tickers when one raises, and alert that one failure once"""
     error_watch = ErrorWatch()

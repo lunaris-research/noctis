@@ -147,7 +147,7 @@ def run(script, use_secrets, outside):
         fakes = {**outside, **{key: value for key, value in changes.items() if key in outside}}
         given = {key: value for key, value in changes.items() if key not in outside}
         defaults = {"load": environment, "connect": FakeConnection, "classes": [GoodStrategy], "raw": configured(),
-                    "check": lambda conn, strategies, profile: check_classes(strategies, profile),
+                    "check": lambda conn, strategies, profile, environment: check_classes(strategies, profile, environment),
                     "missing": lambda conn: [],
                     "connections": lambda env, settings: script.check_connections(env, settings, **fakes)}
         return script.main(["--env", env], **{**defaults, **given})
@@ -155,8 +155,8 @@ def run(script, use_secrets, outside):
 
 def found(**changes):
     """Return a check that finds one strategy's row with these changes"""
-    def check(conn, strategies, profile):
-        return [replace(check_classes(strategies, profile)[0], row_name="good_test", row=ROW, **changes)]
+    def check(conn, strategies, profile, environment):
+        return [replace(check_classes(strategies, profile, environment)[0], row_name="good_test", row=ROW, **changes)]
     return check
 
 def test_everything_fine_exits_0(run, capsys):
@@ -190,6 +190,39 @@ def test_skipped_strategy_exits_1_with_its_reason(run, capsys):
     assert code == 1
     assert "PROBLEM  broken_test" in output and "VERSION '1.0' is invalid" in output
     assert "OK       good_test" in output
+
+class DevOnlyStrategy(GoodStrategy):
+    """Fake strategy limited to dev"""
+    ENVIRONMENTS = ("dev",)
+
+class BrokenDevOnlyStrategy(DevOnlyStrategy):
+    """Fake dev-only strategy that would also fail its settings check"""
+    NAME = "broken_dev_test"
+    VERSION = "1.0"
+
+def test_strategy_limited_to_another_environment_passes_as_blocked(run, capsys):
+    """Show a strategy whose ENVIRONMENTS leaves this one out as blocked, not as a problem"""
+    code = run(env="test", classes=[DevOnlyStrategy])
+
+    assert code == 0
+    assert ("BLOCKED  good_test  15Min  no row: ENVIRONMENTS lets it run only in dev, not in test"
+            in capsys.readouterr().out)
+
+@pytest.mark.parametrize("holdings", [{"open_positions": 1}, {"working_buys": 1}])
+def test_blocked_strategy_holding_anything_is_a_problem(run, capsys, holdings):
+    """Exit 1 for a blocked strategy with an open position or a working buy: its sells wouldn't run here"""
+    code = run(env="test", classes=[DevOnlyStrategy], check=found(**holdings))
+
+    output = capsys.readouterr().out
+    assert code == 1
+    assert "PROBLEM  good_test  15Min  live: ENVIRONMENTS lets it run only in dev, not in test (" in output
+
+def test_blocked_strategy_is_reported_before_its_settings_problems(run, capsys):
+    """Report only the block for a strategy that can't run here anyway, so a dev-only bug never fails prod's check"""
+    code = run(env="test", classes=[GoodStrategy, BrokenDevOnlyStrategy])
+
+    assert code == 0
+    assert "BLOCKED  broken_dev_test" in capsys.readouterr().out
 
 def test_skipped_strategy_holding_positions_says_so(run, capsys):
     """Print a skipped strategy's open positions and working buys: its sells wouldn't run"""

@@ -95,6 +95,22 @@ def test_skipped_strategy_is_alerted_at_load(bot_conn):
     assert state.runnable == {}
     assert any("strategy(s) skipped at startup" in message for message in warnings(notes))
 
+class DevOnlyBuyer(Buyer):
+    """Test-only strategy: a buyer limited to dev"""
+    NAME = "dev_only_buyer"
+    ENVIRONMENTS = ("dev",)
+
+@pytest.mark.parametrize("environment, loaded", [("dev", ["dev_only_buyer"]), ("prod", [])])
+def test_strategy_limited_to_dev_loads_only_in_dev_and_sits_out_prod_quietly(bot_conn, environment, loaded):
+    """Load a dev-only strategy in dev; in prod leave it out with no alert, since it holds nothing there"""
+    notes, state = Notes(), bot_state()
+    state.settings = replace(state.settings, environment=environment)
+
+    tick(state, services(bot_conn, notes=notes, strategies=[DevOnlyBuyer()]), at("08:00"))
+
+    assert (sorted(state.runnable), [message for message in warnings(notes) if "skipped at startup" in message]) == (
+        loaded, [])
+
 def test_skipped_strategy_holding_positions_is_alerted_critical(bot_conn):
     """Send the skip alert to critical when a skipped strategy holds open positions"""
     strategy_id = add_strategy(bot_conn, name="buyer", mode="shadow")
@@ -711,6 +727,35 @@ def test_data_budget_reads_each_time_frames_longest_and_leaves_room_for_held_tic
     tick(state, run, at("09:00"))
 
     assert state.max_tickers == 7
+
+class FixedTickersBuyer(Buyer):
+    """Test-only strategy: a buyer with three tickers of its own"""
+    NAME = "fixed_buyer"
+    TICKERS = ("F", "BAC", "PFE")
+
+def test_data_budget_leaves_room_for_the_strategies_own_tickers(bot_conn):
+    """Fit 4 tickers in 11 calls: the 3 fixed tickers are fetched every cycle beside the list and the 10 held"""
+    run = services(bot_conn, **watchlist_job(strategies=[FixedTickersBuyer(), LongReader(), HalfHourBuyer()]))
+    state = replace_limit(bot_state(), 11)
+
+    tick(state, run, at("09:00"))
+
+    assert state.max_tickers == 4
+
+class OverlappingTickersBuyer(Buyer):
+    """Test-only strategy: a buyer sharing two of FixedTickersBuyer's tickers"""
+    NAME = "overlapping_buyer"
+    TICKERS = ("BAC", "PFE")
+
+def test_data_budget_counts_a_ticker_two_strategies_share_once(bot_conn):
+    """Fit 4 tickers in 11 calls when two strategies name F, BAC, PFE between them: 3 fixed tickers, not 5"""
+    strategies = [FixedTickersBuyer(), OverlappingTickersBuyer(), LongReader(), HalfHourBuyer()]
+    run = services(bot_conn, **watchlist_job(strategies=strategies))
+    state = replace_limit(bot_state(), 11)
+
+    tick(state, run, at("09:00"))
+
+    assert state.max_tickers == 4
 
 def test_partial_cap_limits_the_list_and_its_restore(bot_conn):
     """Keep only the tickers that fit (1 at 7 calls) in the screened list and in the list restored after a restart"""

@@ -106,7 +106,7 @@ def missing_parts(conn) -> list:
     codes = {row[0] for row in conn.cursor().execute("SELECT code FROM skip_reasons").fetchall()}
     return sorted(missing | {f"skip reason {code}" for code in SKIP_PRIORITY if code not in codes})
 
-def read_checks(strategies: list, profile: dict, connect, check, missing) -> DatabaseAnswer:
+def read_checks(strategies: list, profile: dict, connect, check, missing, environment: str) -> DatabaseAnswer:
     """Return what the database says about the strategies and what it lacks
 
     Without the rows the classes alone are checked. A database that answers but refuses the rows (a missing grant or
@@ -115,7 +115,7 @@ def read_checks(strategies: list, profile: dict, connect, check, missing) -> Dat
     try:
         conn = connect()
     except CONNECT_ERRORS as error:
-        return DatabaseAnswer(check_classes(strategies, profile), not_read=f"{type(error).__name__}: {error}")
+        return DatabaseAnswer(check_classes(strategies, profile, environment), not_read=f"{type(error).__name__}: {error}")
     lacks, not_compared = (), None
     try:
         try:
@@ -123,9 +123,9 @@ def read_checks(strategies: list, profile: dict, connect, check, missing) -> Dat
         except Exception as error:
             health_log.error("Comparing the database with the SQL files failed", exc_info=error)
             not_compared = f"{type(error).__name__}: {error}"
-        return DatabaseAnswer(check(conn, strategies, profile), lacks=lacks, not_compared=not_compared)
+        return DatabaseAnswer(check(conn, strategies, profile, environment), lacks=lacks, not_compared=not_compared)
     except pyodbc.Error as error:
-        return DatabaseAnswer(check_classes(strategies, profile), not_read=f"{type(error).__name__}: {error}",
+        return DatabaseAnswer(check_classes(strategies, profile, environment), not_read=f"{type(error).__name__}: {error}",
                               refused=not is_connection_error(error), lacks=lacks, not_compared=not_compared)
     finally:
         try:
@@ -229,6 +229,10 @@ def check_connections(env, settings, *, now=None, build_trading=create_alpaca_tr
         alpaca = [("MISSING", f"Alpaca: the check itself failed ({type(error).__name__}: {error})")]
     return [*alpaca, *discord]
 
+def is_blocked(check) -> bool:
+    """Return True for a strategy its ENVIRONMENTS keeps out of this environment that holds nothing here"""
+    return check.blocked and not check.holds
+
 def describe(check, rows_read: bool) -> str:
     """Return one strategy's line: its name, time frame, mode and what's wrong"""
     if not rows_read:
@@ -281,10 +285,12 @@ def run_checks(env, connect, check, classes: list, raw: dict, missing, connectio
     strategies, unbuildable = build_strategies(classes)
     for problem in unbuildable:
         show("PROBLEM", problem)
-    checks, not_read, refused, lacks, not_compared = read_checks(strategies, settings.profile, connect, check, missing)
+    checks, not_read, refused, lacks, not_compared = read_checks(strategies, settings.profile, connect, check, missing,
+                                                                 settings.environment)
     passed = "CLASS OK" if not_read else "OK"
     for found in checks:
-        show(passed if found.can_run else "PROBLEM", describe(found, rows_read=not_read is None))
+        status = passed if found.can_run else "BLOCKED" if is_blocked(found) else "PROBLEM"
+        show(status, describe(found, rows_read=not_read is None))
     if not classes:
         show("MISSING", "strategies.ALL is empty: there's no strategy to check or run")
     if lacks:
@@ -304,7 +310,8 @@ def run_checks(env, connect, check, classes: list, raw: dict, missing, connectio
         show(status, text)
     statuses = {status for status, _ in reached}
 
-    if (problems or unbuildable or refused or lacks or not all(found.can_run for found in checks)
+    if (problems or unbuildable or refused or lacks
+            or not all(found.can_run or is_blocked(found) for found in checks)
             or "PROBLEM" in statuses):
         return PROBLEM_FOUND
     return NOT_FULLY_CHECKED if not_read or not_compared or not classes or "MISSING" in statuses else PASSED

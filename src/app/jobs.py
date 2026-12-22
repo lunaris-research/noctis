@@ -106,7 +106,7 @@ def _load_strategies(state: BotState, services: Services, now: datetime) -> bool
         return False
 
     def load(conn):
-        result = load_strategies(conn, services.strategies, state.settings.profile)
+        result = load_strategies(conn, services.strategies, state.settings.profile, state.settings.environment)
         conn.commit()
         return result
 
@@ -166,12 +166,16 @@ def _fit_data_budget(state: BotState, services: Services, runnable: dict) -> int
     """Return the most tickers that fit the plan's data calls; a lower cap is saved and alerted, never a stop"""
     settings = state.settings
     reads = _candles_read(runnable)
-    calls = estimate_data_calls(reads, MAX_TICKERS + MAX_OPEN_POSITIONS, settings.cycle_seconds)
-    fits = fit_tickers(reads, MAX_TICKERS, settings.cycle_seconds, settings.data_max_calls, held=MAX_OPEN_POSITIONS)
+    fixed = len(set().union(*(strategy.TICKERS for strategy in runnable.values())))
+    off_list = MAX_OPEN_POSITIONS + fixed
+    calls = estimate_data_calls(reads, MAX_TICKERS + off_list, settings.cycle_seconds)
+    fits = fit_tickers(reads, MAX_TICKERS, settings.cycle_seconds, settings.data_max_calls, held=off_list)
     routine_log.info(f"Data API budget: the busiest minute makes {calls} of {settings.data_max_calls} calls at "
-                     f"{MAX_TICKERS} tickers and {MAX_OPEN_POSITIONS} held ({settings.market_data_plan} plan)")
+                     f"{MAX_TICKERS} tickers, {MAX_OPEN_POSITIONS} held and {fixed} of the strategies' own "
+                     f"({settings.market_data_plan} plan)")
     if fits < MAX_TICKERS:
-        message = (f"Data API budget: {MAX_TICKERS} tickers and {MAX_OPEN_POSITIONS} held would make {calls} data "
+        message = (f"Data API budget: {MAX_TICKERS} tickers, {MAX_OPEN_POSITIONS} held and {fixed} of the strategies' "
+                   f"own would make {calls} data "
                    f"calls in the busiest minute, over the {settings.market_data_plan} plan's "
                    f"{settings.data_max_calls}. The watchlist is capped at "
                    f"{fits} tickers until the settings change (MAX_TICKERS, CYCLE_SECONDS, the strategies' time "

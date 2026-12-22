@@ -82,6 +82,8 @@ The rest of this section is what a strategy class declares and returns.
 | `ASSET_CLASS` | no (default `"stock"`) | `"stock"` | what it trades; must be in `ENABLED_ASSET_CLASSES` (`["stock"]` until options are supported) |
 | `STOP_PERCENT_FROM_ENTRY` | no (default `0.02`) | `0.02` | stop 2% below a buy's entry; above 0 and below 1 |
 | `TARGET_PERCENT_FROM_ENTRY` | no (default `0.04`) | `0.04` | target 4% above a buy's entry; above 0 |
+| `ENVIRONMENTS` | no (default `None`: every environment) | `("dev", "test")` | the environments it may load in; anywhere else it's left out at startup and never registered. A tuple of different environments from `dev`, `test`, `prod`. Part of the class, so no setting can undo it |
+| `TICKERS` | no (default `()`) | `("F", "BAC")` | tickers the strategy runs on every cycle beside the watchlist; a tuple of different upper-case symbols of at most 10 characters. They're fetched each cycle (the data API budget leaves room for them) and their signals' features say `fixed` |
 
 **What a strategy returns:** a `Signal` from `make_signal`, which keeps the `entry_price` it was built from (risk sizes at it; buys save it as `order_reviews.signal_price`). A `Signal` checks itself when it's made: an unknown side, an entry / stop / target that's NaN, infinite, 0 or negative, or a ticker over 10, `reason` over 256 or `strategy_version` over 20 characters raises `ValueError` (the column sizes; `TICKER_LENGTH`, `REASON_LENGTH`, `VERSION_LENGTH`). The engine catches it as that strategy's error on that ticker (one alert), never as a failed database write. A missing stop or target is allowed (sells have none); a buy without them is skipped by the pre-order review. **A sell needs no price:** one whose `entry_price` is missing, NaN, infinite, 0 or negative is kept with `entry_price = None` (one `signals.log` warning) instead of raised, so a bad last candle can never lose a sell. A sell's `reason` longer than 256 characters is cut to fit (logged); a buy's still raises.
 
@@ -228,6 +230,8 @@ The logic is in `strategies/registry.py`; the database reads and writes in `stor
 
 ```
  for each strategy class instance:
+   ENVIRONMENTS leaves this one out? ── yes ───────────────────► left out, only logged (never registered)
+        │ no
    check_settings(profile)  ── fails ──────────────────────────► skip
         │ ok
    NAME used by another class? ── yes ─────────────────────────► skip (both)
@@ -270,7 +274,7 @@ Fix the strategy class or its strategies row, then restart.
 
 `load_strategies` doesn't commit or send anything itself. The `STRATEGIES` job (`app/jobs.py`) commits, then sends `skip_alert(skipped)` if it isn't `None`: to critical when a skipped strategy holds open positions or has a buy still working (its sells won't run; the `@you` mention is added there), to health otherwise.
 
-### The five reasons a strategy is skipped
+### The six reasons a strategy is skipped
 
 | reason | example | how you fix it |
 |---|---|---|
@@ -278,6 +282,7 @@ Fix the strategy class or its strategies row, then restart.
 | `check_settings` raised a bug | `check_settings raised KeyError: 'lookback'` | fix the strategy's code (it's skipped and its traceback is in `health.log`; the others run) |
 | class and row disagree | `TIME_FRAME is '15Min' in the class but '30Min' in the strategies table` | the bot can't UPDATE `strategies`: change the row by hand if the class is right, or fix the class. A row made by hand in other capitals (`RSI_TEST` for `rsi_test`) counts as a disagreement too. A broken class never takes a row spelled exactly like another class's `NAME`, so a healthy strategy's positions are never reported as stuck |
 | two classes share a `NAME` | `NAME 'rsi_test' is used by more than one strategy class` | rename one (both are skipped, so they can never share a budget or mix their signals) |
+| limited to other environments, and holds a position or a working buy here | `ENVIRONMENTS lets it run only in dev, test, not in prod` | close the position by hand or add the environment to the class's `ENVIRONMENTS`. Holding nothing, it isn't a skip: it's only logged, with no row and no alert. Its settings aren't checked where it can't run |
 | a row with no class | `is in shadow mode in the strategies table but no strategy class has this name` | set the row's `mode = 'off'` (e.g. you deleted the strategy's code); an off one is skipped only while it still holds a position or has a buy working |
 
 ### The storage functions
@@ -331,6 +336,7 @@ OK       data plan delayed
 Strategies
 OK       rsi_reversal  15Min  live
 OK       ema_cross  15Min  new: will be registered in shadow mode
+BLOCKED  exerciser  15Min  no row: ENVIRONMENTS lets it run only in dev, test, not in prod
 PROBLEM  gap_fill  15Min  shadow: TIME_FRAME is '15Min' in the class but '30Min' in the strategies table
 
 Connections
@@ -345,12 +351,12 @@ SKIP     Discord trades/swing: no channel set up yet
 Result: fix the problems above before deploying
 ```
 
-No candle or trade yet (a weekend or a holiday) isn't a problem; only a refusal is.
+No candle or trade yet (a weekend or a holiday) isn't a problem; only a refusal is. A strategy blocked in this environment (`BLOCKED`) isn't one either, unless it still holds a position or has a buy working there: then it's a `PROBLEM`, because its sells wouldn't run.
 
 | Exit code | Meaning |
 |---|---|
 | `0` | Everything was checked and passed |
-| `1` | A bad setting, a missing secret, a strategy startup would skip, a missing table, column, view or skip reason, a database that refuses a read (a missing grant or table: no strategy would load), Alpaca refusing the keys or the data plan, an account that isn't active or is blocked, Discord refusing the token or a channel, or no critical channel |
+| `1` | A bad setting, a missing secret, a strategy startup would skip (except one blocked in this environment that holds nothing), a missing table, column, view or skip reason, a database that refuses a read (a missing grant or table: no strategy would load), Alpaca refusing the keys or the data plan, an account that isn't active or is blocked, Discord refusing the token or a channel, or no critical channel |
 | `3` | No problem found, but not everything could be checked: the database didn't answer (the settings and classes still are; a class that passes shows `CLASS OK`), its tables couldn't be compared with the SQL files, `strategies.ALL` is empty, Alpaca or Discord didn't answer (a timeout, a server error or a rate limit) or sent an answer that couldn't be read, the Alpaca check itself broke, or the check itself broke (`logs/health.log` has the details) |
 | `78` | The environment didn't load, so nothing was checked |
 
@@ -394,6 +400,37 @@ Each buy saves `close`, `ema_20`, `bull_flag` and `flat_top` (which ones matched
 The sell is checked before anything else and reads only the last candle, so an indicator or a pattern that fails on a ticker can't stop it. If that candle has no open or close, the strategy raises an error and you get a critical alert, because it can't tell whether to sell.
 
 **Its startup check** (`check_settings`) also covers these settings: a mistyped one, or a lookback too short for a pattern, skips the strategy with an alert. A skipped strategy's own sells stop too (section 2).
+
+## 3f. The exerciser (`strategies/exerciser.py`), dev and test only
+
+A strategy for testing the bot, not for making money. It sends orders on purpose, so every order path runs on the paper account: brackets, signal sells, the end-of-day close and the pre-order skips. Its `ENVIRONMENTS = ("dev", "test")` keeps it out of prod.
+
+**Its tickers** are its own (`TICKERS`), three of each size, so the skip counts can be compared by size:
+
+| Size | Tickers | Bracket (`BRACKET_PERCENT`) |
+|---|---|---|
+| small | SNDL, CLOV, KSS | ±3% |
+| mid | AAL, GAP, LUMN | ±2% |
+| large | F, BAC, PFE | ±1% |
+
+They have to stay under about $150 a share: on paper, risk counts equity as at most $1000 (`RISK_EQUITY_CAP`) and one ticker may hold 15% of it (`MAX_TICKER_FRACTION`). Watchlist tickers are ignored.
+
+**Scenarios.** Each ticker runs one scenario a day, rotated by the date, so every scenario runs every day and each ticker goes through all six in six days. The strategy reads only the last candle's close time (New York), never the clock:
+
+| Scenario | Buys | Sells | Path it tests |
+|---|---|---|---|
+| `bracket` | at the 10:00 close, size bracket | Alpaca's stop or target | `take_profit` or `stop_loss` fill |
+| `signal_sell` | at the 10:30 close, ±8% (`WIDE_PERCENT`) | a sell signal from the 11:30 close | the legs cancelled, then the sell |
+| `end_of_day` | at the 11:00 close, ±8% | never | the end-of-day close |
+| `rebuy` | whenever it holds nothing, 10:00 to 13:00, size bracket | Alpaca's stop or target | buying again; after a stop loss the next buy is skipped as `cooldown` |
+| `stacked` | at 12:00, 12:15 and 12:30, even while holding, ±8% | end of day | two positions on one ticker; the third buy is skipped as `max_positions_per_ticker` |
+| `late_buy` | at the 15:30 close | — | skipped as after the last buy time (the bot sees that candle at 15:45) |
+
+The brackets aren't closer because the pre-order review allows a price move of half the stop's distance (`price_moved`), and the candles are 15 minutes old on the delayed plan: a 1% stop still allows a 0.5% move.
+
+Each buy saves `close`, `scenario` (its place in `SCENARIOS`), `size` (0 small, 1 mid, 2 large) and `bracket_percent`; its `reason` says both in words (`"bracket small_cap"`). Skips by size: join `signals` to `signal_skip_reasons` where the strategy is the exerciser.
+
+**Turning it on (dev):** its first start registers it in shadow mode; set `mode = 'live'` and a budget. Each order is `position_fraction` (20%) of the budget, so with about $750 each order is about $150 and up to five positions are open at once; more buys are skipped as `budget_exhausted` or `max_positions`, which are paths too.
 
 ---
 
@@ -447,6 +484,8 @@ Each signal is saved by the engine (`docs/guides/engine.md`) with the strategy's
 - **The lookback check is a minimum:** a strategy that compares with the previous candle needs one more than its indicators (section 2).
 - **Momentum's patterns reach into the day before until the early afternoon.** On 15-minute candles a flat top fits inside one day from the candle closing at 12:15, and a bull flag from 13:30. Before that, a stock that opens far above the day before's highs, on enough volume, can therefore count as a flat top breakout on its first candle. `MAX_STOP_PERCENT` limits the loss, not the buy. Shorter candles fix it, and they need the live data plan.
 - **Momentum acts late on delayed data.** Every candle arrives 15 minutes after it closed. A buy fills after the move, and the first candle that can trigger the sell had traded entirely before the buy filled.
+- **The exerciser's `late_buy` doesn't fire on an early-close day:** there's no 15:30 candle, so that day's late-buy tickers do nothing.
+- **The exerciser's ticker sizes and prices drift:** they're checked by hand, not by code. A ticker above about $150 can't be bought on paper (`max_per_ticker`).
 - **Swing isn't enabled yet** (`ENABLED_HOLDING_TYPES`), and neither are options (`ENABLED_ASSET_CLASSES`).
 
 ---
@@ -456,4 +495,5 @@ Each signal is saved by the engine (`docs/guides/engine.md`) with the strategy's
 - `pytest tests/unit/test_strategy_base.py tests/unit/test_strategy_signals.py tests/unit/test_indicators.py`: `check_settings`, `Signal`'s checks, `candles_needed`.
 - `pytest tests/unit/test_momentum.py tests/unit/test_patterns.py`: when momentum buys and sells, its stop and target, and the patterns behind it.
 - `pytest tests/integration/test_strategy_registry.py tests/integration/test_strategy_storage.py` (SQL Express): registering, matching and skipping at startup.
+- `pytest tests/unit/test_exerciser.py`: the exerciser's tickers, scenario rotation and each scenario's buys and sells.
 - `pytest tests/unit/test_predeploy_check.py tests/unit/test_notifications_check.py tests/integration/test_predeploy_rows.py` (the last needs SQL Express): the pre-deploy check's exit codes and output, its Alpaca and Discord connection checks with fakes, and that it writes nothing.

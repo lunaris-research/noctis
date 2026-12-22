@@ -89,10 +89,10 @@ class StrategyRun:
         """
         return self.urgent if blocks_sell else self.alert
 
-def _tickers(strategy_id: int, watchlist: Watchlist, positions: dict, held_only: frozenset) -> set:
-    """Return a strategy's tickers: every ticker it holds, plus the watchlist unless it runs only for its sells"""
+def _tickers(strategy, strategy_id: int, watchlist: Watchlist, positions: dict, held_only: frozenset) -> set:
+    """Return a strategy's tickers: what it holds, plus the watchlist and its TICKERS unless it runs only to sell"""
     held = {ticker for (owner, ticker), shares in positions.items() if owner == strategy_id}
-    return held if strategy_id in held_only else set(watchlist.tickers) | held
+    return held if strategy_id in held_only else set(watchlist.tickers) | set(strategy.TICKERS) | held
 
 def _held(group: list, positions: dict) -> set:
     """Return the tickers the group's strategies hold shares of"""
@@ -171,11 +171,13 @@ def _bot_inputs(context: RiskContext | None, strategy_id: int, name: str, result
                         strategy_open_positions=context.position_count(strategy_id),
                         strategy_daily_pnl=dict(state.daily_pnl), strategy_budget=state.effective_budget)
 
-def _source(ticker: str, watchlist: Watchlist) -> str:
-    """Return how the ticker got on the strategy's list: a screener hit, the popular fill, or only a position"""
+def _source(ticker: str, watchlist: Watchlist, fixed: tuple) -> str:
+    """Return how the ticker got on the strategy's list: screened, popular, its TICKERS or only a position"""
     if ticker in watchlist.screened:
         return "screened"
-    return "popular" if ticker in watchlist.tickers else "held"
+    if ticker in watchlist.tickers:
+        return "popular"
+    return "fixed" if ticker in fixed else "held"
 
 def _check_data(conn, candles: dict, time_frame: str, now: datetime, calendar: dict, profile: dict,
                 result: StrategyRun, watch: ChangeLog, check_watch: DataCheckWatch, market_data_plan: str,
@@ -305,7 +307,8 @@ def _run_time_frame(conn, data_client, time_frame: str, group: list, names: str,
                     fetch_watch: ChangeLog, check_watch: DataCheckWatch, result: StrategyRun,
                     market_data_plan: str, held_only: frozenset) -> bool:
     """Fetch, check and run one time frame's due strategies; return False when the fetch failed"""
-    tickers_of = {strategy_id: _tickers(strategy_id, watchlist, positions, held_only) for _, strategy_id in group}
+    tickers_of = {strategy_id: _tickers(strategy, strategy_id, watchlist, positions, held_only)
+                  for strategy, strategy_id in group}
     tickers = sorted(set().union(*tickers_of.values()))
     held = _held(group, positions)
     lookback = max(strategy.LOOKBACK_WINDOW for strategy, _ in group)
@@ -354,7 +357,7 @@ def _run_time_frame(conn, data_client, time_frame: str, group: list, names: str,
             skips = (BAD_DATA_SKIP,) if signal.side == "buy" and ticker in bad else ()
             inputs = ml.MarketInputs(ticker=ticker, time_frame=time_frame, holding_type=signal.holding_type,
                                      candles=candles[ticker], market_candles=market, bot=bot,
-                                     watchlist_source=_source(ticker, watchlist), now=now, calendar=calendar,
+                                     watchlist_source=_source(ticker, watchlist, strategy.TICKERS), now=now, calendar=calendar,
                                      asset_class=strategy.ASSET_CLASS)
             features = ml.build_features(signal, inputs)
             result.errors += len(features.problems)
