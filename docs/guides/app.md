@@ -108,6 +108,7 @@ A typo in `constants.py` must not stop the bot. `check_app_settings` looks at ea
 | `LABEL_RETRY_DAYS` | whole number from 1 to 365 (`LABEL_RETRY_DAYS_MAX`) | 3 |
 | the chosen plan's `data_max_calls` (`MARKET_DATA_PROFILES`) | whole number 4 or more (`DATA_MAX_CALLS_MIN`) | 180 (under the free plan's 200) |
 | `DATA_CALL_SHARES` | a dict with a number above 0 for each environment (`dev`, `test`, `prod`), prod's together with any other at most 1, each worth 1 call a minute or more | `{"prod": 0.7, "dev": 0.3, "test": 0.3}` |
+| `PRICE_AGE_AT_LAG` | a list of environments from `dev` and `test` (never `prod`); for a listed one the profile's `max_price_age_seconds` grows to the plan's lag (900 s on delayed; the live plan has none, so its own limit stays) | `[]` (every environment keeps the profile's limit) |
 | `TRADING_ACCOUNT_MAX_CALLS` | a dict with a whole number from 5 (`TRADING_ACCOUNT_MAX_CALLS_MIN`) to 10,000 (`TRADING_ACCOUNT_MAX_CALLS_MAX`) for `paper` and for `live` | 200 for each missing or bad entry; not a dict → 200 for both |
 | `TRADING_CALL_SHARES` | a dict with a number above 0 for each process (`bot`, `fill_stream`), together at most 1, each worth 1 call a minute or more on every account | `{"bot": 0.7, "fill_stream": 0.2}` |
 

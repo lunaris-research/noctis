@@ -15,8 +15,8 @@ import pandas as pd
 #Local Imports
 from strategies.signals import VERSION_LENGTH, Signal
 from data import NEW_YORK, TIME_FRAMES, is_allowed, kind, to_minutes
-from config.constants import (ENABLED_ASSET_CLASSES, ENABLED_HOLDING_TYPES, MARKET_OPEN_TIME, MARKET_CLOSE_TIME,
-                              SEED_TOLERANCE)
+from config.constants import (ENABLED_ASSET_CLASSES, ENABLED_HOLDING_TYPES, ENVIRONMENT_FILES, MARKET_OPEN_TIME,
+                              MARKET_CLOSE_TIME, SEED_TOLERANCE)
 from config.settings import VERSION_FORMAT
 from indicators.indicators import candles_needed
 
@@ -25,6 +25,8 @@ NAME_LENGTH = 50
 """The size of strategies.strategy"""
 NAME_FORMAT = re.compile(rf"[a-z0-9_]{{1,{NAME_LENGTH}}}")
 """The database sees RSI_TEST, rsi_test and "rsi_test " as one name, so only one spelling is allowed"""
+TICKER_FORMAT = re.compile(r"[A-Z][A-Z.]{0,9}")
+"""The size of tickers.ticker"""
 market_open = time.fromisoformat(MARKET_OPEN_TIME)
 market_close = time.fromisoformat(MARKET_CLOSE_TIME)
 
@@ -40,6 +42,8 @@ class Strategy(ABC):
     ASSET_CLASS = "stock"
     TRADING_WINDOW = None
     INDICATORS = ()
+    TICKERS = ()
+    ENVIRONMENTS = None
     STOP_PERCENT_FROM_ENTRY = 0.02
     TARGET_PERCENT_FROM_ENTRY = 0.04
     LOOKBACK_WINDOW = None
@@ -89,6 +93,16 @@ class Strategy(ABC):
                 or VERSION_FORMAT.fullmatch(self.VERSION) is None):
             problems.append(f"VERSION {self.VERSION!r} is invalid. Expected three parts like '1.0.0', "
                             f"{VERSION_LENGTH} characters at most")
+        if (not isinstance(self.TICKERS, tuple) or len(set(self.TICKERS)) != len(self.TICKERS)
+                or not all(isinstance(ticker, str) and TICKER_FORMAT.fullmatch(ticker) for ticker in self.TICKERS)):
+            problems.append(f"TICKERS {self.TICKERS!r} is invalid. Expected a tuple of different upper-case symbols "
+                            "of at most 10 characters")
+        if self.ENVIRONMENTS is not None and (
+                not isinstance(self.ENVIRONMENTS, tuple) or not self.ENVIRONMENTS
+                or len(set(self.ENVIRONMENTS)) != len(self.ENVIRONMENTS)
+                or not all(environment in ENVIRONMENT_FILES for environment in self.ENVIRONMENTS)):
+            problems.append(f"ENVIRONMENTS {self.ENVIRONMENTS!r} is invalid. Expected None (every environment) or a "
+                            f"tuple of different environments from {list(ENVIRONMENT_FILES)}")
         if not _is_number(self.STOP_PERCENT_FROM_ENTRY) or not 0 < self.STOP_PERCENT_FROM_ENTRY < 1:
             problems.append(f"STOP_PERCENT_FROM_ENTRY {self.STOP_PERCENT_FROM_ENTRY!r} is invalid. "
                             "Expected a number above 0 and below 1 (0.02 is 2%)")

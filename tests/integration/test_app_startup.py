@@ -83,7 +83,7 @@ def test_settings_problems_are_recorded_and_alerted_once(bot_conn):
            "LABEL_COST_PER_SHARE": 0.01, "LABEL_RETRY_DAYS": 3,
            "TRADING_ACCOUNT_MAX_CALLS": {"paper": 200, "live": 200},
            "TRADING_CALL_SHARES": {"bot": 0.7, "fill_stream": 0.2},
-           "DATA_CALL_SHARES": {"prod": 0.7, "dev": 0.3, "test": 0.3}}
+           "DATA_CALL_SHARES": {"prod": 0.7, "dev": 0.3, "test": 0.3}, "PRICE_AGE_AT_LAG": []}
 
     settings, _ = start(bot_conn, raw=raw, notes=notes, extra_problems=["Strategy class Broken couldn't be built"])
 

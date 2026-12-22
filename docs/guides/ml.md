@@ -60,7 +60,7 @@ Other code imports only from `ml`:
 | `FeatureSet` | The features tried: values, missing and problems | `engine/candidates.py` |
 | `FEATURE_NAMES`, `FEATURE_VERSION` | The shared feature list and its version (section 3d) | the training view's test, saving |
 | `feature_candles(asset_class)` | The most candles any feature of that asset class reads | `app/clock.py`, `app/jobs.py` |
-| `MARKET_TICKER`, `WATCHLIST_SOURCES` | `"SPY"`; how a ticker got on the list (`screened`, `popular`, `held`) | the engine |
+| `MARKET_TICKER`, `WATCHLIST_SOURCES` | `"SPY"`; how a ticker got on the list (`screened`, `popular`, `fixed` for the strategy's own `TICKERS`, `held`) | the engine |
 | `screen_entry(signal, features, model)` | Asks the entry model about one buy; returns a `Verdict`; never raises (section 3f) | `engine/entry.py` |
 | `ENTRY_MODELS`, `PassAll` | The entry models `ENTRY_MODEL` can name; the default, which passes every buy | `app/settings_check.py` |
 
@@ -84,7 +84,7 @@ MarketInputs(
     market_candles=<SPY's candles, same time frame>      <- None when the fetch brought none
     bot=BotInputs(open_positions=3, strategy_mode="live", strategy_open_positions=1,
                   strategy_daily_pnl={"day": -50.0}, strategy_budget=1000.0),   <- None without a risk snapshot
-    watchlist_source="screened",                         <- "screened", "popular" or "held" (only for a position)
+    watchlist_source="screened",                         <- "screened", "popular", "fixed" (its TICKERS) or "held" (only for a position)
     now=datetime(2026, 12, 1, 15, 0, tzinfo=UTC),       <- the cycle's generated_at, never the clock
     calendar={date(2026, 12, 1): {"open": Timestamp(14:30 UTC), "close": Timestamp(21:00 UTC)}, ...},
     asset_class="stock",

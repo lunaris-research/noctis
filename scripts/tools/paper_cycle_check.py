@@ -86,7 +86,7 @@ def main():
     try:
         if mode_of(conn) == "live":
             sys.exit(f"{STRATEGY} is live in noctis_dev. Set it back to shadow first; this check never trades.")
-        runnable, skipped = load_strategies(conn, [PaperCycleCheck()], profile)
+        runnable, skipped = load_strategies(conn, [PaperCycleCheck()], profile, "dev")
         conn.commit()
         mode = mode_of(conn)
     finally:

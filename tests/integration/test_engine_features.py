@@ -447,6 +447,20 @@ def test_held_ticker_saves_neither_screened_nor_popular(bot_conn):
     assert (candidate.signal.ticker, candidate.features.values["screened"], candidate.features.values["popular"]) == (
         "MSFT", 0.0, 0.0)
 
+class FixedBuyer(Buyer):
+    """Test-only strategy: a buyer with a ticker of its own"""
+    NAME = "fixed_buyer"
+    TICKERS = ("MSFT",)
+
+def test_strategys_own_ticker_saves_neither_screened_nor_popular(bot_conn):
+    """Save a ticker on the list only because the strategy names it as 0 and 0, not as missing"""
+    strategy_id = add_strategy(bot_conn, name="fixed_buyer")
+
+    candidates = run(bot_conn, FixedBuyer(), strategy_id=strategy_id, client=FakeDataClient("AAPL", "MSFT")).candidates
+
+    [candidate] = [candidate for candidate in candidates if candidate.signal.ticker == "MSFT"]
+    assert (candidate.features.values["screened"], candidate.features.values["popular"]) == (0.0, 0.0)
+
 def test_strategy_missing_from_the_snapshot_keeps_its_signal_without_bot_features(bot_conn):
     """Keep the signal and its other features, and count the missing strategy as one error"""
     strategy_id = add_strategy(bot_conn, name="buyer")

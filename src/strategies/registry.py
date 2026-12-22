@@ -42,8 +42,8 @@ def compare_with_row(strategy, row_name: str, row: dict) -> list:
 class StrategyCheck:
     """What the startup check found about one strategy class, or about a strategies row no class has
 
-    reason says why it can't run (None when it can); strategy is None for a row with no class, row_name and row are None
-    without a row.
+    reason says why it can't run (None when it can), and blocked whether that's its ENVIRONMENTS leaving this one out;
+    strategy is None for a row with no class, row_name and row are None without a row.
     """
     name: str
     strategy: Strategy | None = None
@@ -52,6 +52,12 @@ class StrategyCheck:
     row: dict | None = None
     open_positions: int = 0
     working_buys: int = 0
+    blocked: bool = False
+
+    @property
+    def holds(self) -> bool:
+        """True when it has open positions or working buys, whose sells it would run"""
+        return bool(self.open_positions or self.working_buys)
 
     @property
     def can_run(self) -> bool:
@@ -73,14 +79,16 @@ class StrategyCheck:
         """The class's time frame, or its row's when no class has it"""
         return self.strategy.TIME_FRAME if self.strategy else self.row["time_frame"]
 
-def check_classes(strategies: list, profile: dict) -> list:
+def check_classes(strategies: list, profile: dict, environment: str) -> list:
     """Check every strategy class on its own, without the database
 
-    A strategy whose check_settings raises anything gets the error as its reason.
+    A strategy whose ENVIRONMENTS leaves this environment out is blocked, and isn't checked further since it can't run
+    here; any other whose check_settings raises anything gets the error as its reason.
 
     Parameters:
         strategies (list): One instance of every strategy class
         profile (dict): The market data profile from get_market_data_profile
+        environment (str): dev, test or prod (AppSettings.environment)
 
     Returns:
         One StrategyCheck per strategy, in order, without rows
@@ -89,14 +97,15 @@ def check_classes(strategies: list, profile: dict) -> list:
     checks = []
     for strategy in strategies:
         name = strategy.NAME if isinstance(strategy.NAME, str) and strategy.NAME else type(strategy).__name__
-        reason = _settings_problem(strategy, name, profile)
+        blocked = _blocked_reason(strategy, environment)
+        reason = blocked or _settings_problem(strategy, name, profile)
         if reason is None and names.count(name) > 1:
             classes = [type(other).__name__ for other in strategies if other.NAME == name]
             reason = f"NAME {name!r} is used by more than one strategy class ({', '.join(classes)})"
-        checks.append(StrategyCheck(name=name, strategy=strategy, reason=reason))
+        checks.append(StrategyCheck(name=name, strategy=strategy, reason=reason, blocked=blocked is not None))
     return checks
 
-def check_strategies(conn, strategies: list, profile: dict) -> list:
+def check_strategies(conn, strategies: list, profile: dict, environment: str) -> list:
     """Check every strategy class and match it with its strategies row, writing nothing
 
     A row no class has can't run when it's shadow or live, or off while it holds positions or has a buy working (its
@@ -106,6 +115,7 @@ def check_strategies(conn, strategies: list, profile: dict) -> list:
         conn (Connection): An open database connection
         strategies (list): One instance of every strategy class
         profile (dict): The market data profile from get_market_data_profile
+        environment (str): dev, test or prod (AppSettings.environment)
 
     Returns:
         One StrategyCheck per strategy, in order, then one per row with no class that startup would skip
@@ -113,7 +123,7 @@ def check_strategies(conn, strategies: list, profile: dict) -> list:
     rows = get_strategy_rows(conn)
     class_names = [strategy.NAME for strategy in strategies]
     checks, matched = [], set()
-    for check in check_classes(strategies, profile):
+    for check in check_classes(strategies, profile, environment):
         row_name = _find_row_name(check, rows, class_names)
         if row_name is not None:
             matched.add(row_name)
@@ -132,6 +142,13 @@ def check_strategies(conn, strategies: list, profile: dict) -> list:
         if row["mode"] != "off" or check.open_positions or check.working_buys:
             checks.append(check)
     return checks
+
+def _blocked_reason(strategy, environment: str) -> str | None:
+    """Return why the strategy's ENVIRONMENTS keeps it out of this environment, or None"""
+    allowed = strategy.ENVIRONMENTS
+    if not isinstance(allowed, tuple) or not allowed or environment in allowed:
+        return None
+    return f"ENVIRONMENTS lets it run only in {', '.join(map(str, allowed))}, not in {environment}"
 
 def _settings_problem(strategy, name: str, profile: dict) -> str | None:
     """Return why check_settings refuses a strategy, or None; a bug in it is logged with its traceback"""
@@ -174,15 +191,17 @@ def _save_skip(conn, check: StrategyCheck) -> dict:
     return {"name": check.name, "reason": check.reason, "open_positions": check.open_positions,
             "working_buys": check.working_buys}
 
-def load_strategies(conn, strategies: list, profile: dict) -> tuple:
+def load_strategies(conn, strategies: list, profile: dict, environment: str) -> tuple:
     """Return the strategies that can run and every one that has to sit out, as check_strategies finds them
 
-    A new strategy is registered in shadow mode; each skip is saved as a strategy_skipped event. Doesn't commit.
+    A new strategy is registered in shadow mode; each skip is saved as a strategy_skipped event, except a blocked one
+    that holds nothing here, which is only logged (it's meant to sit out). Doesn't commit.
 
     Parameters:
         conn (Connection): An open database connection
         strategies (list): One instance of every strategy class
         profile (dict): The market data profile from get_market_data_profile
+        environment (str): dev, test or prod (AppSettings.environment); a blocked strategy is never registered
 
     Returns:
         (runnable, skipped): runnable = {name: strategy} for every strategy that passed, in any mode (an off
@@ -190,7 +209,10 @@ def load_strategies(conn, strategies: list, profile: dict) -> tuple:
     """
     runnable = {}
     skipped = []
-    for check in check_strategies(conn, strategies, profile):
+    for check in check_strategies(conn, strategies, profile, environment):
+        if check.blocked and not check.holds:
+            health_log.info(f"Strategy {check.name} isn't loaded: {check.reason}")
+            continue
         if not check.can_run:
             skipped.append(_save_skip(conn, check))
             continue

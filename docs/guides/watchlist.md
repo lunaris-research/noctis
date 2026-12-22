@@ -209,7 +209,7 @@ calls = ceil(60 / CYCLE_SECONDS)                         one latest-price reques
 
 `rows` is what Alpaca really sends back per ticker (`data.candles.rows_fetched`), not the candles kept: a request covers **whole trading days** from midnight, and intraday bars come for the whole extended session (04:00-20:00, 16 hours). The days are the ones `candles` needs (the most any strategy on that time frame reads: its `LOOKBACK_WINDOW` or its features' candles), plus one. A built kind (1Hour, 4Hour) fetches its 30Min source; 1Day makes a second request for 30Min bars to rebuild its volume (`VOLUME_SOURCE`), which is usually the biggest part.
 
-`tickers` is the watchlist plus room for `MAX_OPEN_POSITIONS` (10) held tickers: a cycle also fetches every ticker it holds, and those may be off the list.
+`tickers` is the watchlist plus room for `MAX_OPEN_POSITIONS` (10) held tickers and for every ticker the runnable strategies name in their own `TICKERS` (each counted once): a cycle also fetches those, and they may be off the list.
 
 **Worked example:** 20 tickers + 10 held + SPY = 31, one 15Min strategy reading 100 candles, 60-second cycles, delayed plan: 100 candles span 5 days x 64 bars = 320 rows a ticker, 31 x 320 = 9,920 rows = 1 page, so 1 price call + 1 page = **2 calls** of 180. A 1Day strategy reading 200 candles is heavier: 201 days of daily bars (31 x 201 = 1 page) plus 201 x 32 30Min bars (31 x 6,432 = 199,392 rows = 20 pages) = 21 candle calls, 22 with the price call. So `MAX_TICKERS` stays 20, but long daily or 1Min lookbacks can cap it.
 

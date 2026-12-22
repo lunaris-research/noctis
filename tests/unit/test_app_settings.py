@@ -24,7 +24,7 @@ GOOD = {"BUY_ORDER": "strategy_priority", "STRATEGY_PRIORITY": ["momentum", "ict
         "SCREEN_RUN_MINUTES": [0, 20], "SCREEN_RETRY_MINUTES": 10, "SCREENER_MAX_SECONDS": 20,
         "SCREENER_VERSION": "1.2.0", "LABEL_TIME_FRAME": "5Min", "LABEL_COST_PER_SHARE": 0.02, "LABEL_RETRY_DAYS": 5,
         "TRADING_ACCOUNT_MAX_CALLS": {"paper": 200, "live": 1000}, "TRADING_CALL_SHARES": {"bot": 0.6, "fill_stream": 0.3},
-        "DATA_CALL_SHARES": {"prod": 0.5, "dev": 0.4, "test": 0.5}}
+        "DATA_CALL_SHARES": {"prod": 0.5, "dev": 0.4, "test": 0.5}, "PRICE_AGE_AT_LAG": ["dev"]}
 DEFAULT_SHARES = {"bot": 0.7, "fill_stream": 0.2}
 
 def with_value(name, value) -> dict:
@@ -48,6 +48,62 @@ def test_profile_is_the_chosen_plans():
     settings, _ = check_app_settings(GOOD, environment="prod")
 
     assert settings.profile == MARKET_DATA_PROFILES["live"]
+
+DELAYED = {"MARKET_DATA_PLAN": "delayed"}
+
+def test_environment_listed_for_the_lag_checks_prices_as_old_as_the_plans_lag():
+    """Let a listed environment check a buy against a trade as old as the delayed candles, keeping the rest"""
+
+    settings, problems = check_app_settings({**GOOD, **DELAYED}, environment="dev")
+
+    assert problems == []
+    assert settings.profile == {**MARKET_DATA_PROFILES["delayed"], "max_price_age_seconds": 15 * 60}
+
+def test_environment_not_listed_keeps_the_profiles_limit():
+    """Leave the profile as it is for an environment PRICE_AGE_AT_LAG doesn't list"""
+
+    settings, _ = check_app_settings({**GOOD, **DELAYED}, environment="test")
+
+    assert settings.profile == MARKET_DATA_PROFILES["delayed"]
+
+def test_lag_never_shortens_the_profiles_limit():
+    """Keep the profile's own limit when the plan has no lag, so the live plan needs no change to the setting"""
+
+    settings, _ = check_app_settings(GOOD, environment="dev")
+
+    assert settings.profile == MARKET_DATA_PROFILES["live"]
+
+def test_price_age_at_lag_never_changes_the_shared_profile():
+    """Copy the profile, so one environment's limit never leaks into MARKET_DATA_PROFILES"""
+    before = dict(MARKET_DATA_PROFILES["delayed"])
+
+    check_app_settings({**GOOD, **DELAYED}, environment="dev")
+
+    assert MARKET_DATA_PROFILES["delayed"] == before
+
+@pytest.mark.parametrize("environments", [["prod"], ["dev", "prod"], ["research"], "dev", [7], ("dev",), None])
+def test_bad_price_age_at_lag_falls_back_to_no_environment(environments):
+    """Fall back to none for prod, an unknown environment or a value that isn't a list, so prod's check never loosens"""
+
+    settings, problems = check_app_settings({**GOOD, **DELAYED, "PRICE_AGE_AT_LAG": environments}, environment="dev")
+
+    assert settings.profile == MARKET_DATA_PROFILES["delayed"]
+    assert len(problems) == 1 and problems[0].startswith("PRICE_AGE_AT_LAG")
+
+def test_configured_price_age_at_lag_is_dev_only():
+    """Give dev the delayed plan's lag and keep test and prod on the profile's limit with constants.py's own value"""
+    ages = {environment: check_app_settings({**configured(), **DELAYED}, environment=environment)[0]
+            .profile["max_price_age_seconds"] for environment in ("dev", "test", "prod")}
+
+    assert ages == {"dev": 900, "test": 120, "prod": 120}
+
+@pytest.mark.parametrize("environment", ["dev", "test", "prod"])
+def test_settings_carry_their_environment(environment):
+    """Name the environment the settings were checked for, so startup can keep test-only strategies out of prod"""
+
+    settings, _ = check_app_settings(GOOD, environment=environment)
+
+    assert settings.environment == environment
 
 def test_unknown_buy_order_falls_back_to_the_first_rule():
     """Use the first known rule for a BUY_ORDER with no sorting rule, and say what was wrong"""

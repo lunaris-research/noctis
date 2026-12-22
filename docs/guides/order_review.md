@@ -84,6 +84,8 @@ The price feed and how old a price may be come from the market data profile, so 
 | `delayed` | SIP, 15 minutes old | **IEX** latest trade, real time | 120 (measured on real gainers, section 8) |
 | `live` | SIP, real time | SIP latest trade | 60 (a placeholder until the live plan is measured) |
 
+`PRICE_AGE_AT_LAG` (`["dev"]`) raises the limit to the plan's lag for the environments it lists; it refuses `prod`. Dev gets 900 s on the delayed plan: IEX rarely trades thin small caps, so with 120 s nearly every buy on dev's paper account was skipped as `stale_price`. 900 s is the delayed plan's 15-minute lag, so the check price is never older than the candle the strategy decided on, and `price_moved` still applies.
+
 IEX is only used to answer "where is the price right now". Candles and volume stay SIP on both plans.
 
 Every check uses the **real clock** (`as_of = now`), never the data clock: orders go out now.
@@ -197,7 +199,7 @@ The cycle and the backtester both rely on `review_order`'s shape, so `tests/unit
 | `LAST_BUY_MINUTES_BEFORE_CLOSE` | `{"day": 30}` (swing later: no entry = until the close) | constants |
 | `MAX_PRICE_MOVE_OF_STOP` | 0.5 | constants |
 | `price_feed` | delayed `iex`, live `sip` | `MARKET_DATA_PROFILES` |
-| `max_price_age_seconds` | delayed 120 (measured), live 60 (**placeholder**) | `MARKET_DATA_PROFILES` |
+| `max_price_age_seconds` | delayed 120 (measured), live 60 (**placeholder**); dev on delayed 900 | `MARKET_DATA_PROFILES`, `PRICE_AGE_AT_LAG` |
 | `SKIP_PRIORITY` | every skip code, broadest first | constants |
 
 ---

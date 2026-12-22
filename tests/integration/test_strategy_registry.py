@@ -90,7 +90,7 @@ def loaded_events(conn):
 
 def test_new_strategy_is_registered_and_can_run(bot_conn):
     """Register a new strategy (shadow, budget 0) and include it in runnable"""
-    runnable, skipped = load_strategies(bot_conn, [RsiStrategy()], DELAYED_PROFILE)
+    runnable, skipped = load_strategies(bot_conn, [RsiStrategy()], DELAYED_PROFILE, "dev")
 
     row = get_strategy_rows(bot_conn)["rsi_test"]
 
@@ -99,9 +99,9 @@ def test_new_strategy_is_registered_and_can_run(bot_conn):
 
 def test_matching_strategy_runs_without_registering_again(bot_conn):
     """Run a strategy whose class matches its row, without a second insert"""
-    load_strategies(bot_conn, [RsiStrategy()], DELAYED_PROFILE)
+    load_strategies(bot_conn, [RsiStrategy()], DELAYED_PROFILE, "dev")
 
-    runnable, skipped = load_strategies(bot_conn, [RsiStrategy()], DELAYED_PROFILE)
+    runnable, skipped = load_strategies(bot_conn, [RsiStrategy()], DELAYED_PROFILE, "dev")
 
     assert list(runnable) == ["rsi_test"] and skipped == []
     assert bot_conn.execute("SELECT COUNT(*) FROM strategies WHERE strategy = 'rsi_test'").fetchone()[0] == 1
@@ -110,7 +110,7 @@ def test_each_loaded_strategy_saves_its_version(bot_conn):
     """Save one strategy_loaded event per runnable strategy, a new one included, with its row and version"""
     register_strategy(bot_conn, "rsi_test", "15Min", "day")
     newer = type("NewerEma", (EmaStrategy,), {"VERSION": "1.2.0"})
-    runnable, _ = load_strategies(bot_conn, [RsiStrategy(), newer()], DELAYED_PROFILE)
+    runnable, _ = load_strategies(bot_conn, [RsiStrategy(), newer()], DELAYED_PROFILE, "dev")
 
     missing = save_loaded(bot_conn, runnable)
 
@@ -121,9 +121,9 @@ def test_each_loaded_strategy_saves_its_version(bot_conn):
 
 def test_off_strategy_is_loaded(bot_conn):
     """Save strategy_loaded for an off strategy too: it's loaded so its sells run"""
-    load_strategies(bot_conn, [RsiStrategy()], DELAYED_PROFILE)
+    load_strategies(bot_conn, [RsiStrategy()], DELAYED_PROFILE, "dev")
     as_admin(bot_conn, "UPDATE strategies SET mode = 'off' WHERE strategy = 'rsi_test'")
-    runnable, _ = load_strategies(bot_conn, [RsiStrategy()], DELAYED_PROFILE)
+    runnable, _ = load_strategies(bot_conn, [RsiStrategy()], DELAYED_PROFILE, "dev")
 
     save_loaded(bot_conn, runnable)
 
@@ -131,13 +131,13 @@ def test_off_strategy_is_loaded(bot_conn):
 
 def test_loading_saves_no_loaded_event(bot_conn):
     """Leave strategy_loaded to save_loaded, which the daily job calls"""
-    load_strategies(bot_conn, [RsiStrategy()], DELAYED_PROFILE)
+    load_strategies(bot_conn, [RsiStrategy()], DELAYED_PROFILE, "dev")
 
     assert loaded_events(bot_conn) == []
 
 def test_strategy_without_a_row_is_left_out_and_the_others_saved(bot_conn):
     """Return a runnable strategy whose row is gone instead of failing the rest"""
-    runnable, _ = load_strategies(bot_conn, [RsiStrategy()], DELAYED_PROFILE)
+    runnable, _ = load_strategies(bot_conn, [RsiStrategy()], DELAYED_PROFILE, "dev")
 
     missing = save_loaded(bot_conn, {**runnable, "ema_test": EmaStrategy()})
 
@@ -146,10 +146,10 @@ def test_strategy_without_a_row_is_left_out_and_the_others_saved(bot_conn):
 
 def test_row_mismatch_skips_only_that_strategy(bot_conn):
     """Skip a strategy whose row has a different time frame and keep running the others"""
-    load_strategies(bot_conn, [RsiStrategy(), EmaStrategy()], DELAYED_PROFILE)
+    load_strategies(bot_conn, [RsiStrategy(), EmaStrategy()], DELAYED_PROFILE, "dev")
     as_admin(bot_conn, "UPDATE strategies SET time_frame = '30Min' WHERE strategy = 'rsi_test'")
 
-    runnable, skipped = load_strategies(bot_conn, [RsiStrategy(), EmaStrategy()], DELAYED_PROFILE)
+    runnable, skipped = load_strategies(bot_conn, [RsiStrategy(), EmaStrategy()], DELAYED_PROFILE, "dev")
 
     assert list(runnable) == ["ema_test"]
     assert skipped[0]["name"] == "rsi_test"
@@ -157,21 +157,21 @@ def test_row_mismatch_skips_only_that_strategy(bot_conn):
 
 def test_every_row_difference_is_reported(bot_conn):
     """Report a time frame and a holding type difference together"""
-    load_strategies(bot_conn, [RsiStrategy()], DELAYED_PROFILE)
+    load_strategies(bot_conn, [RsiStrategy()], DELAYED_PROFILE, "dev")
     as_admin(bot_conn, "UPDATE strategies SET time_frame = '30Min', default_holding_type = 'swing' "
                        "WHERE strategy = 'rsi_test'")
 
-    runnable, skipped = load_strategies(bot_conn, [RsiStrategy()], DELAYED_PROFILE)
+    runnable, skipped = load_strategies(bot_conn, [RsiStrategy()], DELAYED_PROFILE, "dev")
 
     assert "TIME_FRAME is '15Min'" in skipped[0]["reason"]
     assert "DEFAULT_HOLDING_TYPE is 'day'" in skipped[0]["reason"]
 
 def test_skip_saves_bot_event_with_strategy_id(bot_conn):
     """Save one strategy_skipped event pointing at the skipped strategy's row"""
-    load_strategies(bot_conn, [RsiStrategy()], DELAYED_PROFILE)
+    load_strategies(bot_conn, [RsiStrategy()], DELAYED_PROFILE, "dev")
     as_admin(bot_conn, "UPDATE strategies SET time_frame = '30Min' WHERE strategy = 'rsi_test'")
 
-    load_strategies(bot_conn, [RsiStrategy()], DELAYED_PROFILE)
+    load_strategies(bot_conn, [RsiStrategy()], DELAYED_PROFILE, "dev")
 
     events = skip_events(bot_conn)
     assert len(events) == 1
@@ -180,7 +180,7 @@ def test_skip_saves_bot_event_with_strategy_id(bot_conn):
 
 def test_failed_check_settings_skips_without_registering(bot_conn):
     """Skip a strategy that fails check_settings and don't give it a row"""
-    runnable, skipped = load_strategies(bot_conn, [RsiStrategy(), BrokenStrategy()], DELAYED_PROFILE)
+    runnable, skipped = load_strategies(bot_conn, [RsiStrategy(), BrokenStrategy()], DELAYED_PROFILE, "dev")
 
     assert list(runnable) == ["rsi_test"]
     assert skipped[0]["name"] == "broken_test"
@@ -190,7 +190,7 @@ def test_failed_check_settings_skips_without_registering(bot_conn):
 
 def test_shared_name_skips_both_classes(bot_conn):
     """Skip every class that shares a NAME, so two strategies never share one row"""
-    runnable, skipped = load_strategies(bot_conn, [RsiStrategy(), CopiedNameStrategy()], DELAYED_PROFILE)
+    runnable, skipped = load_strategies(bot_conn, [RsiStrategy(), CopiedNameStrategy()], DELAYED_PROFILE, "dev")
 
     assert runnable == {}
     assert [skip["name"] for skip in skipped] == ["rsi_test", "rsi_test"]
@@ -198,7 +198,7 @@ def test_shared_name_skips_both_classes(bot_conn):
 
 def test_shared_name_reason_lists_every_class(bot_conn):
     """Name every class that shares the NAME, so the alert says which classes to fix"""
-    runnable, skipped = load_strategies(bot_conn, [RsiStrategy(), CopiedNameStrategy()], DELAYED_PROFILE)
+    runnable, skipped = load_strategies(bot_conn, [RsiStrategy(), CopiedNameStrategy()], DELAYED_PROFILE, "dev")
 
     assert skipped[0]["reason"] == "NAME 'rsi_test' is used by more than one strategy class (RsiStrategy, CopiedNameStrategy)"
 
@@ -207,7 +207,7 @@ def test_live_row_without_class_is_reported(bot_conn):
     register_strategy(bot_conn, "deleted_test", "15Min", "day")
     as_admin(bot_conn, "UPDATE strategies SET mode = 'live' WHERE strategy = 'deleted_test'")
 
-    runnable, skipped = load_strategies(bot_conn, [RsiStrategy()], DELAYED_PROFILE)
+    runnable, skipped = load_strategies(bot_conn, [RsiStrategy()], DELAYED_PROFILE, "dev")
 
     assert list(runnable) == ["rsi_test"]
     assert skipped[0]["name"] == "deleted_test"
@@ -217,20 +217,20 @@ def test_shadow_row_without_class_is_reported(bot_conn):
     """Report a shadow row that no strategy class uses"""
     register_strategy(bot_conn, "deleted_test", "15Min", "day")
 
-    runnable, skipped = load_strategies(bot_conn, [], DELAYED_PROFILE)
+    runnable, skipped = load_strategies(bot_conn, [], DELAYED_PROFILE, "dev")
 
     assert [skip["name"] for skip in skipped] == ["deleted_test"]
     assert skipped[0]["reason"].startswith("is in shadow mode")
 
 def test_off_rows_without_class_are_ignored(bot_conn):
     """Leave off rows with no class alone (e.g. the manual and unknown seed rows)"""
-    runnable, skipped = load_strategies(bot_conn, [], DELAYED_PROFILE)
+    runnable, skipped = load_strategies(bot_conn, [], DELAYED_PROFILE, "dev")
 
     assert runnable == {} and skipped == []
 
 def test_skip_counts_open_positions(bot_conn):
     """Count a skipped strategy's open positions so the alert can warn about them"""
-    load_strategies(bot_conn, [RsiStrategy()], DELAYED_PROFILE)
+    load_strategies(bot_conn, [RsiStrategy()], DELAYED_PROFILE, "dev")
     strategy_id = get_strategy_rows(bot_conn)["rsi_test"]["strategy_id"]
     ticker_id = get_or_create_ticker(bot_conn, "AAPL", date(2026, 10, 19))
     bot_conn.execute("INSERT INTO positions (time_frame, holding_type, opened_at, [status], entry_quantity, "
@@ -238,7 +238,7 @@ def test_skip_counts_open_positions(bot_conn):
                      (datetime(2026, 10, 19, 14, 0), strategy_id, ticker_id))
     as_admin(bot_conn, "UPDATE strategies SET time_frame = '30Min' WHERE strategy = 'rsi_test'")
 
-    runnable, skipped = load_strategies(bot_conn, [RsiStrategy()], DELAYED_PROFILE)
+    runnable, skipped = load_strategies(bot_conn, [RsiStrategy()], DELAYED_PROFILE, "dev")
 
     assert skipped[0]["open_positions"] == 1
 
@@ -251,7 +251,7 @@ def held_position(conn, strategy_id: int):
 
 def test_skip_counts_working_buy_orders(bot_conn):
     """Count a skipped strategy's buys still working at Alpaca and not its finished ones"""
-    load_strategies(bot_conn, [RsiStrategy()], DELAYED_PROFILE)
+    load_strategies(bot_conn, [RsiStrategy()], DELAYED_PROFILE, "dev")
     strategy_id = get_strategy_rows(bot_conn)["rsi_test"]["strategy_id"]
     ticker_id = get_or_create_ticker(bot_conn, "AAPL", date(2026, 10, 19))
     for number, status in enumerate(("accepted", "filled", "canceled")):
@@ -260,7 +260,7 @@ def test_skip_counts_working_buy_orders(bot_conn):
                      strategy_id=strategy_id, ticker_id=ticker_id)
     as_admin(bot_conn, "UPDATE strategies SET time_frame = '30Min' WHERE strategy = 'rsi_test'")
 
-    _, skipped = load_strategies(bot_conn, [RsiStrategy()], DELAYED_PROFILE)
+    _, skipped = load_strategies(bot_conn, [RsiStrategy()], DELAYED_PROFILE, "dev")
 
     assert skipped[0]["working_buys"] == 1
 
@@ -270,7 +270,7 @@ def test_off_row_without_class_holding_positions_is_skipped(bot_conn):
     as_admin(bot_conn, "UPDATE strategies SET mode = 'off' WHERE strategy = 'deleted_test'")
     held_position(bot_conn, get_strategy_rows(bot_conn)["deleted_test"]["strategy_id"])
 
-    runnable, skipped = load_strategies(bot_conn, [], DELAYED_PROFILE)
+    runnable, skipped = load_strategies(bot_conn, [], DELAYED_PROFILE, "dev")
 
     assert [(skip["name"], skip["reason"], skip["open_positions"]) for skip in skipped] == [
         ("deleted_test", "is in off mode in the strategies table but no strategy class has this name", 1)]
@@ -288,7 +288,7 @@ def test_off_row_without_class_with_a_working_buy_is_skipped(bot_conn):
     as_admin(bot_conn, "UPDATE strategies SET mode = 'off' WHERE strategy = 'deleted_test'")
     working_order(bot_conn, get_strategy_rows(bot_conn)["deleted_test"]["strategy_id"], 1)
 
-    _, skipped = load_strategies(bot_conn, [], DELAYED_PROFILE)
+    _, skipped = load_strategies(bot_conn, [], DELAYED_PROFILE, "dev")
 
     assert [(skip["name"], skip["open_positions"], skip["working_buys"]) for skip in skipped] == [
         ("deleted_test", 0, 1)]
@@ -298,20 +298,20 @@ def test_off_row_without_class_holding_nothing_is_not_skipped(bot_conn):
     register_strategy(bot_conn, "deleted_test", "15Min", "day")
     as_admin(bot_conn, "UPDATE strategies SET mode = 'off' WHERE strategy = 'deleted_test'")
 
-    _, skipped = load_strategies(bot_conn, [], DELAYED_PROFILE)
+    _, skipped = load_strategies(bot_conn, [], DELAYED_PROFILE, "dev")
 
     assert skipped == []
 
 def test_working_sells_and_bracket_legs_are_not_counted_as_working_buys(bot_conn):
     """Count only a strategy's own buy orders still working, not its sells or a buy's bracket legs"""
-    load_strategies(bot_conn, [RsiStrategy()], DELAYED_PROFILE)
+    load_strategies(bot_conn, [RsiStrategy()], DELAYED_PROFILE, "dev")
     strategy_id = get_strategy_rows(bot_conn)["rsi_test"]["strategy_id"]
     parent = working_order(bot_conn, strategy_id, 1)
     working_order(bot_conn, strategy_id, 2, side="sell", parent_order_id=parent)
     working_order(bot_conn, strategy_id, 3, side="sell")
     as_admin(bot_conn, "UPDATE strategies SET time_frame = '30Min' WHERE strategy = 'rsi_test'")
 
-    _, skipped = load_strategies(bot_conn, [RsiStrategy()], DELAYED_PROFILE)
+    _, skipped = load_strategies(bot_conn, [RsiStrategy()], DELAYED_PROFILE, "dev")
 
     assert skipped[0]["working_buys"] == 1
 
@@ -320,7 +320,7 @@ def test_seeded_manual_row_holding_positions_is_never_skipped(bot_conn):
     held_position(bot_conn, get_strategy_rows(bot_conn)["manual"]["strategy_id"])
     held_position(bot_conn, get_strategy_rows(bot_conn)["unknown"]["strategy_id"])
 
-    runnable, skipped = load_strategies(bot_conn, [], DELAYED_PROFILE)
+    runnable, skipped = load_strategies(bot_conn, [], DELAYED_PROFILE, "dev")
 
     assert skipped == []
 
@@ -351,7 +351,7 @@ def test_skip_alert_is_none_when_nothing_skipped():
 def test_strategy_whose_check_raises_a_bug_is_skipped_and_the_others_load(bot_conn):
     """Skip a strategy whose check_settings raises a bug, with the error as its reason, and load the others"""
 
-    runnable, skipped = load_strategies(bot_conn, [CrashingCheckStrategy(), RsiStrategy()], DELAYED_PROFILE)
+    runnable, skipped = load_strategies(bot_conn, [CrashingCheckStrategy(), RsiStrategy()], DELAYED_PROFILE, "dev")
 
     assert list(runnable) == ["rsi_test"]
     assert [(skip["name"], skip["reason"]) for skip in skipped] == [
@@ -359,23 +359,23 @@ def test_strategy_whose_check_raises_a_bug_is_skipped_and_the_others_load(bot_co
 
 def test_name_too_long_for_its_column_skips_only_that_strategy(bot_conn):
     """Skip a strategy whose NAME doesn't fit the strategies table and load the others"""
-    runnable, skipped = load_strategies(bot_conn, [LongNameStrategy(), RsiStrategy()], DELAYED_PROFILE)
+    runnable, skipped = load_strategies(bot_conn, [LongNameStrategy(), RsiStrategy()], DELAYED_PROFILE, "dev")
 
     assert list(runnable) == ["rsi_test"]
     assert [skip["name"] for skip in skipped] == [LongNameStrategy.NAME]
 
 def test_name_that_is_not_text_skips_only_that_strategy(bot_conn):
     """Skip a strategy whose NAME is a list, under its class name, and load the others"""
-    runnable, skipped = load_strategies(bot_conn, [ListNameStrategy(), RsiStrategy()], DELAYED_PROFILE)
+    runnable, skipped = load_strategies(bot_conn, [ListNameStrategy(), RsiStrategy()], DELAYED_PROFILE, "dev")
 
     assert list(runnable) == ["rsi_test"]
     assert [skip["name"] for skip in skipped] == ["ListNameStrategy"]
 
 def test_name_in_other_capitals_than_its_row_is_not_runnable(bot_conn):
     """Skip a class whose NAME differs from its row only in capitals: the cycle could never find it"""
-    load_strategies(bot_conn, [RsiStrategy()], DELAYED_PROFILE)
+    load_strategies(bot_conn, [RsiStrategy()], DELAYED_PROFILE, "dev")
 
-    runnable, skipped = load_strategies(bot_conn, [CapitalNameStrategy()], DELAYED_PROFILE)
+    runnable, skipped = load_strategies(bot_conn, [CapitalNameStrategy()], DELAYED_PROFILE, "dev")
 
     assert runnable == {}
     assert [skip["name"] for skip in skipped] == ["RSI_TEST"]
@@ -383,7 +383,7 @@ def test_name_in_other_capitals_than_its_row_is_not_runnable(bot_conn):
 
 def test_longest_allowed_name_fits_its_column(bot_conn):
     """Register a strategy whose NAME is as long as check_settings allows"""
-    runnable, skipped = load_strategies(bot_conn, [LongestNameStrategy()], DELAYED_PROFILE)
+    runnable, skipped = load_strategies(bot_conn, [LongestNameStrategy()], DELAYED_PROFILE, "dev")
 
     assert list(runnable) == [LongestNameStrategy.NAME] and skipped == []
     assert LongestNameStrategy.NAME in get_strategy_rows(bot_conn)
@@ -392,7 +392,7 @@ def test_row_in_other_capitals_is_one_skip_naming_both(bot_conn):
     """Skip a class whose row was made by hand in capitals once, saying how each spells the name"""
     register_strategy(bot_conn, "RSI_TEST", "15Min", "day")
 
-    runnable, skipped = load_strategies(bot_conn, [RsiStrategy()], DELAYED_PROFILE)
+    runnable, skipped = load_strategies(bot_conn, [RsiStrategy()], DELAYED_PROFILE, "dev")
 
     assert runnable == {}
     assert [(skip["name"], skip["reason"]) for skip in skipped] == [
@@ -403,7 +403,7 @@ def test_class_in_other_capitals_counts_its_rows_positions(bot_conn):
     register_strategy(bot_conn, "rsi_test", "15Min", "day")
     held_position(bot_conn, get_strategy_rows(bot_conn)["rsi_test"]["strategy_id"])
 
-    _, skipped = load_strategies(bot_conn, [CapitalNameStrategy()], DELAYED_PROFILE)
+    _, skipped = load_strategies(bot_conn, [CapitalNameStrategy()], DELAYED_PROFILE, "dev")
 
     assert [(skip["name"], skip["open_positions"]) for skip in skipped] == [("RSI_TEST", 1)]
 
@@ -420,7 +420,7 @@ def test_check_strategies_writes_nothing(bot_conn):
     mixed_rows(bot_conn)
     before = get_strategy_rows(bot_conn)
 
-    check_strategies(bot_conn, [strategy() for strategy in MIXED_STRATEGIES], DELAYED_PROFILE)
+    check_strategies(bot_conn, [strategy() for strategy in MIXED_STRATEGIES], DELAYED_PROFILE, "dev")
 
     assert get_strategy_rows(bot_conn) == before
     assert skip_events(bot_conn) == []
@@ -430,8 +430,8 @@ def test_startup_skips_exactly_what_check_strategies_finds(bot_conn):
     mixed_rows(bot_conn)
     strategies = [strategy() for strategy in MIXED_STRATEGIES]
 
-    checks = check_strategies(bot_conn, strategies, DELAYED_PROFILE)
-    runnable, skipped = load_strategies(bot_conn, strategies, DELAYED_PROFILE)
+    checks = check_strategies(bot_conn, strategies, DELAYED_PROFILE, "dev")
+    runnable, skipped = load_strategies(bot_conn, strategies, DELAYED_PROFILE, "dev")
 
     assert [check.name for check in checks if check.can_run] == list(runnable) == ["ema_test"]
     assert [(check.name, check.reason, check.open_positions, check.working_buys)
@@ -443,7 +443,7 @@ def test_check_strategies_says_which_strategies_are_new(bot_conn):
     """Mark a strategy with no row as new, and one with a row with its mode"""
     register_strategy(bot_conn, "rsi_test", "15Min", "day")
 
-    checks = check_strategies(bot_conn, [RsiStrategy(), EmaStrategy()], DELAYED_PROFILE)
+    checks = check_strategies(bot_conn, [RsiStrategy(), EmaStrategy()], DELAYED_PROFILE, "dev")
 
     assert [(check.name, check.is_new, check.mode) for check in checks] == [
         ("rsi_test", False, "shadow"), ("ema_test", True, None)]
@@ -452,7 +452,7 @@ def test_refusal_without_a_message_still_skips_a_strategy_with_a_row(bot_conn):
     """Skip a strategy whose check_settings raises an empty ValueError, even when its row matches"""
     register_strategy(bot_conn, "rsi_test", "15Min", "day")
 
-    runnable, skipped = load_strategies(bot_conn, [SilentRefusalStrategy()], DELAYED_PROFILE)
+    runnable, skipped = load_strategies(bot_conn, [SilentRefusalStrategy()], DELAYED_PROFILE, "dev")
 
     assert runnable == {}
     assert [(skip["name"], skip["reason"]) for skip in skipped] == [
@@ -463,7 +463,7 @@ def test_broken_copy_never_takes_a_running_strategys_positions(bot_conn):
     register_strategy(bot_conn, "rsi_test", "15Min", "day")
     held_position(bot_conn, get_strategy_rows(bot_conn)["rsi_test"]["strategy_id"])
 
-    runnable, skipped = load_strategies(bot_conn, [CapitalNameStrategy(), RsiStrategy()], DELAYED_PROFILE)
+    runnable, skipped = load_strategies(bot_conn, [CapitalNameStrategy(), RsiStrategy()], DELAYED_PROFILE, "dev")
 
     assert list(runnable) == ["rsi_test"]
     assert [(skip["name"], skip["open_positions"]) for skip in skipped] == [("RSI_TEST", 0)]
@@ -473,7 +473,55 @@ def test_class_without_a_name_is_never_matched_by_its_class_name(bot_conn):
     """Report a nameless class and the row spelled like its class name as two problems, not as a pair"""
     register_strategy(bot_conn, "namelessstrategy", "15Min", "day")
 
-    _, skipped = load_strategies(bot_conn, [NamelessStrategy()], DELAYED_PROFILE)
+    _, skipped = load_strategies(bot_conn, [NamelessStrategy()], DELAYED_PROFILE, "dev")
 
     assert [skip["name"] for skip in skipped] == ["NamelessStrategy", "namelessstrategy"]
     assert skip_events(bot_conn)[0].strategy_id is None
+
+class DevOnlyStrategy(RsiStrategy):
+    """Fake strategy limited to dev and test"""
+    NAME = "dev_only_test"
+    ENVIRONMENTS = ("dev", "test")
+
+class BrokenDevOnlyStrategy(DevOnlyStrategy):
+    """Fake dev-only strategy that would also fail check_settings"""
+    TIME_FRAME = "5Min"
+
+def test_strategy_limited_to_this_environment_loads(bot_conn):
+    """Register and run a strategy in an environment its ENVIRONMENTS names"""
+
+    runnable, skipped = load_strategies(bot_conn, [DevOnlyStrategy()], DELAYED_PROFILE, "dev")
+
+    assert (sorted(runnable), skipped, "dev_only_test" in get_strategy_rows(bot_conn)) == (["dev_only_test"], [], True)
+
+def test_strategy_limited_elsewhere_is_left_out_quietly_without_a_row(bot_conn):
+    """Leave out a strategy limited to other environments, never register it, and save or alert nothing"""
+
+    runnable, skipped = load_strategies(bot_conn, [RsiStrategy(), DevOnlyStrategy()], DELAYED_PROFILE, "prod")
+
+    assert (sorted(runnable), skipped, skip_events(bot_conn)) == (["rsi_test"], [], [])
+    assert "dev_only_test" not in get_strategy_rows(bot_conn)
+
+def test_strategy_limited_elsewhere_that_holds_a_position_is_skipped_and_saved(bot_conn):
+    """Skip and save a limited strategy that holds a position here, so its skip alerts critical: its sells won't run"""
+    load_strategies(bot_conn, [DevOnlyStrategy()], DELAYED_PROFILE, "dev")
+    strategy_id = get_strategy_rows(bot_conn)["dev_only_test"]["strategy_id"]
+    ticker_id = get_or_create_ticker(bot_conn, "AAPL", date(2026, 12, 22))
+    bot_conn.execute("INSERT INTO positions (time_frame, holding_type, opened_at, status, entry_quantity, "
+                     "avg_entry_price, strategy_id, ticker_id) VALUES ('15Min', 'day', ?, 'open', 1, 10, ?, ?)",
+                     (datetime(2026, 12, 22, 15), strategy_id, ticker_id))
+
+    _, skipped = load_strategies(bot_conn, [DevOnlyStrategy()], DELAYED_PROFILE, "prod")
+
+    assert skipped == [{"name": "dev_only_test", "reason": "ENVIRONMENTS lets it run only in dev, test, not in prod",
+                        "open_positions": 1, "working_buys": 0}]
+    assert [row.details for row in skip_events(bot_conn)] == [
+        "dev_only_test: ENVIRONMENTS lets it run only in dev, test, not in prod"]
+
+def test_check_strategies_reports_a_limited_strategy_before_its_settings(bot_conn):
+    """Report only the limit for a strategy that can't run here, so a dev-only bug never fails prod's checks"""
+
+    [check] = check_strategies(bot_conn, [BrokenDevOnlyStrategy()], DELAYED_PROFILE, "prod")
+
+    assert (check.can_run, check.blocked, check.reason) == (
+        False, True, "ENVIRONMENTS lets it run only in dev, test, not in prod")
