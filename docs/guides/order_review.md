@@ -81,10 +81,10 @@ The price feed and how old a price may be come from the market data profile, so 
 
 | Plan | Strategy's price (candles) | Check price | `max_price_age_seconds` |
 |---|---|---|---|
-| `delayed` | SIP, 15 minutes old | **IEX** latest trade, real time | 120 (measured on real gainers, section 8) |
+| `delayed` | SIP, 15 minutes old | **IEX** latest trade, real time | 900 (the plan's 15-minute lag) |
 | `live` | SIP, real time | SIP latest trade | 60 (a placeholder until the live plan is measured) |
 
-`PRICE_AGE_AT_LAG` (`["dev"]`) raises the limit to the plan's lag for the environments it lists; it refuses `prod`. Dev gets 900 s on the delayed plan: IEX rarely trades thin small caps, so with 120 s nearly every buy on dev's paper account was skipped as `stale_price`. 900 s is the delayed plan's 15-minute lag, so the check price is never older than the candle the strategy decided on, and `price_moved` still applies.
+The limit is the same in every environment. On the delayed plan it's the 15-minute lag, never less (a unit test holds every profile to it): IEX rarely trades thin small caps, and with the 120 s measured on real gainers nearly every momentum buy was skipped as `stale_price`, though its last IEX trade was still newer than the candle the strategy decided on. At 900 s the check price is never older than that candle, so `price_moved` still compares real prices.
 
 IEX is only used to answer "where is the price right now". Candles and volume stay SIP on both plans.
 
@@ -101,7 +101,7 @@ Every check uses the **real clock** (`as_of = now`), never the data clock: order
 | `too_late_to_buy` | ✓ | | within `LAST_BUY_MINUTES_BEFORE_CLOSE` (30) of **that day's** close, while the market is open (after the close only `market_closed` counts, so the cutoff's count isn't inflated) | a day buy at 15:48 is closed by the end-of-day close at 15:50: two spreads for two minutes |
 | `not_tradable` | ✓ | | `tickers.is_active = 0` | Alpaca would reject it, with a critical alert each time |
 | `open_order` | ✓ | ✓ | this strategy already has an order of the same side out for the ticker | a second buy = a position nobody meant to open; a second sell could open a short |
-| `stale_price` | ✓ | | no trade, or the latest trade is older than `max_price_age_seconds` | no current price to check against (thin ticker, trading halt, or prices down) |
+| `stale_price` | ✓ | | no trade, or the latest trade is older than `max_price_age_seconds` | no current price to check against (thin ticker, a halt longer than the age limit, or prices down) |
 | `price_moved` | ✓ | | the fresh price moved more than half the way to the stop, up or down | the trade no longer looks like what the strategy saw |
 
 They rank after every risk code, broadest cause first. `bad_data` (the candles behind the buy were bad; set by the engine before the review) ranks before all of them, `shadow` included. The order lives in one place, `SKIP_PRIORITY` in `config/constants.py`, and a test checks `skip_reasons.priority` in the database matches it.
@@ -124,7 +124,7 @@ A strategy signals a buy of KTTA at **$4.10** with its stop at **$4.02** (2% of 
 The latest IEX trade is **$4.32**, 12 seconds ago:
 
 ```
- fresh?                  12 s <= 120 s               yes
+ fresh?                  12 s <= 900 s               yes
  move                    (4.32 - 4.10) / 4.10        = +5.4%
  5.4% > 0.98%            → skipped: price_moved
 ```
@@ -132,7 +132,7 @@ The latest IEX trade is **$4.32**, 12 seconds ago:
 trades.log gets:
 
 ```
-price_moved: momentum buy KTTA: signal $4.10, now $4.32 (+5.4%, limit 1.0%, 12 s old, limit 120 s)
+price_moved: momentum buy KTTA: signal $4.10, now $4.32 (+5.4%, limit 1.0%, 12 s old, limit 900 s)
 ```
 
 If the trade had been $4.13 (+0.7%), the buy passes, and **risk sizes it at $4.13**, not $4.10, so the order is sized and checked against what it will really cost. `review.price` is that fresh price, and it's what `place_order` gets.
@@ -172,7 +172,7 @@ Example ($250 budget, $50 slots): five buys in one cycle each get approved and a
 - **Once a day**, when the watchlist is built: one `get_all_assets` call, then `sync_tradable` sets `is_active` for every saved ticker **both ways** (0 when Alpaca can't trade it, 1 when it can again). Each change is a `bot_events` row (`ticker_not_tradable` / `ticker_tradable`) and one `health` note lists them. An empty answer from Alpaca changes nothing.
 - A **new** screener hit Alpaca can't trade is kept off the watchlist too (`build_watchlist(..., tradable=...)`): its slot goes to the next popular ticker, and its `tickers` row is set to `is_active = 0` the same day (with a `ticker_not_tradable` row), so no flag is ever a day late. A rejected screener candidate Alpaca can't trade is switched off the same way (its `tickers` row exists because its `watchlist_history` row needs one).
 - **Backstop:** if Alpaca rejects an order because the **asset** is "not tradable / not active" (the message must name the asset, so an account-level refusal never counts), that ticker is switched off at once, so no other strategy tries it again today.
-- **Trading halts** need no check: a halted stock has no new trades, so `stale_price` catches it.
+- **Trading halts** have no check of their own: a halted stock has no new trades, so `stale_price` catches a halt longer than `max_price_age_seconds` (section 7 for shorter ones).
 - `fill_override = 0` still only blocks the popular fill; a blacklisted ticker in today's gainers has news and gets its slot.
 
 ---
@@ -199,7 +199,7 @@ The cycle and the backtester both rely on `review_order`'s shape, so `tests/unit
 | `LAST_BUY_MINUTES_BEFORE_CLOSE` | `{"day": 30}` (swing later: no entry = until the close) | constants |
 | `MAX_PRICE_MOVE_OF_STOP` | 0.5 | constants |
 | `price_feed` | delayed `iex`, live `sip` | `MARKET_DATA_PROFILES` |
-| `max_price_age_seconds` | delayed 120 (measured), live 60 (**placeholder**); dev on delayed 900 | `MARKET_DATA_PROFILES`, `PRICE_AGE_AT_LAG` |
+| `max_price_age_seconds` | delayed 900 (its lag), live 60 (**placeholder**) | `MARKET_DATA_PROFILES` |
 | `SKIP_PRIORITY` | every skip code, broadest first | constants |
 
 ---
@@ -291,8 +291,10 @@ Everything else is saved and logged, not alerted: one trades.log line per signal
 
 ## 7. Known limits
 
-- **The live plan's 60 s is a guess.** `scripts/tools/iex_freshness_check.py` measures how old the last trade is on real gainers; the delayed plan's 120 s came from it, and the live plan's value should be measured the same way when it's switched on.
-- **IEX is thin.** IEX trades a small slice of the volume, so a small cap can go minutes without an IEX trade. Those buys are skipped as `stale_price`. The measurement shows how often.
+- **The live plan's 60 s is a guess.** `scripts/tools/iex_freshness_check.py` measures how old the last trade is on real gainers; the live plan's value should be measured with it when it's switched on.
+- **IEX is thin.** IEX trades a small slice of the volume, so a small cap can go many minutes without an IEX trade. One with none in the 15 minutes is skipped as `stale_price`. The measurement shows how often.
+- **On the delayed plan the check price can be 15 minutes old.** The buy is sized and its caps (order size, budget, buying power) are checked at that price, so a market fill can go over a cap by however far the price moved since. A thin ticker can also cross its stop after its last IEX trade; Alpaca may then refuse the bracket (`rejected`, one critical alert per order).
+- **Short halts aren't caught on the delayed plan.** A volatility halt (usually 5 minutes) is shorter than the 900 s limit, so the last trade before it still counts as fresh. `price_moved` catches some of these (a halt follows a fast move), not all; the buy fills when trading resumes, possibly past its stop.
 - **The check uses the last trade, not the quote.** The price you pay is the ask, a little above the last trade on a wide-spread small cap. Slippage (query 2) shows how much.
 - **Open orders are up to ~60 s behind** when the stream misses an event (the catch-up fixes it).
 - **Tradable status is checked once a day.** A change during the day is caught only by a rejection (the backstop).
