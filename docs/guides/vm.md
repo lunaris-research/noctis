@@ -137,6 +137,21 @@ ssh -i $HOME\.ssh\noctis_vm <admin user>@<vm public IP>
 
 Ubuntu images on Azure already refuse password logins. Check it: `sudo grep -ri '^PasswordAuthentication' /etc/ssh/sshd_config /etc/ssh/sshd_config.d/` should show `no`.
 
+**Connect with one command (optional).** `notepad $HOME\.ssh\config` (the file is named `config`, no `.txt`):
+
+```
+Host noctis-vm
+    HostName <vm public IP>
+    User <admin user>
+    IdentityFile ~/.ssh/noctis_vm
+    IdentitiesOnly yes
+    ServerAliveInterval 60
+```
+
+Then `ssh noctis-vm` logs in. For a desktop icon: right-click the desktop → **New** → **Shortcut** → `C:\Windows\System32\OpenSSH\ssh.exe noctis-vm`.
+
+**Working in the app folder.** You log in to your admin user's home. `/opt/noctis` belongs to `noctis` and your admin user can't `cd` into it; for a shell there, `sudo -u noctis bash`, then `cd /opt/noctis/app` (`exit` to come back; `noctis` has no `sudo`).
+
 ---
 
 ## 5. Azure SQL
