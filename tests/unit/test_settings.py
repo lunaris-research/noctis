@@ -27,6 +27,11 @@ def test_profiles_check_prices_against_a_saveable_feed():
     for profile in MARKET_DATA_PROFILES.values():
         assert profile["price_feed"] in ("sip", "iex") and profile["max_price_age_seconds"] > 0
 
+def test_profiles_accept_a_check_price_as_old_as_their_candles():
+    """Allow a check price at least as old as the plan's lag, so a thin ticker's trade newer than the candle counts"""
+    for profile in MARKET_DATA_PROFILES.values():
+        assert profile["max_price_age_seconds"] >= profile["lag_minutes"] * 60
+
 def test_unknown_market_data_plan():
     """Raise for a misspelled plan"""
     with pytest.raises(SettingsError, match="Received 'delyaed' instead of one of"):

@@ -378,7 +378,7 @@ Change a setting in `constants.py` and everything below adjusts by itself. No co
 
 ```python
 profile = {"feed": "sip", "lag_minutes": 15, "min_time_frame_minutes": 15, "price_feed": "iex",
-           "max_price_age_seconds": 120, "data_max_calls": 180}
+           "max_price_age_seconds": 900, "data_max_calls": 180}
 ```
 
 `price_feed` and `max_price_age_seconds` are the pre-order review's (`docs/guides/order_review.md` section 3a), `data_max_calls` the data API budget's (`docs/guides/watchlist.md` section 3g).

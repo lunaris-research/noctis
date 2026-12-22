@@ -97,7 +97,6 @@ MARKET_CLOSE_TIME = "16:00"
 TRADING_ACCOUNT_MAX_CALLS = {"paper": 200, "live": 200}
 TRADING_CALL_SHARES = {"bot": 0.7, "fill_stream": 0.2}
 DATA_CALL_SHARES = {"prod": 0.7, "dev": 0.3, "test": 0.3}
-PRICE_AGE_AT_LAG = ["dev"]
 ALPACA_PAGE_ROWS = 10_000
 WINDOW_SECONDS = 60
 RATE_LIMIT_ALERT_THRESHOLD = 20
@@ -138,7 +137,7 @@ MIN_MASK_CHARS = 6
 MARKET_DATA_PLAN = "delayed"
 MARKET_DATA_PROFILES = {
     "delayed": {"feed": "sip", "lag_minutes": 15, "min_time_frame_minutes": 15, "price_feed": "iex",
-                "max_price_age_seconds": 120, "data_max_calls": 180},
+                "max_price_age_seconds": 900, "data_max_calls": 180},
     "live": {"feed": "sip", "lag_minutes": 0,  "min_time_frame_minutes": 1, "price_feed": "sip",
              "max_price_age_seconds": 60, "data_max_calls": 9000},
 }

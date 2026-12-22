@@ -29,7 +29,7 @@ FALLBACKS = {"BUY_ORDER": BUY_ORDERS[0], "STRATEGY_PRIORITY": (), "MARKET_DATA_P
              "LABEL_COST_PER_SHARE": 0.01, "LABEL_RETRY_DAYS": 3,
              "TRADING_ACCOUNT_MAX_CALLS": {"paper": 200, "live": 200},
              "TRADING_CALL_SHARES": {"bot": 0.7, "fill_stream": 0.2},
-             "DATA_CALL_SHARES": {"prod": 0.7, "dev": 0.3, "test": 0.3}, "PRICE_AGE_AT_LAG": []}
+             "DATA_CALL_SHARES": {"prod": 0.7, "dev": 0.3, "test": 0.3}}
 DATA_MAX_CALLS_FALLBACK = 180
 DATA_MAX_CALLS_MIN = math.ceil(1 / min(FALLBACKS["DATA_CALL_SHARES"].values()))
 SHARE_DIGITS = 9
@@ -228,11 +228,6 @@ def _data_shares_fit(shares, limit: int) -> bool:
             and all(math.fsum((shares["prod"], share)) <= 1 for name, share in shares.items() if name != "prod")
             and all(share_of(share, limit) >= 1 for share in shares.values()))
 
-def _is_lag_environments(environments) -> bool:
-    """Return True for a list of known environments other than prod"""
-    return (isinstance(environments, list)
-            and all(environment in ENVIRONMENT_FILES and environment != "prod" for environment in environments))
-
 def check_app_settings(raw: dict, *, environment: str, profiles: dict = MARKET_DATA_PROFILES,
                        entry_models: dict = ENTRY_MODELS) -> tuple:
     """Check the app-wide settings and return the ones to run with, plus every problem found
@@ -242,8 +237,7 @@ def check_app_settings(raw: dict, *, environment: str, profiles: dict = MARKET_D
 
     Parameters:
         raw (dict): {setting name: value}, from configured()
-        environment (str): dev, test or prod; its DATA_CALL_SHARES share of the plan's limit is the data_max_calls,
-            and when PRICE_AGE_AT_LAG lists it, the profile's max_price_age_seconds grows to the plan's lag
+        environment (str): dev, test or prod; its DATA_CALL_SHARES share of the plan's limit is the data_max_calls
         profiles (dict): MARKET_DATA_PROFILES
         entry_models (dict): ENTRY_MODELS; the named entry model is built here, once
 
@@ -310,17 +304,12 @@ def check_app_settings(raw: dict, *, environment: str, profiles: dict = MARKET_D
     data_shares = check.pick("DATA_CALL_SHARES", lambda value: _data_shares_fit(value, data_max_calls),
                              f"a number above 0 for each of {list(ENVIRONMENT_FILES)}, prod's with any other at most "
                              f"1, each worth 1 call a minute or more")
-    at_lag = check.pick("PRICE_AGE_AT_LAG", _is_lag_environments,
-                        f"a list of environments from {[name for name in ENVIRONMENT_FILES if name != 'prod']}")
-    profile = dict(profiles[plan])
-    if environment in at_lag:
-        profile["max_price_age_seconds"] = max(profile["max_price_age_seconds"], profile["lag_minutes"] * 60)
     account_limits = check.account_limits()
     shares = check.pick("TRADING_CALL_SHARES", lambda value: _shares_fit(value, account_limits),
                         f"a number above 0 for each of {list(PROCESSES)}, together at most 1, each worth 1 call a "
                         f"minute or more on every account")
     settings = AppSettings(buy_order=buy_order, strategy_priority=priority, market_data_plan=plan,
-                           profile=profile, cycle_seconds=cycle_seconds,
+                           profile=profiles[plan], cycle_seconds=cycle_seconds,
                            premarket_job_time=_parse_time(premarket), failed_report_time=_parse_time(report),
                            overrun_alert_count=overruns, calendar_margin_days=margin, entry_model=entry_model,
                            health_rollup_time=_parse_time(rollup), health_raw_days=raw_days,
