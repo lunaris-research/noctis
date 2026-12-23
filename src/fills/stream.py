@@ -202,7 +202,7 @@ class FillStream:
             self._close_catch_up(conn)
 
     def run(self, *, upkeep, stop, catch_up_seconds: int = CATCH_UP_SECONDS, now=_aware_now,
-            sleep=time.sleep) -> str:
+            clock=time.monotonic, sleep=time.sleep) -> str:
         """Start listening, then catch up every catch_up_seconds until asked to stop or the stream thread stops
 
         The stream starts first and the catch-up right after, so nothing slips between them. After each catch-up the
@@ -212,8 +212,9 @@ class FillStream:
         Parameters:
             upkeep (callable): upkeep(now) after each catch-up
             stop (StopFlag): Checked every SHUTDOWN_POLL_SECONDS
-            catch_up_seconds (int): Seconds between catch-ups
-            now (callable): The clock, timezone-aware
+            catch_up_seconds (int): Seconds from one catch-up's start to the next; a longer catch-up starts the next at once
+            now (callable): The time now, timezone-aware, passed to the upkeep
+            clock (callable): Seconds that only go forward, timing the minute; a wall clock set back can't stretch it
             sleep (callable): How to wait
 
         Returns:
@@ -226,11 +227,13 @@ class FillStream:
         listener.start()
         trades_log.info("Fill stream started")
         while listener.is_alive() and not stop.requested:
+            started = clock()
             self.catch_up_once()
             self._upkeep(upkeep, now)
+            wait = catch_up_seconds - (clock() - started)
             waited = 0
-            while waited < catch_up_seconds and not stop.requested:
-                pause = min(SHUTDOWN_POLL_SECONDS, catch_up_seconds - waited)
+            while waited < wait and not stop.requested:
+                pause = min(SHUTDOWN_POLL_SECONDS, wait - waited)
                 sleep(pause)
                 waited += pause
         if stop.requested:
