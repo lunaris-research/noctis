@@ -26,7 +26,8 @@ DEV = Environment(name="dev", trading_mode="paper", settings_file=".env.dev")
 PROD_LIVE = Environment(name="prod", trading_mode="live", settings_file=".env")
 SETTINGS = AppSettings(buy_order="strategy_priority", strategy_priority=(), market_data_plan="delayed", profile={},
                        cycle_seconds=60, premarket_job_time=None, failed_report_time=None, overrun_alert_count=3,
-                       calendar_margin_days=10, screener_max_seconds=25, data_max_calls=150)
+                       calendar_margin_days=10, screener_max_seconds=25, screener_float_workers=3,
+                       data_max_calls=150)
 
 class Boot:
     """Stands in for app.boot: keeps what it got and returns a Booted for env, or None (a stop during the wait)"""
@@ -91,16 +92,16 @@ def test_bot_builds_paper_clients_with_the_booted_keys():
                                                   "max_calls": 140})]
     assert fakes["build_data"].calls == [((), {"api_key": "fake-key", "secret_key": "fake-secret", "max_calls": 150})]
 
-def test_bot_screens_with_the_default_filters_and_the_time_limit(monkeypatch):
-    """Screen with DEFAULT_FILTERS and SCREENER_MAX_SECONDS from the checked settings"""
+def test_bot_screens_with_the_default_filters_time_limit_and_float_workers(monkeypatch):
+    """Screen with DEFAULT_FILTERS, SCREENER_MAX_SECONDS and SCREENER_FLOAT_WORKERS from the checked settings"""
     calls = []
-    monkeypatch.setattr(main, "screen", lambda filters, max_seconds: calls.append((filters, max_seconds)))
+    monkeypatch.setattr(main, "screen", lambda filters, max_seconds, float_workers: calls.append((filters, max_seconds, float_workers)))
     fakes = run_main(Boot())
     (services, _), _ = fakes["run"].calls[0]
 
     services.screen()
 
-    assert calls == [(DEFAULT_FILTERS, 25)]
+    assert calls == [(DEFAULT_FILTERS, 25, 3)]
 
 def test_bot_boots_with_its_installed_stop_flag_and_strategy_problems():
     """Hand boot the argv, the stop flag the handlers were installed on, and the strategy problems"""

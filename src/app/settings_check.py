@@ -25,7 +25,7 @@ FALLBACKS = {"BUY_ORDER": BUY_ORDERS[0], "STRATEGY_PRIORITY": (), "MARKET_DATA_P
              "HEALTH_QUERY_SECONDS": 10, "WATCHDOG_START": "09:00", "WATCHDOG_END": "16:30",
              "WATCHDOG_STALE_MINUTES": 5, "ORDERS_PROBE_SECONDS": 5, "DIGEST_MINUTES": 60,
              "SUMMARY_LATEST_TIME": "18:00", "SCREEN_RUN_MINUTES": (0, 15), "SCREEN_RETRY_MINUTES": 15,
-             "SCREENER_MAX_SECONDS": 30, "SCREENER_VERSION": "1.1.0", "LABEL_TIME_FRAME": "1Min",
+             "SCREENER_MAX_SECONDS": 30, "SCREENER_FLOAT_WORKERS": 4, "SCREENER_VERSION": "1.1.0", "LABEL_TIME_FRAME": "1Min",
              "LABEL_COST_PER_SHARE": 0.01, "LABEL_RETRY_DAYS": 3,
              "TRADING_ACCOUNT_MAX_CALLS": {"paper": 200, "live": 200},
              "TRADING_CALL_SHARES": {"bot": 0.7, "fill_stream": 0.2},
@@ -39,6 +39,7 @@ LABEL_COST_MAX = 1.0
 LABEL_RETRY_DAYS_MAX = 365
 TRADING_ACCOUNT_MAX_CALLS_MIN = math.ceil(1 / min(FALLBACKS["TRADING_CALL_SHARES"].values()))
 TRADING_ACCOUNT_MAX_CALLS_MAX = 10_000
+SCREENER_FLOAT_WORKERS_MAX = 16
 TIME_FORMAT = "%H:%M"
 
 @dataclass(frozen=True)
@@ -65,6 +66,7 @@ class AppSettings:
     screen_run_minutes: tuple = (0, 15)
     screen_retry_minutes: int = 15
     screener_max_seconds: int = 30
+    screener_float_workers: int = 4
     screener_version: str = "1.0.0"
     data_max_calls: int = DATA_MAX_CALLS_FALLBACK
     label_time_frame: str = "1Min"
@@ -287,6 +289,9 @@ def check_app_settings(raw: dict, *, environment: str, profiles: dict = MARKET_D
     max_seconds = check.pick("SCREENER_MAX_SECONDS", lambda value: _is_int(value) and 1 <= value < cycle_seconds,
                              f"a whole number from 1 to under CYCLE_SECONDS ({cycle_seconds})",
                              fallback=min(FALLBACKS["SCREENER_MAX_SECONDS"], max(1, cycle_seconds // 2)))
+    float_workers = check.pick("SCREENER_FLOAT_WORKERS",
+                               lambda value: _is_int(value) and 1 <= value <= SCREENER_FLOAT_WORKERS_MAX,
+                               f"a whole number from 1 to {SCREENER_FLOAT_WORKERS_MAX}")
     version = check.pick("SCREENER_VERSION", _is_version, "a three-part version like '1.0.0'")
     label_time_frame = check.pick("LABEL_TIME_FRAME",
                                   lambda value: isinstance(value, str) and value in TIME_FRAMES
@@ -317,7 +322,8 @@ def check_app_settings(raw: dict, *, environment: str, profiles: dict = MARKET_D
                            health_query_seconds=query_seconds, orders_probe_seconds=probe_seconds,
                            digest_minutes=digest_minutes, summary_latest_time=_parse_time(latest),
                            screen_run_minutes=tuple(runs), screen_retry_minutes=retry, screener_max_seconds=max_seconds,
-                           screener_version=version, data_max_calls=share_of(data_shares[environment], data_max_calls),
+                           screener_float_workers=float_workers, screener_version=version,
+                           data_max_calls=share_of(data_shares[environment], data_max_calls),
                            label_time_frame=label_time_frame, label_cost_per_share=label_cost,
                            label_retry_days=label_retry_days, trading_account_max_calls=account_limits,
                            trading_call_shares=dict(shares), environment=environment)

@@ -12,13 +12,13 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src"))
 
 from app import load_environment
-from config.constants import DEFAULT_FILTERS, SCREENER_MAX_SECONDS
+from config.constants import DEFAULT_FILTERS, SCREENER_FLOAT_WORKERS, SCREENER_MAX_SECONDS
 from watchlist import screen
 
 
 def run_screener_check():
     print(f"Running screener with filters: {DEFAULT_FILTERS}")
-    screened = screen(DEFAULT_FILTERS, SCREENER_MAX_SECONDS)
+    screened = screen(DEFAULT_FILTERS, SCREENER_MAX_SECONDS, SCREENER_FLOAT_WORKERS)
     print(f"Found {len(screened.hits)} tickers: {list(screened.hits)}; skipped: {screened.skipped or 'none'}")
     return 0 if screened.hits else 1
 

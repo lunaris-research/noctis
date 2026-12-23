@@ -22,7 +22,7 @@ GOOD = {"BUY_ORDER": "strategy_priority", "STRATEGY_PRIORITY": ["momentum", "ict
         "HEALTH_RAW_DAYS": 7, "DB_FULL_ALERT_PCT": 90, "DB_FULL_CLEAR_PCT": 85, "HEALTH_QUERY_SECONDS": 20,
         "ORDERS_PROBE_SECONDS": 3, "DIGEST_MINUTES": 30, "SUMMARY_LATEST_TIME": "18:30",
         "SCREEN_RUN_MINUTES": [0, 20], "SCREEN_RETRY_MINUTES": 10, "SCREENER_MAX_SECONDS": 20,
-        "SCREENER_VERSION": "1.2.0", "LABEL_TIME_FRAME": "5Min", "LABEL_COST_PER_SHARE": 0.02, "LABEL_RETRY_DAYS": 5,
+        "SCREENER_FLOAT_WORKERS": 3, "SCREENER_VERSION": "1.2.0", "LABEL_TIME_FRAME": "5Min", "LABEL_COST_PER_SHARE": 0.02, "LABEL_RETRY_DAYS": 5,
         "TRADING_ACCOUNT_MAX_CALLS": {"paper": 200, "live": 1000}, "TRADING_CALL_SHARES": {"bot": 0.6, "fill_stream": 0.3},
         "DATA_CALL_SHARES": {"prod": 0.5, "dev": 0.4, "test": 0.5}}
 DEFAULT_SHARES = {"bot": 0.7, "fill_stream": 0.2}
@@ -377,12 +377,21 @@ def test_configured_watchdog_settings_pass_the_check():
     assert problems == []
 
 def test_screener_settings_are_kept_when_good():
-    """Keep the screener's runs, retry wait, time limit and version as set"""
+    """Keep the screener's runs, retry wait, time limit, float workers and version as set"""
 
     settings, _ = check_app_settings(GOOD, environment="prod")
 
     assert (settings.screen_run_minutes, settings.screen_retry_minutes, settings.screener_max_seconds,
-            settings.screener_version) == ((0, 20), 10, 20, "1.2.0")
+            settings.screener_float_workers, settings.screener_version) == ((0, 20), 10, 20, 3, "1.2.0")
+
+@pytest.mark.parametrize("value", [0, 17, -1, True, "4", 2.5, None])
+def test_bad_screener_float_workers_fall_back_to_4(value):
+    """Fall back to 4 for float workers that aren't a whole number from 1 to 16"""
+
+    settings, problems = check_app_settings(with_value("SCREENER_FLOAT_WORKERS", value), environment="prod")
+
+    assert (settings.screener_float_workers, len(problems)) == (4, 1)
+    assert problems[0] == f"SCREENER_FLOAT_WORKERS {value!r} isn't a whole number from 1 to 16; using 4"
 
 @pytest.mark.parametrize("runs", [[], [0, 0], [-1, 15], "0,15", [0, 1.5], [True], None, [0, 1440]])
 def test_bad_screen_run_minutes_fall_back(runs):
