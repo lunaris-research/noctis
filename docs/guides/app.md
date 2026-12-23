@@ -145,6 +145,7 @@ Every job runs in `run_job`: a job that raises is logged with its traceback, sen
 | digests | every tick with a calendar once the strategies loaded: the trades and shadowing digest of each window that's due (`monitoring.send_digests`, `docs/guides/monitoring.md` section 3i) | nothing sent; tried again next tick (a digest already saved isn't sent twice) |
 | summaries | after the close: the trades summary once today's audit ran, the shadow summary once today's labeler ran, either late at `SUMMARY_LATEST_TIME` (`monitoring.send_summaries`, `docs/guides/monitoring.md` section 3j) | tried again next tick |
 | modes | every tick: a `mode_changed` row and a routine message per strategy mode change (`monitoring.record_modes`, `docs/guides/monitoring.md` section 3k) | tried again |
+| budget_fit | every tick: when the live budgets differ from the last check (or at a start), asks Alpaca for the account and warns critical when they don't fit it (again after each change, with the new scale), once when they fit again (`risk.budget_fit`, `docs/guides/risk.md` section 3c) | tried again; health alert |
 | failed report | once a day at `NOTIFY_FAILED_REPORT_TIME` | tried again |
 | resend | every tick the cycle didn't run (the cycle resends failed Discord messages itself) | tried again |
 | nightly archive | once a day from `HEALTH_ROLLUP_TIME` (02:00): roll finished hours into `health_status_hourly`, delete archived raw rows older than `HEALTH_RAW_DAYS` (`docs/guides/monitoring.md` section 3e) | tried again |

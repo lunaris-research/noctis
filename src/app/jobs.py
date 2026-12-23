@@ -7,6 +7,7 @@ The jobs of one tick, each retried until it works and alerted once when it break
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 import json
+import math
 
 #Local Imports
 from app.clock import NEW_YORK, calendar_range, daily_due, ny_date
@@ -26,8 +27,9 @@ from logger import db_log, health_log, routine_log
 from monitoring import (DIGEST_KINDS, SUMMARY_KINDS, asset_of, beat, digest_window, digests_sent, record_modes, rollup,
                         saved_modes, send_digests, send_summaries, summaries_sent, summary_due)
 from storage.connections import to_db_time
-from risk import limits_in_effect
+from risk import budget_fit, limits_in_effect
 from storage.events import ENTRY_MODEL_LOADED, FILL_CATCH_UP, RISK_LIMITS, insert_bot_event
+from storage.risk import get_strategy_rows
 from strategies import load_strategies, save_loaded, skip_alert
 from watchlist import Watchlist, build_watchlist, due_run, restore_watchlist, sync_tradable
 
@@ -547,6 +549,30 @@ def _modes(state: BotState, services: Services, now: datetime) -> bool:
         raise
     return state.modes != before
 
+def _budget_fit(state: BotState, services: Services, now: datetime) -> bool:
+    """Warn critical when a budget or mode change (or a start) leaves the live budgets over the account; once when they fit"""
+    def read(conn):
+        conn.timeout = state.settings.health_query_seconds
+        return get_strategy_rows(conn)
+
+    rows = with_connection(services, read)
+    live = {row["strategy_id"]: row["budget"] for row in rows if row["mode"] == "live"}
+    if live == state.live_budgets:
+        return False
+    fit = budget_fit(rows, float(services.broker.get_account().equity), services.trading_mode)
+    over = fit.scale < 1.0
+    if over:
+        services.notify("critical", f"Live budgets now add up to ${fit.live:,.2f}, more than the ${fit.allowed:,.2f} "
+                                    f"the account allows; risk will scale every live budget to "
+                                    f"{math.floor(fit.scale * 100)}% until they fit. Lower a budget to stop it.")
+    elif state.budgets_over and not live:
+        services.notify("critical", "Live budgets: none live now; no scale-down.")
+    elif state.budgets_over:
+        services.notify("critical", f"Live budgets (${fit.live:,.2f}) fit the account (${fit.allowed:,.2f}) again; "
+                                    "no scale-down.")
+    state.live_budgets, state.budgets_over = live, over
+    return True
+
 def _audit_reminders(state: BotState, services: Services, now: datetime) -> bool:
     """Remind about open audit failures while the market is open (audit_reminders decides when one is due)"""
     if not is_market_open(state.calendar, now):
@@ -643,6 +669,9 @@ SUMMARIES = Job("summaries", _summaries, "Couldn't send the daily summaries",
                 channel="health")
 MODES = Job("modes", _modes, "Couldn't check the strategy modes", "Tried again each tick.",
             "Strategy mode changes are recorded again.", channel="health")
+BUDGET_FIT = Job("budget_fit", _budget_fit, "Couldn't check whether the live budgets fit the account",
+                 "Tried again each tick.", "The live budgets are checked against the account again.",
+                 channel="health")
 AUDIT_REMINDERS = Job("audit_reminders", _audit_reminders, "Couldn't check the audit reminders", "Tried again each tick.",
                       "Audit reminders are checked again.")
 RESEND = Job("resend", _resend, "Couldn't resend the failed Discord messages", "Tried again each tick.",
@@ -700,6 +729,7 @@ def tick(state: BotState, services: Services, now: datetime):
         for job in (WATCHLIST, OPEN_STATUS, CLOSE_STATUS, AUDIT, LABELS, AUDIT_REMINDERS, DIGESTS, SUMMARIES):
             run_job(state, services, job, now)
     run_job(state, services, MODES, now)
+    run_job(state, services, BUDGET_FIT, now)
     run_job(state, services, FAILED_REPORT, now)
     if not cycled:
         run_job(state, services, RESEND, now)

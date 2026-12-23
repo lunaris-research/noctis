@@ -95,6 +95,7 @@ One row per alert the redesigned bot sends. "Recovery" says whether a matching "
 | A sell skipped: the market is closed | `order_review.alert_closed_sell` | critical | no (one per sell) |
 | Share mismatch with Alpaca / resolved / can't check | `audit.reconcile` | critical | yes |
 | Kill switch on, scale-down started, drawdown limit | `risk` events | critical | scale-down stopped (health) |
+| Live budgets don't fit the account after a budget or mode change, or at a start | `app` budget_fit job | critical | yes (critical) |
 | Daily halt, budget full / room again | `risk` events | health | yes |
 | A save failing blocks buys | `app` heartbeat job | critical | yes |
 | An order that can't be settled, a buy with no stop or target at Alpaca (one alert each, one when it's over); a leg booked as a manual sell | `execution.settle_stuck_orders` | critical | yes |
