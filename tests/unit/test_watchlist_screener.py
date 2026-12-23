@@ -5,6 +5,7 @@ Unit tests for watchlist.screen and relative volume
 
 #Standard Library
 from datetime import date, datetime, timedelta
+import logging
 import threading
 import time
 
@@ -112,7 +113,7 @@ def test_each_candidate_keeps_its_values_and_the_filter_that_removed_it():
         Candidate("CHEAP", 1, 5, None, None, "price"),
         Candidate("SLOW", 5.0, 5, None, None, "change"),
         Candidate("QUIET", 5.0, 20.0, 2.0, None, "relative_volume"),
-        Candidate("NEW", 5.0, 20.0, None, None, "relative_volume"),
+        Candidate("NEW", 5.0, 20.0, None, None, "no_ratio"),
         Candidate("HUGE", 5.0, 20.0, 10.0, 50_000_000, "float"),
         Candidate("NOFLOAT", 5.0, 20.0, 10.0, None, "float"),
         Candidate("DOWN", 5.0, 20.0, None, None, "lookup_failed"),
@@ -258,13 +259,46 @@ def test_filters_at_their_edges(entry, volume, shares, kept):
 
     assert (run(lookups).hits == ("AAA",)) is kept
 
-def test_missing_history_or_float_is_filtered_not_failed():
-    """Leave out a candidate with too little history or no float, without counting it as a failure"""
-    lookups = Lookups([gainer("NEW"), gainer("NOFLOAT")], volumes={"NEW": None}, floats={"NOFLOAT": None})
+def test_no_ratio_is_counted_apart_from_failures():
+    """Count a candidate whose relative volume can't be worked out as no_ratio, checked but not failed"""
+    lookups = Lookups([gainer("NEW"), gainer("HIT"), gainer("QUIET")], volumes={"NEW": None, "QUIET": 2.0})
+
+    screened = run(lookups)
+
+    assert (screened.hits, screened.skipped, screened.failed, screened.checked) == (("HIT",), {"no_ratio": 1}, 0, 3)
+
+def test_no_ratio_names_the_ticker_in_the_log(caplog):
+    """Log each candidate with no relative volume by name, so a stale-data day can be traced"""
+    with caplog.at_level(logging.INFO, logger="health"):
+        run(Lookups([gainer("NEW"), gainer("HIT")], volumes={"NEW": None}))
+
+    assert any("NEW" in record.getMessage() and "no relative volume" in record.getMessage()
+               for record in caplog.records)
+
+def test_missing_float_is_filtered_not_failed():
+    """Leave out a candidate yfinance has no float for, without counting it as a failure"""
+    lookups = Lookups([gainer("NOFLOAT")], floats={"NOFLOAT": None})
 
     screened = run(lookups)
 
     assert (screened.hits, screened.skipped) == ((), {})
+
+def test_failures_among_the_comparable_candidates_raise_even_with_no_ratio():
+    """Raise ScreenerUnavailable when every candidate that had a ratio to compare failed, whatever no_ratio adds"""
+    lookups = Lookups([gainer("NEW1"), gainer("NEW2"), gainer("AAA"), gainer("BBB")],
+                      volumes={"NEW1": None, "NEW2": None, "AAA": ConnectionError("down"),
+                               "BBB": ConnectionError("down")})
+
+    with pytest.raises(ScreenerUnavailable, match="yfinance"):
+        run(lookups)
+
+def test_open_run_with_no_ratio_for_anyone_is_a_quiet_screen_not_an_outage():
+    """Return a screen with no hits, not ScreenerUnavailable, when no candidate has a ratio yet (the 09:30 run)"""
+    lookups = Lookups([gainer("AAA"), gainer("BBB"), gainer("CCC")], volumes=dict.fromkeys(("AAA", "BBB", "CCC")))
+
+    screened = run(lookups)
+
+    assert (screened.hits, screened.skipped, lookups.floats_asked) == ((), {"no_ratio": 3}, [])
 
 def test_screen_stops_at_its_time_limit():
     """Start no float lookup once max_seconds have passed; the candidates left are skipped and counted"""

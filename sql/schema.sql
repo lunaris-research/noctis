@@ -371,7 +371,8 @@ CREATE TABLE watchlist_history
     CONSTRAINT ck_watchlist_history_source CHECK ([source] IN ('screener', 'popular', 'rejected')),
     CONSTRAINT ck_watchlist_history_rejected_by CHECK (
         ([source] = 'rejected' AND rejected_by IS NOT NULL
-            AND rejected_by IN ('price', 'change', 'relative_volume', 'float', 'lookup_failed', 'out_of_time'))
+            AND rejected_by IN ('price', 'change', 'relative_volume', 'float', 'lookup_failed', 'out_of_time',
+                                'no_ratio'))
         OR ([source] <> 'rejected' AND rejected_by IS NULL)),
     CONSTRAINT uq_watchlist_history_date_ticker_source_run UNIQUE ([date], ticker_id, [source], run_minute)
 );

@@ -113,7 +113,7 @@ One row per alert the redesigned bot sends. "Recovery" says whether a matching "
 | The watchlist (a failed screen or save), loaded (the day's strategy versions, entry model and risk limits), labeler, digests, summaries or mode check job failed | `app.run_job` (`Job.channel`) | health | yes |
 | The data API budget caps the watchlist (the estimate counts the list plus `MAX_OPEN_POSITIONS` held tickers) | `app` data_budget job | critical | no (once per start, again at each start while it holds) |
 | The data API budget couldn't be worked out | `app.run_job` (`data_budget`) | health | yes |
-| A saved screener run had most of its candidates fail or some run out of time ("Screener run N: ...") | `app` watchlist job (`BotState.watch`) | health | yes ("Screener runs are clean again") |
+| A saved screener run had most of its candidates fail (or, after the first run, have no relative volume) or some run out of time ("Screener run N: ...") | `app` watchlist job (`BotState.watch`) | health | yes ("Screener runs are clean again") |
 | Startup found problems (settings, routing) | `app.startup` | critical | no (once per start) |
 | A strategy skipped at startup | `app` strategies job | health; critical if it holds open positions or has a buy still working | no (once per start) |
 | A runnable strategy has no `strategies` row, so its `strategy_loaded` isn't saved | `app` loaded job | health | no (once per trading day) |

@@ -431,11 +431,11 @@ def test_screener_time_limit_falls_back_to_30_with_minute_cycles():
 @pytest.mark.parametrize("version", ["1.0", "1.0.0.0", "v1.0.0", 1, None, "a.b.c", "1234567890.1234567890.1",
                                      "١.0.0"])
 def test_screener_version_that_isnt_three_parts_falls_back(version):
-    """Fall back to the current rules' "1.1.0" for a SCREENER_VERSION that isn't major.minor.patch"""
+    """Fall back to the current rules' "2.0.0" for a SCREENER_VERSION that isn't major.minor.patch"""
 
     settings, problems = check_app_settings(with_value("SCREENER_VERSION", version), environment="prod")
 
-    assert (settings.screener_version, len(problems)) == ("1.1.0", 1)
+    assert (settings.screener_version, len(problems)) == ("2.0.0", 1)
 
 def test_data_max_calls_is_the_environments_share_of_the_chosen_plan():
     """Take the data API's call limit from the chosen plan's profile, times the environment's share"""

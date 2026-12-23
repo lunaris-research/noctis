@@ -547,6 +547,40 @@ def test_run_that_checked_nothing_doesnt_clear_the_screen_alert(bot_conn):
 
     assert [message.split(":")[0] for message in warnings(notes)] == ["Screener run 0"]
 
+def test_open_run_with_only_no_ratio_says_nothing(bot_conn):
+    """Send no screen alert for the day's first run when no candidate had a relative volume yet (no pre-market volume)"""
+    notes = Notes()
+    run = services(bot_conn, **watchlist_job(notes=notes, screen=lambda: Screened((), {"no_ratio": 3}, 3)))
+
+    tick(bot_state(), run, at("09:30"))
+
+    assert warnings(notes) == []
+
+def test_open_run_with_only_no_ratio_doesnt_clear_a_screen_alert(bot_conn):
+    """Keep yesterday's screen alert open through a first run with no ratios: it didn't show yfinance works again"""
+    answers = iter([Screened(("MSFT",), {"yfinance": 3}, 4), Screened((), {"no_ratio": 3}, 3)])
+    notes = Notes()
+    run = services(bot_conn, **watchlist_job(notes=notes, calendar=CalendarSource(calendar=THANKSGIVING_WEEK),
+                                             screen=lambda: next(answers)))
+    state = bot_state(SCREEN_RUN_MINUTES=(0,))
+
+    for text in ("2026-11-25 09:30", "2026-11-27 09:30"):
+        tick(state, run, ny(text).to_pydatetime())
+
+    assert [message.split(":")[0] for message in warnings(notes)] == ["Screener run 0"]
+
+def test_later_run_with_mostly_no_ratio_alerts_health_once(bot_conn):
+    """Alert health once when a run after the first has no ratio for most candidates: yfinance's bars are stale"""
+    answers = iter([Screened((), {"no_ratio": 3}, 3), Screened((), {"no_ratio": 3}, 3)])
+    notes = Notes()
+    run, state = services(bot_conn, **watchlist_job(notes=notes, screen=lambda: next(answers))), bot_state()
+
+    for minute in ("09:30", "09:45", "09:46"):
+        tick(state, run, at(minute))
+
+    assert [message.split(":")[0] for message in warnings(notes)] == ["Screener run 15"]
+    assert "3 had no relative volume" in warnings(notes)[0]
+
 def test_next_days_restore_doesnt_clear_a_screen_failure(bot_conn):
     """Send no recovery when only the next day's restore worked: the screener hasn't worked since it failed"""
     notes = Notes()
@@ -576,7 +610,7 @@ def test_screen_without_the_tradable_list_says_so(bot_conn):
     tick(bot_state(), run, at("09:30"))
 
     assert events(bot_conn, "watchlist_screened") == [
-        "2026-11-25 run 0: 1 hits, skipped tradable filter, screener 1.1.0"]
+        "2026-11-25 run 0: 1 hits, skipped tradable filter, screener 2.0.0"]
 
 def test_failed_restore_is_tried_again_before_any_screen(bot_conn):
     """Restore on the next tick when the database was down, so the open's saved run isn't screened again"""
@@ -667,7 +701,7 @@ def test_skipped_candidates_are_shown_and_recorded(bot_conn):
     tick(bot_state(), run, at("09:30"))
 
     assert any("skipped yfinance 2" in message for message in routines(notes))
-    assert events(bot_conn, "watchlist_screened") == ["2026-11-25 run 0: 1 hits, skipped yfinance 2, screener 1.1.0"]
+    assert events(bot_conn, "watchlist_screened") == ["2026-11-25 run 0: 1 hits, skipped yfinance 2, screener 2.0.0"]
 
 def test_a_run_saves_the_screens_candidates(bot_conn):
     """Save the screen's hit values and rejected candidates with the run"""
@@ -680,6 +714,20 @@ def test_a_run_saves_the_screens_candidates(bot_conn):
                             "ON t.ticker_id = wh.ticker_id WHERE wh.[source] IN ('screener', 'rejected') "
                             "ORDER BY wh.watchlist_history_id").fetchall()
     assert [tuple(row) for row in rows] == [("MSFT", 5_000_000, None), ("CHEAP", None, "price")]
+
+def test_no_ratio_is_shown_and_saved_as_its_own_rejection(bot_conn):
+    """Name no_ratio in the message and the run's row, and save the candidate as a no_ratio rejection with no ratio"""
+    notes = Notes()
+    candidates = (Candidate("NEW", 5.0, 20.0, rejected_by="no_ratio"),)
+    run = services(bot_conn, **watchlist_job(notes=notes, screen=lambda: Screened((), {"no_ratio": 1}, 1, candidates)))
+
+    tick(bot_state(), run, at("09:30"))
+
+    rows = bot_conn.execute("SELECT t.ticker, wh.relative_volume, wh.rejected_by FROM watchlist_history wh JOIN tickers "
+                            "t ON t.ticker_id = wh.ticker_id WHERE wh.[source] = 'rejected'").fetchall()
+    assert [tuple(row) for row in rows] == [("NEW", None, "no_ratio")]
+    assert any("skipped no_ratio 1" in message for message in routines(notes))
+    assert events(bot_conn, "watchlist_screened") == ["2026-11-25 run 0: 0 hits, skipped no_ratio 1, screener 2.0.0"]
 
 def test_yesterdays_watchlist_is_not_used_today(bot_conn):
     """Give the cycle no watchlist from an earlier day while today's can't be built"""
