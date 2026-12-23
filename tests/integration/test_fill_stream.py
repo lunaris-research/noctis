@@ -4,7 +4,7 @@ Integration tests for fills.stream.FillStream: one message in, rows and alerts o
 """
 
 #Standard Library
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 import threading
 
@@ -426,10 +426,92 @@ def test_run_calls_the_upkeep_after_each_catch_up(bot_conn, sent):
 
     with pytest.raises(SystemExit):
         stream.run(upkeep=lambda moment: order.append(("upkeep", moment)), stop=StopAsked(), catch_up_seconds=60,
-                   now=lambda: now, sleep=sleep)
+                   now=lambda: now, clock=lambda: 0.0, sleep=sleep)
 
     assert order == ["catch_up", ("upkeep", now), "catch_up", ("upkeep", now)]
     assert sum(sleeps) == 120
+
+class Clock:
+    """Stands in for the time now and a monotonic clock: both move only when told; set_back moves only the time now"""
+
+    def __init__(self):
+        self.moment = datetime(2026, 11, 25, 15, 0, tzinfo=timezone.utc)
+        self.elapsed = 0.0
+
+    def __call__(self):
+        return self.moment
+
+    def seconds(self):
+        return self.elapsed
+
+    def advance(self, seconds):
+        self.moment += timedelta(seconds=seconds)
+        self.elapsed += seconds
+
+    def set_back(self, seconds):
+        self.moment -= timedelta(seconds=seconds)
+
+def test_catch_ups_start_a_minute_apart_however_long_each_takes(bot_conn, sent):
+    """Count the catch-up and upkeep time inside the minute, so the heartbeat doesn't drift a beat an hour"""
+    stream = make_stream(KeepOpen(bot_conn), sent)
+    stream.stream = FakeTradeStream()
+    clock, starts = Clock(), []
+
+    def slow_catch_up():
+        starts.append(clock())
+        clock.advance(2)
+
+    stream.catch_up_once = slow_catch_up
+    sleep, _ = listener_stops_after(stream, 116)
+
+    def timed_sleep(pause):
+        clock.advance(pause)
+        sleep(pause)
+
+    with pytest.raises(SystemExit):
+        stream.run(upkeep=lambda now: clock.advance(0.5), stop=StopAsked(), catch_up_seconds=60, now=clock,
+                   clock=clock.seconds, sleep=timed_sleep)
+
+    assert [(start - starts[0]).total_seconds() for start in starts] == [0, 60, 120]
+
+def test_wall_clock_set_back_during_a_catch_up_doesnt_stretch_the_minute(bot_conn, sent):
+    """Wait out the minute on the monotonic clock, so a time sync setting the wall clock back an hour changes nothing"""
+    stream = make_stream(KeepOpen(bot_conn), sent)
+    stream.stream = FakeTradeStream()
+    clock = Clock()
+
+    def catch_up_during_a_time_sync():
+        clock.advance(2)
+        clock.set_back(3600)
+
+    stream.catch_up_once = catch_up_during_a_time_sync
+    sleep, sleeps = listener_stops_after(stream, 58)
+
+    with pytest.raises(SystemExit):
+        stream.run(upkeep=lambda now: None, stop=StopAsked(), catch_up_seconds=60, now=clock, clock=clock.seconds,
+                   sleep=sleep)
+
+    assert sum(sleeps) == 58
+
+def test_catch_up_longer_than_the_minute_starts_the_next_at_once(bot_conn, sent):
+    """Start the next catch-up without a pause when one catch-up took longer than the whole minute"""
+    stream = make_stream(KeepOpen(bot_conn), sent)
+    stream.stream = FakeTradeStream()
+    clock, stop, sleeps, runs = Clock(), StopAsked(), [], []
+
+    def very_slow_catch_up():
+        runs.append(clock())
+        clock.advance(70)
+        if len(runs) == 2:
+            stop.requested, stop.reason = True, "SIGINT"
+
+    stream.catch_up_once = very_slow_catch_up
+
+    reason = stream.run(upkeep=lambda now: None, stop=stop, catch_up_seconds=60, now=clock, clock=clock.seconds,
+                        sleep=sleeps.append)
+    stream.stream.stop.set()
+
+    assert (reason, len(runs), sleeps) == ("SIGINT", 2, [])
 
 def broken_upkeep(now):
     """Stands in for an upkeep with a bug: raises every time"""
@@ -444,7 +526,9 @@ def test_upkeep_that_raises_never_stops_the_catch_up(bot_conn, sent):
     sleep, _ = listener_stops_after(stream, 180)
 
     with pytest.raises(SystemExit):
-        stream.run(upkeep=broken_upkeep, stop=StopAsked(), catch_up_seconds=60, sleep=sleep)
+        clock = Clock()
+        stream.run(upkeep=broken_upkeep, stop=StopAsked(), catch_up_seconds=60, now=clock, clock=clock.seconds,
+                   sleep=sleep)
 
     assert len(catch_ups) == 3
     assert [text for kind, text in sent if "upkeep" in text] == [
@@ -456,9 +540,11 @@ def test_listener_that_stops_saves_a_crash_row(bot_conn, sent):
     stream.stream = FakeTradeStream()
     stream.catch_up_once = lambda: None
     sleep, _ = listener_stops_after(stream, 60)
+    clock = Clock()
 
     with pytest.raises(SystemExit):
-        stream.run(upkeep=lambda now: None, stop=StopAsked(), catch_up_seconds=60, sleep=sleep)
+        stream.run(upkeep=lambda now: None, stop=StopAsked(), catch_up_seconds=60, now=clock, clock=clock.seconds,
+                   sleep=sleep)
 
     assert lifecycle(bot_conn, "bot_crashed") == [("fill_stream", None, "the trade-updates listener stopped")]
 
@@ -479,7 +565,9 @@ def test_stop_request_ends_the_run_within_a_second_with_its_reason(bot_conn, sen
         sleeps.append(pause)
         stop.requested, stop.reason = True, "SIGINT"
 
-    reason = stream.run(upkeep=lambda now: None, stop=stop, catch_up_seconds=60, sleep=sleep)
+    clock = Clock()
+    reason = stream.run(upkeep=lambda now: None, stop=stop, catch_up_seconds=60, now=clock, clock=clock.seconds,
+                        sleep=sleep)
     stream.stream.stop.set()
 
     assert (reason, sleeps) == ("SIGINT", [1])

@@ -238,7 +238,7 @@ Final statuses: `filled`, `canceled`, `expired`, `rejected`, `replaced`.
 
 ## 3g. Catching up and retrying
 
-The stream **never replays**. Anything sent while the process is down, or during a silent reconnect, is gone from the stream. So every 60 seconds (and right after startup) the second thread runs `catch_up`:
+The stream **never replays**. Anything sent while the process is down, or during a silent reconnect, is gone from the stream. So every 60 seconds (and right after startup) the second thread runs `catch_up`. The minute counts from one catch-up's start to the next, so the time the catch-up and the heartbeat take doesn't add up into a skipped heartbeat each hour; a catch-up longer than a minute starts the next at once. The minute is timed on a monotonic clock, so a time sync setting the wall clock back can't stretch it:
 
 ```
 1. fills     ask Alpaca for FILL activities since (start of the last finished catch-up − 5 min)
