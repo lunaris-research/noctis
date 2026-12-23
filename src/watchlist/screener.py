@@ -31,6 +31,7 @@ UNREADABLE = "unreadable"
 YFINANCE = "yfinance"
 UNEXPECTED = "error"
 OUT_OF_TIME = "out_of_time"
+NO_RATIO = "no_ratio"
 PRICE = "price"
 CHANGE = "change"
 RELATIVE_VOLUME = "relative_volume"
@@ -51,7 +52,7 @@ LOOKUP_ERRORS = (YFinanceEmpty, requests.exceptions.RequestException, yf.excepti
 class Candidate:
     """One readable FMP gainer: the values known when it was judged, and the filter that removed it (None for a hit)
 
-    rejected_by: price, change, relative_volume, float, lookup_failed or out_of_time.
+    rejected_by: price, change, relative_volume, float, lookup_failed, out_of_time or no_ratio.
     """
     symbol: str
     price: float
@@ -64,7 +65,8 @@ class Candidate:
 class Screened:
     """One screen's hits in FMP's order, the candidates skipped by cause, how many lookups ran, and every candidate
 
-    Skip causes: unreadable, yfinance, error, out_of_time. Failed lookups count as run.
+    Skip causes: unreadable, yfinance, error, out_of_time, no_ratio (a relative volume that can't be worked out yet,
+    saved as its own rejection, never counted as failed). Failed lookups count as run.
     """
     hits: tuple = ()
     skipped: dict = field(default_factory=dict)
@@ -75,6 +77,11 @@ class Screened:
     def failed(self) -> int:
         """Return the candidates checked whose lookups failed (yfinance or an unexpected error)"""
         return self.skipped.get(YFINANCE, 0) + self.skipped.get(UNEXPECTED, 0)
+
+    @property
+    def no_ratio(self) -> int:
+        """Return the candidates checked that had no relative volume to compare yet"""
+        return self.skipped.get(NO_RATIO, 0)
 
     @property
     def late(self) -> int:
@@ -284,7 +291,8 @@ def screen(filters: dict, max_seconds: float, float_workers: int, *, gainers=get
 
     Raises:
         ScreenerUnavailable when FMP didn't answer, no entry of its answer could be read, the time limit passed before
-        any candidate was checked, or every candidate checked (at least MIN_FAILED_FOR_OUTAGE) failed
+        any candidate was checked, or every candidate checked that wasn't no_ratio (at least MIN_FAILED_FOR_OUTAGE)
+        failed
     """
     started = clock()
     skipped = {}
@@ -319,8 +327,12 @@ def screen(filters: dict, max_seconds: float, float_workers: int, *, gainers=get
         if isinstance(volume, Exception):
             outcomes[symbol] = (None, _failure(symbol, volume))
             continue
+        if volume is None:
+            health_log.info(f"Screener: {symbol} has no relative volume to compare yet")
+            outcomes[symbol] = (NO_RATIO, NO_RATIO)
+            continue
         records[symbol] = replace(records[symbol], relative_volume=volume)
-        if volume is None or volume <= filters["relative_volume_min"]:
+        if volume <= filters["relative_volume_min"]:
             outcomes[symbol] = (RELATIVE_VOLUME, None)
         else:
             need_float.append(symbol)
@@ -340,7 +352,7 @@ def screen(filters: dict, max_seconds: float, float_workers: int, *, gainers=get
             records[symbol] = replace(records[symbol], rejected_by=OUT_OF_TIME)
             continue
         rejected_by, failure = outcomes[symbol]
-        records[symbol] = replace(records[symbol], rejected_by=LOOKUP_FAILED if failure else rejected_by)
+        records[symbol] = replace(records[symbol], rejected_by=rejected_by or (LOOKUP_FAILED if failure else None))
         checked += 1
         if failure:
             skip(failure)
@@ -349,9 +361,9 @@ def screen(filters: dict, max_seconds: float, float_workers: int, *, gainers=get
     if candidates and not checked:
         raise ScreenerUnavailable(f"the {max_seconds}s time limit passed before any of {len(candidates)} candidates "
                                   "was checked")
-    failed = skipped.get(YFINANCE, 0) + skipped.get(UNEXPECTED, 0)
-    if checked >= MIN_FAILED_FOR_OUTAGE and failed == checked:
-        raise ScreenerUnavailable(f"every one of {checked} candidates failed (yfinance {skipped.get(YFINANCE, 0)}, "
+    failed, compared = skipped.get(YFINANCE, 0) + skipped.get(UNEXPECTED, 0), checked - skipped.get(NO_RATIO, 0)
+    if compared >= MIN_FAILED_FOR_OUTAGE and failed == compared:
+        raise ScreenerUnavailable(f"every one of {compared} candidates failed (yfinance {skipped.get(YFINANCE, 0)}, "
                                   f"error {skipped.get(UNEXPECTED, 0)})")
     routine_log.info(f"Screener: {len(hits)} hits from {len(candidates)} candidates, skipped {skipped or 'none'}: "
                      f"{hits}")

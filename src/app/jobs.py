@@ -257,13 +257,18 @@ def _screen_and_save(state: BotState, services: Services, today, run: int, max_t
     return skipped
 
 def _watch_screen_quality(state: BotState, services: Services, run: int, screened):
-    """Alert health once when a saved run had too many failed or late candidates, and once when one is clean again"""
-    if not screened.checked and not screened.late:
+    """Alert health once when a saved run had too many failed, no-ratio or late candidates, once when one is clean"""
+    no_ratio = screened.no_ratio
+    first = run == min(state.settings.screen_run_minutes)
+    judged = screened.checked - no_ratio if first else screened.checked
+    bad = screened.failed if first else screened.failed + no_ratio
+    if not judged and not screened.late:
         return
-    clean = screened.failed <= screened.checked * SCREEN_FAILED_SHARE_ALERT and not screened.late
+    clean = bad <= judged * SCREEN_FAILED_SHARE_ALERT and not screened.late
     state.watch.update("screen_quality", clean,
-                       f"Screener run {run}: {screened.failed} of {screened.checked} candidates checked failed and "
-                       f"{screened.late} ran out of time; the run counts as done, so its list may miss hits",
+                       f"Screener run {run}: of {screened.checked} candidates checked, {screened.failed} failed and "
+                       f"{no_ratio} had no relative volume, and {screened.late} ran out of time; the run counts as "
+                       "done, so its list may miss hits",
                        "Screener runs are clean again: the last run checked its candidates",
                        lambda message: services.notify("health", message))
 
