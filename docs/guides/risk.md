@@ -119,7 +119,7 @@ zero_quantity: momentum AAPL costs $70.00 a share, more than its slot of $50.00 
 `strategies.budget` is the **most** a strategy may use. Two things shrink it, every cycle, never stored:
 
 - **Losses since the budget was set** (profits never grow it): lose $20 on $250 → $230.
-- **Scale-down to the account:** if the live budgets add up to more than `equity × MAX_LEVERAGE`, all of them are multiplied by the same factor. $250 + $1,000 of live budgets on a $1,000 account → × 0.8, so $250 becomes $200. One critical alert when it starts, one message when it stops. It doesn't lock: it follows the account up and down.
+- **Scale-down to the account:** if the live budgets add up to more than `equity × MAX_LEVERAGE`, all of them are multiplied by the same factor. $250 + $1,000 of live budgets on a $1,000 account → × 0.8, so $250 becomes $200. One critical alert when it starts, one message when it stops. It doesn't lock: it follows the account up and down. The scale-down itself is worked out in the cycle's risk snapshot, so it starts at the open. To warn you sooner, the app's `budget_fit` job runs the same sum (`risk.budget_fit`) every tick, market open or not, whenever the live budgets differ from its last check (a budget or mode change, or a start): a critical message each time a change leaves them over, with the scale rounded down ("Live budgets now add up to $1,250.00, more than the $1,000.00 the account allows; risk will scale every live budget to 80% until they fit"), and one when they fit again (or no strategy is live any more). It saves no row and blocks nothing. A drop in equity alone doesn't trigger it; the open's scale-down covers that.
 
 `effective budget = min(budget + losses since set, budget × scale factor)`, never below 0.
 

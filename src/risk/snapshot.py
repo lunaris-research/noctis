@@ -6,6 +6,7 @@ Build the RiskContext once per cycle (startup is the first cycle) from Alpaca an
 #Standard Library
 from dataclasses import replace
 from datetime import datetime, time, timezone
+from typing import NamedTuple
 from zoneinfo import ZoneInfo
 
 #Third Party Libraries
@@ -32,6 +33,27 @@ BUDGET_ROOM = "budget_room"
 
 class RiskStateUnavailable(Exception):
     """Alpaca or the database didn't answer, so there's no snapshot and no buys this cycle"""
+
+class BudgetFit(NamedTuple):
+    """The live budgets' total, what the account allows (capped equity x MAX_LEVERAGE) and the scale risk uses"""
+    live: float
+    allowed: float
+    scale: float
+
+def budget_fit(rows: list, account_equity: float, trading_mode: str) -> BudgetFit:
+    """Return how the live strategies' budgets fit the account: the scale-down every live budget gets
+
+    Parameters:
+        rows (list): From storage.risk.get_strategy_rows, each with mode and budget
+        account_equity (float): Alpaca's equity, before RISK_EQUITY_CAP
+        trading_mode (str): "PAPER" or "LIVE", which picks the cap
+
+    Returns:
+        A BudgetFit; scale is 1.0 when the live budgets fit or there are none
+    """
+    live = sum(float(row["budget"]) for row in rows if row["mode"] == "live")
+    allowed = _capped(account_equity, RISK_EQUITY_CAP[trading_mode]) * MAX_LEVERAGE
+    return BudgetFit(live, allowed, min(1.0, allowed / live) if live > 0 else 1.0)
 
 def daily_halt_event(holding_type: str) -> str:
     """Return the bot_events type that locks one holding type's daily halt, e.g. "daily_halt_day"
@@ -87,8 +109,7 @@ def _base_context(conn, broker, now: datetime, trading_mode: str) -> RiskContext
     trade_date = now.astimezone(ZoneInfo(NEW_YORK)).date()
 
     rows = get_strategy_rows(conn)
-    live_budgets = sum(float(row["budget"]) for row in rows if row["mode"] == "live")
-    scale = min(1.0, equity * MAX_LEVERAGE / live_budgets) if live_budgets > 0 else 1.0
+    scale = budget_fit(rows, float(account.equity), trading_mode).scale
     pnl_since = get_pnl_since_budget(conn)
     daily = get_daily_pnl(conn, trade_date)
 

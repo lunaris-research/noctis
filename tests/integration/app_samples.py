@@ -5,12 +5,14 @@ Shared fakes for the app tests: a broker, a calendar source, a cycle recorder an
 
 #Standard Library
 from datetime import date
+from decimal import Decimal
 
 #Local Imports
 from app.settings_check import check_app_settings, configured
 from app.state import BotState, Services
 from cycle_samples import CycleConnection, Notes
 from engine_samples import CALENDAR, Buyer, ny
+from execution.broker import BrokerAccount
 from fills import CatchUpResult
 from labels import LabelRun
 from monitoring import HealthReading
@@ -23,17 +25,26 @@ def at(text: str):
     return ny(f"2026-11-25 {text}").to_pydatetime()
 
 class AppBroker:
-    """Stands in for AlpacaBroker in the app's jobs: a tradable list, counted, or an error"""
+    """Stands in for AlpacaBroker in the app's jobs: a tradable list, counted, or an error; an account, counted"""
 
-    def __init__(self, tradable=("AAPL", "MSFT"), error=None):
+    def __init__(self, tradable=("AAPL", "MSFT"), error=None, equity=18000, account_errors=()):
         self.tradable, self.error = set(tradable), error
         self.tradable_calls = 0
+        self.equity, self.account_errors = equity, list(account_errors)
+        self.account_calls = 0
 
     def get_tradable_tickers(self):
         self.tradable_calls += 1
         if self.error is not None:
             raise self.error
         return set(self.tradable)
+
+    def get_account(self):
+        self.account_calls += 1
+        if self.account_errors:
+            raise self.account_errors.pop(0)
+        value = Decimal(str(self.equity))
+        return BrokerAccount(equity=value, last_equity=value, buying_power=value * 4)
 
 class CalendarSource:
     """Stands in for data.get_calendar: returns calendar, records each (start, end), raises the queued errors"""

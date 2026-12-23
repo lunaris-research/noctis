@@ -59,7 +59,8 @@ class BotState:
     cycle_report is the cycle that ran since the last heartbeat; write_watch the failing saves already alerted;
     catch_up_watch the fills and orders the fill catch-up can't read;
     digests_sent maps each digest kind to where its last window ended (None until read from bot_events);
-    summaries_sent the same for each daily summary's New York date; modes each strategy's last saved mode.
+    summaries_sent the same for each daily summary's New York date; modes each strategy's last saved mode;
+    live_budgets each live strategy's budget at the last budget check and budgets_over whether they didn't fit then.
     """
     settings: AppSettings
     cycle_state: CycleState = field(default_factory=CycleState)
@@ -90,3 +91,5 @@ class BotState:
     digests_sent: dict | None = None
     summaries_sent: dict | None = None
     modes: dict | None = None
+    live_budgets: dict | None = None
+    budgets_over: bool = False
