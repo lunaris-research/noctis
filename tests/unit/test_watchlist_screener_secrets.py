@@ -37,7 +37,7 @@ def test_screener_sends_the_key_from_the_secret_store(monkeypatch, use_secrets):
     get = FakeGet()
     monkeypatch.setattr(screener.requests, "get", get)
 
-    screened = screener.screen(DEFAULT_FILTERS, 30)
+    screened = screener.screen(DEFAULT_FILTERS, 30, 1)
 
     assert (screened.hits, get.headers) == ((), [{"apikey": "fake-fmp-key"}])
 
@@ -48,7 +48,7 @@ def test_missing_key_stops_the_screen_before_any_request(monkeypatch, use_secret
     monkeypatch.setattr(screener.requests, "get", get)
 
     with pytest.raises(MissingSecret, match="FMP_API_KEY isn't in"):
-        screener.screen(DEFAULT_FILTERS, 30)
+        screener.screen(DEFAULT_FILTERS, 30, 1)
     assert get.headers == []
 
 def test_key_in_an_environment_variable_is_not_used(monkeypatch, use_secrets):
@@ -58,4 +58,4 @@ def test_key_in_an_environment_variable_is_not_used(monkeypatch, use_secrets):
     monkeypatch.setattr(screener.requests, "get", FakeGet())
 
     with pytest.raises(MissingSecret, match="FMP_API_KEY isn't in"):
-        screener.screen(DEFAULT_FILTERS, 30)
+        screener.screen(DEFAULT_FILTERS, 30, 1)

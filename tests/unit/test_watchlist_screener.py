@@ -5,6 +5,8 @@ Unit tests for watchlist.screen and relative volume
 
 #Standard Library
 from datetime import date, datetime, timedelta
+import threading
+import time
 
 #Third Party Libraries
 import pandas as pd
@@ -34,12 +36,23 @@ class FakeClock:
     def sleep(self, seconds):
         self.now += seconds
 
-class Lookups:
-    """Stands in for FMP and yfinance by symbol; an exception value is raised; each lookup moves the clock on"""
+class RealClock:
+    """The steady clock itself, with real sleeps, for tests that need real waiting"""
 
-    def __init__(self, gainers, volumes=None, floats=None, clock=None, seconds=(0, 0, 0)):
+    def __call__(self):
+        return time.monotonic()
+
+    def sleep(self, seconds):
+        time.sleep(seconds)
+
+class Lookups:
+    """Stands in for FMP and yfinance by symbol, relative volume for all at once; each lookup moves the clock on"""
+
+    def __init__(self, gainers, volumes=None, floats=None, clock=None, seconds=(0, 0, 0), volumes_error=None):
         self.answer = gainers
         self.volumes = volumes or {}
+        self.volumes_error = volumes_error
+        self.volume_calls = []
         self.floats = floats or {}
         self.clock = clock or FakeClock()
         self.gainers_seconds, self.volume_seconds, self.float_seconds = seconds
@@ -54,10 +67,13 @@ class Lookups:
             raise self.answer
         return self.answer
 
-    def relative_volume(self, symbol):
-        self.asked.append(symbol)
+    def relative_volume(self, symbols):
+        self.volume_calls.append(list(symbols))
+        self.asked.extend(symbols)
         self.clock.sleep(self.volume_seconds)
-        return self._read(self.volumes, symbol, 10.0)
+        if self.volumes_error:
+            raise self.volumes_error
+        return {symbol: self.volumes.get(symbol, 10.0) for symbol in symbols}
 
     def float_shares(self, symbol):
         self.floats_asked.append(symbol)
@@ -71,10 +87,10 @@ class Lookups:
             raise value
         return value
 
-def run(lookups, max_seconds=30):
-    """Screen with the fake lookups and their clock"""
-    return screen(FILTERS, max_seconds, gainers=lookups.gainers, relative_volume=lookups.relative_volume,
-                  float_shares=lookups.float_shares, clock=lookups.clock)
+def run(lookups, max_seconds=30, float_workers=1):
+    """Screen with the fake lookups and their clock, one float lookup at a time unless told"""
+    return screen(FILTERS, max_seconds, float_workers, gainers=lookups.gainers,
+                  relative_volume=lookups.relative_volume, float_shares=lookups.float_shares, clock=lookups.clock)
 
 def test_hits_pass_every_filter_in_fmps_order():
     """Keep the gainers inside every filter, in the order FMP gave them"""
@@ -136,13 +152,13 @@ def test_a_repeat_that_passes_replaces_one_that_failed():
                                                                Candidate("BBB", 5.0, 5, None, None, "change")))
 
 def test_candidates_left_at_the_time_limit_are_out_of_time():
-    """Mark candidates the time limit left unchecked out_of_time, keeping a relative volume read before time ran out"""
-    lookups = Lookups([gainer("AAA"), gainer("BBB"), gainer("CCC")], seconds=(0, 16, 0))
+    """Mark candidates whose float lookup the time limit left unstarted out_of_time, keeping their relative volume"""
+    lookups = Lookups([gainer("AAA"), gainer("BBB"), gainer("CCC")], seconds=(0, 0, 20))
 
     assert run(lookups, max_seconds=30).candidates == (
         Candidate("AAA", 5.0, 20.0, 10.0, 5_000_000, None),
-        Candidate("BBB", 5.0, 20.0, 10.0, None, "out_of_time"),
-        Candidate("CCC", 5.0, 20.0, None, None, "out_of_time"),
+        Candidate("BBB", 5.0, 20.0, 10.0, 5_000_000, None),
+        Candidate("CCC", 5.0, 20.0, 10.0, None, "out_of_time"),
     )
 
 def test_fmp_outage_raises():
@@ -251,21 +267,165 @@ def test_missing_history_or_float_is_filtered_not_failed():
     assert (screened.hits, screened.skipped) == ((), {})
 
 def test_screen_stops_at_its_time_limit():
-    """Start no candidate once max_seconds have passed; the rest are skipped and counted"""
+    """Start no float lookup once max_seconds have passed; the candidates left are skipped and counted"""
     lookups = Lookups([gainer("AAA"), gainer("BBB"), gainer("CCC")], seconds=(0, 16, 16))
 
     screened = run(lookups, max_seconds=30)
 
-    assert (screened.hits, screened.skipped, lookups.asked) == (("AAA",), {"out_of_time": 2}, ["AAA"])
+    assert (screened.hits, screened.skipped, lookups.floats_asked) == (("AAA",), {"out_of_time": 2}, ["AAA"])
 
-def test_time_limit_is_checked_again_before_the_float_lookup():
-    """Skip the float lookup (it has no timeout of its own) once the volume lookup used up the time"""
-    lookups = Lookups([gainer("AAA"), gainer("BBB"), gainer("CCC")], seconds=(0, 16, 0))
+def test_no_float_lookup_starts_when_the_relative_volume_lookup_used_up_the_time():
+    """Skip every float lookup (they have no timeout of their own) once the relative volume lookup used up the time"""
+    lookups = Lookups([gainer("QUIET"), gainer("AAA"), gainer("BBB")], volumes={"QUIET": 2.0}, seconds=(0, 31, 0))
 
     screened = run(lookups, max_seconds=30)
 
     assert (screened.hits, screened.skipped, screened.checked, lookups.floats_asked) == (
-        ("AAA",), {"out_of_time": 2}, 1, ["AAA"])
+        (), {"out_of_time": 2}, 1, [])
+
+def test_relative_volume_is_looked_up_once_for_every_candidate_in_fmps_order():
+    """Ask for every candidate's relative volume in one lookup, leaving out those filtered on price or change"""
+    lookups = Lookups([gainer("BBB"), gainer("CHEAP", price=1), gainer("AAA")])
+
+    run(lookups)
+
+    assert lookups.volume_calls == [["BBB", "AAA"]]
+
+def test_a_failed_relative_volume_lookup_fails_every_candidate():
+    """Count every candidate as a failed yfinance read when the one relative volume lookup raised: an outage"""
+    lookups = Lookups([gainer("AAA"), gainer("BBB")], volumes_error=ConnectionError("down"))
+
+    with pytest.raises(ScreenerUnavailable, match="every one of 2 candidates failed"):
+        run(lookups)
+
+def test_a_failed_relative_volume_lookup_with_one_candidate_skips_it():
+    """Skip a lone candidate when the relative volume lookup raised, without calling it an outage"""
+    lookups = Lookups([gainer("AAA")], volumes_error=ConnectionError("down"))
+
+    screened = run(lookups)
+
+    assert (screened.hits, screened.skipped, screened.candidates[0].rejected_by) == (
+        (), {"yfinance": 1}, "lookup_failed")
+
+def test_a_candidate_left_out_of_the_relative_volume_answer_is_a_failed_read():
+    """Count a candidate the relative volume lookup gave nothing back for as a failed yfinance read, not out of time"""
+    lookups = Lookups([gainer("AAA"), gainer("BBB")])
+    lookups.relative_volume = lambda symbols: {"BBB": 10.0}
+
+    screened = run(lookups)
+
+    assert (screened.hits, screened.skipped, screened.candidates[0].rejected_by) == (
+        ("BBB",), {"yfinance": 1}, "lookup_failed")
+
+def test_a_rate_limited_lookup_is_a_failed_yfinance_read():
+    """Count a candidate whose lookup Yahoo refused for too many requests as a failed yfinance read"""
+    lookups = Lookups([gainer("AAA"), gainer("BBB")], floats={"AAA": screener_module.yf.exceptions.YFRateLimitError()})
+
+    screened = run(lookups)
+
+    assert (screened.hits, screened.skipped) == (("BBB",), {"yfinance": 1})
+
+def test_float_lookups_run_side_by_side_up_to_the_workers():
+    """Run as many float lookups at once as float_workers allows"""
+    both_running = threading.Barrier(2, timeout=5)
+    lookups = Lookups([gainer("AAA"), gainer("BBB")])
+
+    def float_shares(symbol):
+        both_running.wait()
+        return 5_000_000
+
+    lookups.float_shares = float_shares
+    screened = run(lookups, float_workers=2)
+
+    assert screened.hits == ("AAA", "BBB")
+
+def test_a_float_lookup_still_running_at_the_time_limit_is_out_of_time():
+    """Stop waiting for a float lookup still running when the time limit passes and mark its candidate out_of_time"""
+    release = threading.Event()
+    lookups = Lookups([gainer("SLOW"), gainer("FAST"), gainer("NEXT")], clock=RealClock())
+
+    def float_shares(symbol):
+        if symbol == "SLOW":
+            release.wait(5)
+        return 5_000_000
+
+    lookups.float_shares = float_shares
+    try:
+        screened = run(lookups, max_seconds=1, float_workers=2)
+    finally:
+        release.set()
+
+    assert (screened.hits, screened.skipped, [candidate.rejected_by for candidate in screened.candidates]) == (
+        ("FAST", "NEXT"), {"out_of_time": 1}, ["out_of_time", None, None])
+
+def test_float_lookups_never_run_more_at_once_than_the_workers():
+    """Run at most float_workers float lookups at the same time, however many candidates wait"""
+    lock, running, peak = threading.Lock(), [0], [0]
+    lookups = Lookups([gainer(symbol) for symbol in ("AAA", "BBB", "CCC", "DDD", "EEE")])
+
+    def float_shares(symbol):
+        with lock:
+            running[0] += 1
+            peak[0] = max(peak[0], running[0])
+        time.sleep(0.05)
+        with lock:
+            running[0] -= 1
+        return 5_000_000
+
+    lookups.float_shares = float_shares
+    screened = run(lookups, float_workers=2)
+
+    assert (peak[0], len(screened.hits)) == (2, 5)
+
+def test_hits_keep_fmps_order_when_float_lookups_finish_out_of_order():
+    """Keep the hits and candidates in FMP's order even when a later float lookup finishes first"""
+    second_done = threading.Event()
+    lookups = Lookups([gainer("AAA"), gainer("BBB")])
+
+    def float_shares(symbol):
+        if symbol == "AAA":
+            second_done.wait(5)
+        else:
+            second_done.set()
+        return 5_000_000
+
+    lookups.float_shares = float_shares
+    screened = run(lookups, float_workers=2)
+
+    assert (screened.hits, [candidate.symbol for candidate in screened.candidates]) == (("AAA", "BBB"),
+                                                                                          ["AAA", "BBB"])
+
+def test_every_float_lookup_running_past_the_limit_with_nothing_checked_raises():
+    """Raise ScreenerUnavailable when every candidate waited on a float lookup that outlasted the time limit"""
+    release = threading.Event()
+    lookups = Lookups([gainer("AAA"), gainer("BBB")], clock=RealClock())
+    lookups.float_shares = lambda symbol: release.wait(5) and 5_000_000
+
+    try:
+        with pytest.raises(ScreenerUnavailable, match="time limit"):
+            run(lookups, max_seconds=0.5, float_workers=2)
+    finally:
+        release.set()
+
+def test_an_unexpected_error_in_a_float_lookup_is_skipped_with_its_traceback(caplog):
+    """Skip a candidate whose float lookup raised a bug under error, log its traceback, and keep the others"""
+    lookups = Lookups([gainer("AAA"), gainer("BUG"), gainer("BBB")], floats={"BUG": RuntimeError("bug")})
+
+    screened = run(lookups, float_workers=2)
+
+    errors = [record for record in caplog.records if record.levelname == "ERROR"]
+    assert (screened.hits, screened.skipped, screened.candidates[1].rejected_by) == (
+        ("AAA", "BBB"), {"error": 1}, "lookup_failed")
+    assert len(errors) == 1 and errors[0].exc_info[0] is RuntimeError
+
+def test_a_failed_relative_volume_lookup_is_logged_once(caplog):
+    """Log a relative volume lookup that raised once for the run, not once per candidate"""
+    lookups = Lookups([gainer("AAA"), gainer("BBB"), gainer("CCC")], volumes_error=RuntimeError("bug"))
+
+    with pytest.raises(ScreenerUnavailable):
+        run(lookups)
+
+    assert [record.levelname for record in caplog.records if "Screener skipped" in record.getMessage()] == ["ERROR"]
 
 def test_screen_out_of_time_before_checking_any_candidate_raises():
     """Raise ScreenerUnavailable when FMP's answer used up the time limit: a run that checked nothing isn't done"""
@@ -396,11 +556,34 @@ def test_fmp_answer_that_isnt_a_list_raises(monkeypatch):
         screener_module.get_gainers(30)
 
 def test_empty_yfinance_history_is_a_failed_read(monkeypatch):
-    """Raise when yfinance gives back no history at all: it swallows its own errors and answers empty"""
+    """Give back YFinanceEmpty for every ticker when yfinance answers with no history: it swallows its own errors"""
     monkeypatch.setattr(screener_module.yf, "download", lambda *args, **kwargs: pd.DataFrame())
 
-    with pytest.raises(screener_module.YFinanceEmpty, match="AAA"):
-        screener_module.get_relative_volume("AAA")
+    volumes = screener_module.get_relative_volumes(["AAA", "BBB"])
+
+    assert {symbol: type(value) for symbol, value in volumes.items()} == {"AAA": screener_module.YFinanceEmpty,
+                                                                         "BBB": screener_module.YFinanceEmpty}
+
+def test_relative_volumes_come_from_one_download_split_by_ticker(monkeypatch):
+    """Download every ticker at once and read each one's bars; a ticker with no bars or left out is YFinanceEmpty"""
+    history = bars(10, ["09:00", "09:30", "09:35"], today_volume=500)
+    gone = history.copy()
+    gone["Volume"] = float("nan")
+    calls = []
+
+    def download(symbols, **kwargs):
+        calls.append((symbols, kwargs["group_by"], kwargs["threads"]))
+        return pd.concat({"AAA": history, "GONE": gone}, axis="columns", sort=False)
+
+    monkeypatch.setattr(screener_module.yf, "download", download)
+    monkeypatch.setattr(screener_module, "_today_in_new_york", lambda: TODAY)
+
+    volumes = screener_module.get_relative_volumes(["AAA", "GONE", "LEFT"])
+
+    assert calls == [(["AAA", "GONE", "LEFT"], "ticker", 3)]
+    assert volumes["AAA"] == pytest.approx(5.0)
+    assert (type(volumes["GONE"]), type(volumes["LEFT"])) == (screener_module.YFinanceEmpty,
+                                                              screener_module.YFinanceEmpty)
 
 TODAY = date(2026, 12, 8)
 
@@ -455,3 +638,16 @@ def test_a_day_with_no_bars_by_that_time_counts_as_zero():
 def test_no_relative_volume_without_enough_to_compare(history):
     """Return None for too few earlier days, no earlier volume, no closed bar today or a volume that isn't a number"""
     assert screener_module.relative_volume_from(history, TODAY, lookback_days=10) is None
+
+def test_a_ticker_padded_by_the_list_download_gets_its_own_relative_volume(monkeypatch):
+    """Read a ticker with fewer bars than the others like its own download: the padding rows aren't zero volume"""
+    full = bars(10, ["09:00", "09:30", "09:35", "09:40"], today_volume=500)
+    sparse = without(without(bars(10, ["09:00", "09:30", "09:35", "09:40"], volume=50, today_volume=300),
+                             TODAY - timedelta(days=2), "09:30"), TODAY - timedelta(days=4), "09:00")
+    monkeypatch.setattr(screener_module.yf, "download",
+                        lambda symbols, **kwargs: pd.concat({"FULL": full, "SPARSE": sparse}, axis="columns", sort=True))
+    monkeypatch.setattr(screener_module, "_today_in_new_york", lambda: TODAY)
+
+    volumes = screener_module.get_relative_volumes(["FULL", "SPARSE"])
+
+    assert volumes["SPARSE"] == pytest.approx(screener_module.relative_volume_from(sparse, TODAY, lookback_days=10))

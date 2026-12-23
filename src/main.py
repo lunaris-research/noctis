@@ -43,11 +43,11 @@ def _run(argv: list, *, start=boot, build_trading=create_alpaca_trading_client, 
                                    max_calls=booted.settings.trading_max_calls(PROCESS, booted.env.trading_mode))
     data_client = build_data(api_key=booted.api_key, secret_key=booted.secret_key,
                              max_calls=booted.settings.data_max_calls)
-    max_seconds = booted.settings.screener_max_seconds
+    max_seconds, float_workers = booted.settings.screener_max_seconds, booted.settings.screener_float_workers
     services = Services(trading_client=trading_client, data_client=data_client, broker=AlpacaBroker(trading_client),
                         strategies=strategies, git_commit=booted.git_commit,
                         trading_mode=booted.env.trading_mode.upper(),
-                        screen=lambda: screen(DEFAULT_FILTERS, max_seconds))
+                        screen=lambda: screen(DEFAULT_FILTERS, max_seconds, float_workers))
     run(services, booted.settings, health_reader=booted.health_reader, stop=stop)
 
 if __name__ == "__main__":

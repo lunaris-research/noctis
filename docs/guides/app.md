@@ -102,6 +102,7 @@ A typo in `constants.py` must not stop the bot. `check_app_settings` looks at ea
 | `SCREEN_RUN_MINUTES` | different whole minutes from 0 to 1439 (a list or tuple) | `(0, 15)` |
 | `SCREEN_RETRY_MINUTES` | whole number 1 or more | 15 |
 | `SCREENER_MAX_SECONDS` | whole number from 1 to under `CYCLE_SECONDS` | 30, or half a cycle when that's less |
+| `SCREENER_FLOAT_WORKERS` | whole number from 1 to 16 | 4 |
 | `SCREENER_VERSION` | three parts, `"1.0.0"` | `"1.1.0"` |
 | `LABEL_TIME_FRAME` | an intraday or built key in `TIME_FRAMES` | `"1Min"` |
 | `LABEL_COST_PER_SHARE` | a number from 0 to 1.0 (`LABEL_COST_MAX`) | 0.01 |
@@ -287,7 +288,7 @@ Nothing the bot needs lives only in memory: a restart rebuilds everything (secti
 - **Dev and test never run at the same time while prod runs.** `DATA_CALL_SHARES` only checks prod's share with each other one (0.7 + 0.3), and nothing stops a dev bot and a test bot from running together: all three would ask for 126 + 54 + 54 of the delayed plan's 180 calls a minute, past Alpaca's limit (429s on candles).
 - **A fill stream stop cuts off the update its listener is handling at that moment**; the next catch-up finds it.
 - **Restart watchlist drift:** a ticker switched off by the tradable sync since the open is left out of the rebuilt list (the open's list had it).
-- **A screen is part of the tick**: it can add up to `SCREENER_MAX_SECONDS` (FMP's retries included, and kept under `CYCLE_SECONDS`) plus one yfinance lookup already running when the limit passes (about 2 minutes at worst) to the tick it runs in; the cycle runs first, so that tick's exits are never late, but a slow tick can make the next one skip (section 3c). Screening stops early enough that the longest screen ends before the end-of-day close, so it never delays the sweep.
+- **A screen is part of the tick**: it can add up to `SCREENER_MAX_SECONDS` (FMP's retries included, and kept under `CYCLE_SECONDS`) plus the relative volume download running when the limit passes (about `YFINANCE_TIMEOUT_SECONDS`) to the tick it runs in; the cycle runs first, so that tick's exits are never late, but a slow tick can make the next one skip (section 3c). Screening stops early enough that the longest screen ends before the end-of-day close, so it never delays the sweep.
 
 ---
 

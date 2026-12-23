@@ -4,6 +4,7 @@ Screen for momentum tickers: Financial Modeling Prep (FMP) for today's gainers, 
 """
 
 #Standard Library
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field, replace
 from datetime import date, datetime
 from zoneinfo import ZoneInfo
@@ -163,24 +164,36 @@ def relative_volume_from(history: pd.DataFrame, today: date, lookback_days: int)
     ratio = float(closed_today.sum()) / average if average else None
     return ratio if ratio is not None and math.isfinite(ratio) else None
 
-def get_relative_volume(symbol: str) -> float | None:
-    """Return the ticker's relative volume at this time of day, from yfinance's intraday bars
+def _today_in_new_york() -> date:
+    """Return today's New York date"""
+    return datetime.now(ZoneInfo(NEW_YORK)).date()
+
+def get_relative_volumes(symbols: list) -> dict:
+    """Return each ticker's relative volume at this time of day, from one yfinance download of intraday bars
 
     Parameters:
-        symbol (str): The ticker symbol
+        symbols (list): The ticker symbols
 
     Returns:
-        The ratio, or None when there's too little to compare (a new listing)
-
-    Raises:
-        YFinanceEmpty when yfinance gave back no history at all
+        {symbol: the ratio, None when there's too little to compare (a new listing), or the exception its read raised
+        (YFinanceEmpty when yfinance gave back no bars for it: it swallows its own errors and answers empty)}
     """
-    history = yf.download(symbol, period=f"{RELATIVE_VOLUME_LOOKBACK_DAYS + 5}d",
+    history = yf.download(list(symbols), period=f"{RELATIVE_VOLUME_LOOKBACK_DAYS + 5}d",
                           interval=RELATIVE_VOLUME_INTERVAL, prepost=True, progress=False,
-                          timeout=YFINANCE_TIMEOUT_SECONDS, multi_level_index=False)
-    if history is None or history.empty:
-        raise YFinanceEmpty(f"yfinance gave no history for {symbol}")
-    return relative_volume_from(history, datetime.now(ZoneInfo(NEW_YORK)).date(), RELATIVE_VOLUME_LOOKBACK_DAYS)
+                          timeout=YFINANCE_TIMEOUT_SECONDS, group_by="ticker", multi_level_index=True,
+                          threads=len(symbols))
+    found = set() if history is None or history.empty else set(history.columns.get_level_values(0))
+    today = _today_in_new_york()
+    volumes = {}
+    for symbol in symbols:
+        try:
+            bars = history[symbol].dropna(how="all") if symbol in found else None
+            if bars is None or bars.empty:
+                raise YFinanceEmpty(f"yfinance gave no history for {symbol}")
+            volumes[symbol] = relative_volume_from(bars, today, RELATIVE_VOLUME_LOOKBACK_DAYS)
+        except Exception as error:
+            volumes[symbol] = error
+    return volumes
 
 def get_float_shares(symbol: str) -> float | None:
     """Return the ticker's floating share count from yfinance, or None when yfinance doesn't have one
@@ -208,15 +221,39 @@ def _candidate(entry, filters: dict) -> Candidate:
                    else CHANGE if change <= filters["change_min"] else None)
     return Candidate(symbol, price, change, rejected_by=rejected_by)
 
-def _check(records: dict, symbol: str, filters: dict, relative_volume, float_shares, late) -> str | None:
-    """Return what removed a candidate (OUT_OF_TIME included) or None, keeping values as read; raise on a failed lookup"""
-    volume = relative_volume(symbol)
-    records[symbol] = replace(records[symbol], relative_volume=volume)
-    if volume is None or volume <= filters["relative_volume_min"]:
-        return RELATIVE_VOLUME
-    if late():
-        return OUT_OF_TIME
-    shares = float_shares(symbol)
+def _failure(symbol: str, error: Exception) -> str:
+    """Return the skip cause for a failed lookup (yfinance, or error for a bug), logged"""
+    if isinstance(error, LOOKUP_ERRORS):
+        health_log.warning(f"Screener skipped {symbol}: yfinance failed: {type(error).__name__}: {error}")
+        return YFINANCE
+    health_log.error(f"Screener skipped {symbol}: an unexpected error", exc_info=error)
+    return UNEXPECTED
+
+def _floats(float_shares, symbols: list, workers: int, late, seconds_left) -> dict:
+    """Return {symbol: float or error} of lookups started in order, workers at once, until late; unfinished dropped"""
+    floats, running, waiting = {}, {}, list(symbols)
+    pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="screener-float")
+    try:
+        while True:
+            while waiting and len(running) < workers and not late():
+                symbol = waiting.pop(0)
+                running[pool.submit(float_shares, symbol)] = symbol
+            if not running:
+                return floats
+            done, _ = wait(running, timeout=seconds_left(), return_when=FIRST_COMPLETED)
+            if not done:
+                return floats
+            for future in done:
+                symbol = running.pop(future)
+                try:
+                    floats[symbol] = future.result()
+                except Exception as error:
+                    floats[symbol] = error
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
+
+def _judge_float(records: dict, symbol: str, shares, filters: dict) -> str | None:
+    """Return what removed a candidate on its float, or None, keeping a usable float; raise for one of the wrong type"""
     if shares is None or (isinstance(shares, float) and not math.isfinite(shares)):
         return FLOAT
     if not _is_number(shares):
@@ -224,24 +261,21 @@ def _check(records: dict, symbol: str, filters: dict, relative_volume, float_sha
     records[symbol] = replace(records[symbol], float_shares=shares)
     return None if filters["float_min"] <= shares <= filters["float_max"] else FLOAT
 
-def _out_of_time(records: dict, symbols: list):
-    """Mark the candidates time ran out on"""
-    for symbol in symbols:
-        records[symbol] = replace(records[symbol], rejected_by=OUT_OF_TIME)
-
-def screen(filters: dict, max_seconds: float, *, gainers=get_gainers, relative_volume=get_relative_volume,
-           float_shares=get_float_shares, clock=time.monotonic) -> Screened:
+def screen(filters: dict, max_seconds: float, float_workers: int, *, gainers=get_gainers,
+           relative_volume=get_relative_volumes, float_shares=get_float_shares, clock=time.monotonic) -> Screened:
     """Screen today's gainers down to the tickers inside every filter
 
-    One bad candidate is skipped and counted and the rest go on. FMP gets max_seconds for its answer; candidates not
-    started within max_seconds, or whose float lookup would start after it, are skipped and counted.
+    One bad candidate is skipped and counted and the rest go on. FMP gets max_seconds for its answer; then one
+    relative volume lookup covers every candidate, and float lookups run up to float_workers at once. Candidates whose
+    lookups weren't started within max_seconds, or whose float lookup was still running at it, are skipped and counted.
 
     Parameters:
         filters (dict): price_min, price_max, change_min, relative_volume_min, float_min, float_max
             (DEFAULT_FILTERS)
         max_seconds (float): SCREENER_MAX_SECONDS
+        float_workers (int): SCREENER_FLOAT_WORKERS, the float lookups run at once
         gainers (callable): FMP's gainers lookup
-        relative_volume (callable): yfinance's relative volume lookup
+        relative_volume (callable): yfinance's relative volume lookup for a list of symbols
         float_shares (callable): yfinance's float lookup
         clock (callable): Seconds on a steady clock
 
@@ -271,26 +305,42 @@ def screen(filters: dict, max_seconds: float, *, gainers=get_gainers, relative_v
         raise ScreenerUnavailable(f"none of FMP's {len(entries)} entries could be read (unreadable)")
     candidates = [symbol for symbol, candidate in records.items() if candidate.rejected_by is None]
     late = lambda: clock() - started > max_seconds
-    hits, checked = [], 0
-    for index, symbol in enumerate(candidates):
-        if late():
-            skip(OUT_OF_TIME, len(candidates) - index)
-            _out_of_time(records, candidates[index:])
-            break
-        rejected_by, failure = None, None
+    seconds_left = lambda: max(0.0, started + max_seconds - clock())
+    outcomes, need_float, volumes = {}, [], {}
+    looked_up = candidates if candidates and not late() else []
+    if looked_up:
         try:
-            rejected_by = _check(records, symbol, filters, relative_volume, float_shares, late)
-        except LOOKUP_ERRORS as error:
-            health_log.warning(f"Screener skipped {symbol}: yfinance failed: {type(error).__name__}: {error}")
-            failure = YFINANCE
-        except Exception:
-            health_log.exception(f"Screener skipped {symbol}: an unexpected error")
-            failure = UNEXPECTED
+            volumes = relative_volume(looked_up)
+        except Exception as error:
+            outcomes = dict.fromkeys(looked_up, (None, _failure(f"all {len(looked_up)} candidates", error)))
+            looked_up = []
+    for symbol in looked_up:
+        volume = volumes.get(symbol, YFinanceEmpty(f"no relative volume came back for {symbol}"))
+        if isinstance(volume, Exception):
+            outcomes[symbol] = (None, _failure(symbol, volume))
+            continue
+        records[symbol] = replace(records[symbol], relative_volume=volume)
+        if volume is None or volume <= filters["relative_volume_min"]:
+            outcomes[symbol] = (RELATIVE_VOLUME, None)
+        else:
+            need_float.append(symbol)
+    floats = _floats(float_shares, need_float, float_workers, late, seconds_left) if need_float else {}
+    for symbol, shares in floats.items():
+        if isinstance(shares, Exception):
+            outcomes[symbol] = (None, _failure(symbol, shares))
+            continue
+        try:
+            outcomes[symbol] = (_judge_float(records, symbol, shares, filters), None)
+        except ValueError as error:
+            outcomes[symbol] = (None, _failure(symbol, error))
+    hits, checked = [], 0
+    for symbol in candidates:
+        if symbol not in outcomes:
+            skip(OUT_OF_TIME)
+            records[symbol] = replace(records[symbol], rejected_by=OUT_OF_TIME)
+            continue
+        rejected_by, failure = outcomes[symbol]
         records[symbol] = replace(records[symbol], rejected_by=LOOKUP_FAILED if failure else rejected_by)
-        if rejected_by == OUT_OF_TIME:
-            skip(OUT_OF_TIME, len(candidates) - index)
-            _out_of_time(records, candidates[index:])
-            break
         checked += 1
         if failure:
             skip(failure)
