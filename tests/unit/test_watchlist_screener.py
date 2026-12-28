@@ -5,6 +5,7 @@ Unit tests for watchlist.screen and relative volume
 
 #Standard Library
 from datetime import date, datetime, timedelta
+import json
 import logging
 import threading
 import time
@@ -483,35 +484,52 @@ class TimedOutGet:
         self.clock = clock
         self.timeouts = []
 
-    def __call__(self, url, params=None, headers=None, timeout=None):
+    def __call__(self, url, params=None, headers=None, timeout=None, stream=False):
         self.timeouts.append(timeout)
         self.clock.now += timeout
         raise requests.exceptions.Timeout("slow")
 
 class FmpAnswer:
-    """Stands in for one FMP response: a status and a JSON body, or JSON that can't be read"""
+    """Stands in for one streamed FMP response; each piece read moves the clock on by read_seconds and is counted"""
 
-    def __init__(self, status=200, body=None, bad_json=False):
-        self.status_code, self.body, self.bad_json, self.text = status, body, bad_json, ""
+    def __init__(self, status=200, body=None, raw=None, chunks=None, clock=None, read_seconds=0, error=None,
+                 blocker=None):
+        self.status_code = status
+        self.chunks = chunks if chunks is not None else [raw if raw is not None else json.dumps(body).encode()]
+        self.clock, self.read_seconds, self.error, self.blocker = clock, read_seconds, error, blocker
+        self.chunks_read, self.closed = 0, False
 
-    def raise_for_status(self):
-        if self.status_code >= 400:
-            raise requests.exceptions.HTTPError(str(self.status_code), response=self)
+    def __enter__(self):
+        return self
 
-    def json(self):
-        if self.bad_json:
-            raise requests.exceptions.JSONDecodeError("bad", "doc", 0)
-        return self.body
+    def __exit__(self, *exc_info):
+        self.closed = True
+
+    def iter_content(self, chunk_size=1):
+        if self.blocker:
+            self.blocker.wait()
+        for chunk in self.chunks:
+            for at in range(0, len(chunk), chunk_size):
+                if self.clock:
+                    self.clock.now += self.read_seconds
+                self.chunks_read += 1
+                yield chunk[at:at + chunk_size]
+        if self.error:
+            raise self.error
 
 class QueuedGet:
-    """Stands in for requests.get: gives the queued answers in order and counts the calls"""
+    """Stands in for requests.get: gives the queued answers in order, counts the calls and keeps whether each streamed"""
 
     def __init__(self, *answers):
         self.answers = list(answers)
         self.calls = 0
+        self.streamed = []
+        self.headers = []
 
-    def __call__(self, url, params=None, headers=None, timeout=None):
+    def __call__(self, url, params=None, headers=None, timeout=None, stream=False):
         self.calls += 1
+        self.streamed.append(stream)
+        self.headers.append(headers)
         return self.answers.pop(0)
 
 def fmp(monkeypatch, use_secrets, get, clock):
@@ -541,7 +559,7 @@ def test_fmp_rate_limit_is_retried_until_it_answers(monkeypatch, use_secrets):
 
 def test_fmp_answer_that_isnt_json_isnt_retried(monkeypatch, use_secrets):
     """Give up after one try when FMP's answer isn't JSON"""
-    get, clock = QueuedGet(FmpAnswer(200, bad_json=True)), FakeClock()
+    get, clock = QueuedGet(FmpAnswer(200, raw=b"not json")), FakeClock()
     fmp(monkeypatch, use_secrets, get, clock)
 
     with pytest.raises(ScreenerUnavailable, match="biggest-gainers"):
@@ -574,6 +592,162 @@ def test_fmp_isnt_retried_when_the_wait_would_pass_the_limit(monkeypatch, use_se
         screener_module.get_gainers(11, clock=clock)
 
     assert get.timeouts == [10]
+
+def test_fmp_answer_still_arriving_at_the_time_limit_is_dropped(monkeypatch, use_secrets):
+    """Stop reading an answer sent a little at a time once the time limit passes, close it and don't retry"""
+    clock = FakeClock()
+    answer = FmpAnswer(chunks=[b"["] * 100, clock=clock, read_seconds=9)
+    get = QueuedGet(answer)
+    fmp(monkeypatch, use_secrets, get, clock)
+
+    with pytest.raises(ScreenerUnavailable, match="biggest-gainers"):
+        screener_module.get_gainers(30, clock=clock)
+
+    assert (answer.chunks_read, answer.closed, get.calls, get.streamed) == (4, True, 1, [True])
+
+def test_fmp_answer_over_the_size_limit_is_dropped(monkeypatch, use_secrets):
+    """Stop reading an answer once it passes FMP_MAX_BYTES, close it and don't retry"""
+    monkeypatch.setattr(screener_module, "FMP_MAX_BYTES", 10)
+    answer = FmpAnswer(chunks=[b"[1,2,"] * 100)
+    get, clock = QueuedGet(answer), FakeClock()
+    fmp(monkeypatch, use_secrets, get, clock)
+
+    with pytest.raises(ScreenerUnavailable, match="biggest-gainers"):
+        screener_module.get_gainers(30, clock=clock)
+
+    assert (answer.chunks_read, answer.closed, get.calls) == (11, True, 1)
+
+def test_fmp_answer_in_several_reads_is_joined(monkeypatch, use_secrets):
+    """Join an answer that arrives in several reads within the limits"""
+    get, clock = QueuedGet(FmpAnswer(chunks=[b'[{"symbol": "AA', b'A"}]'])), FakeClock()
+    fmp(monkeypatch, use_secrets, get, clock)
+
+    assert screener_module.get_gainers(30, clock=clock) == [{"symbol": "AAA"}]
+
+def test_fmp_error_text_is_logged_on_one_line(monkeypatch, use_secrets, caplog):
+    """Log FMP's error text with its line breaks escaped, so it can't add a line of its own to the log"""
+    get, clock = QueuedGet(FmpAnswer(400, raw=b"bad request\n2026-01-02 INFO trades fake line")), FakeClock()
+    fmp(monkeypatch, use_secrets, get, clock)
+
+    with caplog.at_level(logging.ERROR), pytest.raises(ScreenerUnavailable):
+        screener_module.get_gainers(30, clock=clock)
+
+    message = next(record.getMessage() for record in caplog.records if "status 400" in record.getMessage())
+    assert "\n" not in message and "bad request\\n2026-01-02" in message
+
+def test_gainers_past_the_cap_are_skipped_and_counted(monkeypatch):
+    """Judge only FMP's first SCREENER_MAX_GAINERS entries and count the rest as too_many, so the run's record shows it"""
+    monkeypatch.setattr(screener_module, "SCREENER_MAX_GAINERS", 2)
+    lookups = Lookups([gainer(symbol) for symbol in ("AAA", "BBB", "CCC", "DDD", "EEE")])
+
+    screened = run(lookups)
+
+    assert (screened.hits, screened.skipped) == (("AAA", "BBB"), {"too_many": 3})
+
+def test_gainers_at_the_cap_skip_nothing(monkeypatch):
+    """Skip nothing when FMP gives exactly SCREENER_MAX_GAINERS entries"""
+    monkeypatch.setattr(screener_module, "SCREENER_MAX_GAINERS", 2)
+
+    assert run(Lookups([gainer("AAA"), gainer("BBB")])).skipped == {}
+
+def test_fmp_answer_that_blocks_mid_read_is_dropped_at_the_time_limit(monkeypatch, use_secrets):
+    """Give up at the time limit while a read is still waiting for data: a slow sender can't hold the tick"""
+    blocker = threading.Event()
+    get = QueuedGet(FmpAnswer(blocker=blocker))
+    fmp(monkeypatch, use_secrets, get, RealClock())
+    threading.Timer(3, blocker.set).start()
+    try:
+        started = time.monotonic()
+        with pytest.raises(ScreenerUnavailable, match="biggest-gainers"):
+            screener_module.get_gainers(0.3)
+        assert time.monotonic() - started < 2
+    finally:
+        blocker.set()
+
+def test_fmp_answer_cut_off_mid_read_is_retried(monkeypatch, use_secrets):
+    """Try again when the connection breaks while the answer is read, and return the next answer's gainers"""
+    broken = FmpAnswer(raw=b"[{", error=requests.exceptions.ChunkedEncodingError("cut"))
+    get, clock = QueuedGet(broken, FmpAnswer(200, [gainer("AAA")])), FakeClock()
+    fmp(monkeypatch, use_secrets, get, clock)
+
+    assert (screener_module.get_gainers(30, clock=clock), get.calls, broken.closed) == ([gainer("AAA")], 2, True)
+
+def test_fmp_server_error_is_retried_until_it_answers(monkeypatch, use_secrets):
+    """Try again after a 503 and return the gainers FMP then gives"""
+    get, clock = QueuedGet(FmpAnswer(503), FmpAnswer(200, [gainer("AAA")])), FakeClock()
+    fmp(monkeypatch, use_secrets, get, clock)
+
+    assert (screener_module.get_gainers(30, clock=clock), get.calls) == ([gainer("AAA")], 2)
+
+def test_fmp_error_text_is_cut_to_its_start(monkeypatch, use_secrets, caplog):
+    """Log only the first ERROR_TEXT_BYTES of FMP's error text"""
+    get, clock = QueuedGet(FmpAnswer(400, raw=b"x" * 1000)), FakeClock()
+    fmp(monkeypatch, use_secrets, get, clock)
+
+    with caplog.at_level(logging.ERROR), pytest.raises(ScreenerUnavailable):
+        screener_module.get_gainers(30, clock=clock)
+
+    message = next(record.getMessage() for record in caplog.records if "status 400" in record.getMessage())
+    assert "x" * 300 in message and "x" * 301 not in message
+
+def test_fmp_error_with_no_text_isnt_retried(monkeypatch, use_secrets):
+    """Give up after one try on a 401 with an empty body"""
+    get, clock = QueuedGet(FmpAnswer(401, chunks=[])), FakeClock()
+    fmp(monkeypatch, use_secrets, get, clock)
+
+    with pytest.raises(ScreenerUnavailable, match="biggest-gainers"):
+        screener_module.get_gainers(30, clock=clock)
+
+    assert get.calls == 1
+
+def test_fmp_error_whose_text_cant_be_read_isnt_retried(monkeypatch, use_secrets, caplog):
+    """Log the status and give up after one try when a 401's text breaks off: it's still a refused key"""
+    broken = FmpAnswer(401, raw=b"", error=requests.exceptions.ChunkedEncodingError("cut"))
+    get, clock = QueuedGet(broken), FakeClock()
+    fmp(monkeypatch, use_secrets, get, clock)
+
+    with caplog.at_level(logging.ERROR), pytest.raises(ScreenerUnavailable):
+        screener_module.get_gainers(30, clock=clock)
+
+    assert get.calls == 1
+    assert any("status 401" in record.getMessage() for record in caplog.records)
+
+def test_fmp_answer_at_the_size_limit_is_read(monkeypatch, use_secrets):
+    """Read an answer of exactly FMP_MAX_BYTES"""
+    monkeypatch.setattr(screener_module, "FMP_MAX_BYTES", 4)
+    get, clock = QueuedGet(FmpAnswer(raw=b"[12]")), FakeClock()
+    fmp(monkeypatch, use_secrets, get, clock)
+
+    assert screener_module.get_gainers(30, clock=clock) == [12]
+
+def test_fmp_answer_nested_too_deep_is_unreadable(monkeypatch, use_secrets):
+    """Give up after one try on JSON nested too deep to parse, the same as JSON that can't be read"""
+    get, clock = QueuedGet(FmpAnswer(raw=b"[" * 200_000)), FakeClock()
+    fmp(monkeypatch, use_secrets, get, clock)
+
+    with pytest.raises(ScreenerUnavailable, match="biggest-gainers"):
+        screener_module.get_gainers(30, clock=clock)
+
+    assert get.calls == 1
+
+def test_fmp_answer_with_no_body_logs_its_status(monkeypatch, use_secrets, caplog):
+    """Name the status when an answer below 400 has nothing to read, so a 204 isn't taken for bad JSON alone"""
+    get, clock = QueuedGet(FmpAnswer(204, raw=b"")), FakeClock()
+    fmp(monkeypatch, use_secrets, get, clock)
+
+    with caplog.at_level(logging.ERROR), pytest.raises(ScreenerUnavailable):
+        screener_module.get_gainers(30, clock=clock)
+
+    assert any("status 204" in record.getMessage() for record in caplog.records)
+
+def test_fmp_is_asked_for_an_uncompressed_answer(monkeypatch, use_secrets):
+    """Ask FMP not to compress its answer, so FMP_MAX_BYTES limits the bytes held, not just the bytes sent"""
+    get, clock = QueuedGet(FmpAnswer(200, [])), FakeClock()
+    fmp(monkeypatch, use_secrets, get, clock)
+
+    screener_module.get_gainers(30, clock=clock)
+
+    assert get.headers[0]["Accept-Encoding"] == "identity"
 
 def test_fmp_failure_in_the_request_raises(monkeypatch):
     """Raise ScreenerUnavailable when FMP's request fails, instead of an empty list"""
