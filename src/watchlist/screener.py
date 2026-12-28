@@ -8,6 +8,7 @@ from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field, replace
 from datetime import date, datetime
 from zoneinfo import ZoneInfo
+import json
 import math
 import time
 
@@ -18,8 +19,9 @@ import yfinance as yf
 
 #Local Imports
 import credentials
-from config.constants import (FMP_TIMEOUT_SECONDS, MAX_RETRIES, RELATIVE_VOLUME_INTERVAL,
-                              RELATIVE_VOLUME_LOOKBACK_DAYS, RETRY_BACKOFF_SECONDS, YFINANCE_TIMEOUT_SECONDS)
+from config.constants import (FMP_MAX_BYTES, FMP_TIMEOUT_SECONDS, MAX_RETRIES, RELATIVE_VOLUME_INTERVAL,
+                              RELATIVE_VOLUME_LOOKBACK_DAYS, RETRY_BACKOFF_SECONDS, SCREENER_MAX_GAINERS,
+                              YFINANCE_TIMEOUT_SECONDS)
 from data import NEW_YORK
 from logger import health_log, routine_log
 from storage.fills import fits_ticker
@@ -37,7 +39,10 @@ CHANGE = "change"
 RELATIVE_VOLUME = "relative_volume"
 FLOAT = "float"
 LOOKUP_FAILED = "lookup_failed"
+TOO_MANY = "too_many"
 MIN_FAILED_FOR_OUTAGE = 2
+READ_CHUNK_BYTES = 1
+ERROR_TEXT_BYTES = 300
 
 class ScreenerUnavailable(Exception):
     """FMP or yfinance didn't answer, so the screen can't tell a quiet day from an outage; the run is tried again"""
@@ -65,8 +70,9 @@ class Candidate:
 class Screened:
     """One screen's hits in FMP's order, the candidates skipped by cause, how many lookups ran, and every candidate
 
-    Skip causes: unreadable, yfinance, error, out_of_time, no_ratio (a relative volume that can't be worked out yet,
-    saved as its own rejection, never counted as failed). Failed lookups count as run.
+    Skip causes: unreadable, yfinance, error, out_of_time, too_many (FMP entries past SCREENER_MAX_GAINERS, never
+    judged), no_ratio (a relative volume that can't be worked out yet, saved as its own rejection, never counted as
+    failed). Failed lookups count as run.
     """
     hits: tuple = ()
     skipped: dict = field(default_factory=dict)
@@ -88,10 +94,53 @@ class Screened:
         """Return the candidates left unchecked at the time limit"""
         return self.skipped.get(OUT_OF_TIME, 0)
 
+def _read_json(response, endpoint: str, deadline: float, clock) -> object:
+    """Return a streamed answer's JSON, or None (logged) past FMP_MAX_BYTES or the deadline, or when it isn't JSON"""
+    body = bytearray()
+    for piece in response.iter_content(chunk_size=READ_CHUNK_BYTES):
+        body += piece
+        if len(body) > FMP_MAX_BYTES:
+            health_log.error(f"FMP '{endpoint}' answered with more than {FMP_MAX_BYTES} bytes")
+            return None
+        if clock() > deadline:
+            health_log.error(f"FMP '{endpoint}' was still answering at its time limit")
+            return None
+    try:
+        return json.loads(body)
+    except (ValueError, RecursionError):
+        health_log.error(f"FMP '{endpoint}' answered status {response.status_code} with invalid JSON")
+        return None
+
+def _error_text(response, deadline: float, clock) -> str:
+    """Return the start of a failed answer's text, up to ERROR_TEXT_BYTES or the deadline, or why it can't be read"""
+    text = bytearray()
+    try:
+        for piece in response.iter_content(chunk_size=READ_CHUNK_BYTES):
+            text += piece
+            if len(text) >= ERROR_TEXT_BYTES or clock() > deadline:
+                break
+    except requests.exceptions.RequestException as error:
+        return f"(unreadable: {type(error).__name__})"
+    return text.decode(errors="replace")
+
 def _get(endpoint: str, max_seconds: float, clock) -> object:
     """Return FMP's parsed JSON from an endpoint, or None when it didn't answer within max_seconds, retries included"""
     fmp_api_key = credentials.require("FMP_API_KEY")
+    pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="screener-fmp")
+    try:
+        asked = pool.submit(_ask, endpoint, fmp_api_key, max_seconds, clock)
+        done, _ = wait([asked], timeout=max_seconds)
+        if done:
+            return asked.result()
+        health_log.error(f"FMP '{endpoint}' was still answering at its {max_seconds}s limit")
+        return None
+    finally:
+        pool.shutdown(wait=False)
+
+def _ask(endpoint: str, fmp_api_key: str, max_seconds: float, clock) -> object:
+    """Return FMP's parsed JSON from an endpoint, or None (logged) when it gave none within max_seconds, retries included"""
     url = f"{BASE_URL}/{endpoint}"
+    headers = {"apikey": fmp_api_key, "Accept-Encoding": "identity"}
     deadline = clock() + max_seconds
     for attempt in range(1, MAX_RETRIES + 1):
         timeout = min(FMP_TIMEOUT_SECONDS, deadline - clock())
@@ -99,18 +148,15 @@ def _get(endpoint: str, max_seconds: float, clock) -> object:
             health_log.error(f"FMP '{endpoint}' had no time left of its {max_seconds}s limit")
             return None
         try:
-            response = requests.get(url, headers={"apikey": fmp_api_key}, timeout=timeout)
-            response.raise_for_status()
-            return response.json()
-        except requests.exceptions.HTTPError as error:
-            status = error.response.status_code
-            if status != 429 and status < 500:
-                health_log.error(f"FMP '{endpoint}' failed with status {status}: {error.response.text[:300]}")
-                return None
-            failure = f"returned {status}"
-        except requests.exceptions.JSONDecodeError:
-            health_log.error(f"FMP '{endpoint}' answered with invalid JSON")
-            return None
+            with requests.get(url, headers=headers, timeout=timeout, stream=True) as response:
+                status = response.status_code
+                if status < 400:
+                    return _read_json(response, endpoint, deadline, clock)
+                if status != 429 and status < 500:
+                    health_log.error(f"FMP '{endpoint}' failed with status {status}: "
+                                     f"{_error_text(response, deadline, clock)!r}")
+                    return None
+                failure = f"returned {status}"
         except requests.exceptions.RequestException as error:
             failure = f"failed ({error})"
         wait = RETRY_BACKOFF_SECONDS * attempt
@@ -298,6 +344,10 @@ def screen(filters: dict, max_seconds: float, float_workers: int, *, gainers=get
     skipped = {}
     skip = lambda cause, count=1: skipped.__setitem__(cause, skipped.get(cause, 0) + count)
     entries = gainers(max_seconds)
+    if len(entries) > SCREENER_MAX_GAINERS:
+        health_log.warning(f"Screener judges only the first {SCREENER_MAX_GAINERS} of FMP's {len(entries)} gainers")
+        skip(TOO_MANY, len(entries) - SCREENER_MAX_GAINERS)
+        entries = entries[:SCREENER_MAX_GAINERS]
     records = {}
     for entry in entries:
         try:

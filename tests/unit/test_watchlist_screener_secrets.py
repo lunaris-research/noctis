@@ -13,13 +13,17 @@ from config.constants import DEFAULT_FILTERS
 from credentials import MissingSecret
 
 class EmptyGainers:
-    """Stands in for FMP's answer: no gainers today"""
+    """Stands in for FMP's streamed answer: no gainers today"""
+    status_code = 200
 
-    def raise_for_status(self):
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc_info):
         pass
 
-    def json(self):
-        return []
+    def iter_content(self, chunk_size=1):
+        yield b"[]"
 
 class FakeGet:
     """Stands in for requests.get: keeps each call's headers and answers with no gainers"""
@@ -27,7 +31,7 @@ class FakeGet:
     def __init__(self):
         self.headers = []
 
-    def __call__(self, url, params=None, headers=None, timeout=None):
+    def __call__(self, url, params=None, headers=None, timeout=None, stream=False):
         self.headers.append(headers)
         return EmptyGainers()
 
@@ -39,7 +43,7 @@ def test_screener_sends_the_key_from_the_secret_store(monkeypatch, use_secrets):
 
     screened = screener.screen(DEFAULT_FILTERS, 30, 1)
 
-    assert (screened.hits, get.headers) == ((), [{"apikey": "fake-fmp-key"}])
+    assert (screened.hits, get.headers[0]["apikey"]) == ((), "fake-fmp-key")
 
 def test_missing_key_stops_the_screen_before_any_request(monkeypatch, use_secrets):
     """Raise MissingSecret without calling FMP, so the watchlist job fails and retries next tick"""
