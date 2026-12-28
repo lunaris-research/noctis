@@ -170,7 +170,7 @@ def install_excepthook():
     threading.excepthook = _write_uncaught_in_thread
 
 mask_filter = RedactFilter()
-error_handler = RotatingFileHandler(LOG_DIR / "errors.log", maxBytes=5000000, backupCount=3)
+error_handler = RotatingFileHandler(LOG_DIR / "errors.log", maxBytes=5000000, backupCount=3, encoding="utf-8")
 error_handler.setLevel(logging.WARNING)
 error_handler.setFormatter(formatter)
 error_handler.addFilter(mask_filter)
@@ -194,7 +194,7 @@ def get_logger(name):
         log_path = LOG_DIR / f"{name}.log"
         logger.setLevel(logging.INFO)
 
-        handler = RotatingFileHandler(log_path, maxBytes=5000000, backupCount=3)
+        handler = RotatingFileHandler(log_path, maxBytes=5000000, backupCount=3, encoding="utf-8")
         handler.setFormatter(formatter)
         handler.addFilter(mask_filter)
 
