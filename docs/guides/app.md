@@ -232,7 +232,7 @@ The full list with each fallback is the table in section 3a; the screener's sett
 | An absolute path | That folder |
 | A folder that can't be created or written, or that takes no new files | `logs/`, with a warning in the console and `errors.log`; the bot and fill stream list it in their startup alert, the watchdog in its settings alert. The warning names only the variable and the error type, never the path |
 
-Every process on a machine (bot, fill stream, watchdog, scheduler) should see the same value: `watchdog.log` and the failed-message logs are read back by later runs. Every log file hides masked values, wherever the folder is. The tests set it to `noctis_test_logs` in the system's temporary folder before anything is imported (`tests/__init__.py`), so a test run never writes into `logs/`.
+Every process on a machine (bot, fill stream, watchdog, scheduler) should see the same value: `watchdog.log` and the failed-message logs are read back by later runs. Every log file hides masked values, wherever the folder is, and is written as UTF-8, so a line with a character outside the Windows code page (like `→`) is kept whole on every machine. The tests set it to `noctis_test_logs` in the system's temporary folder before anything is imported (`tests/__init__.py`), so a test run never writes into `logs/`.
 
 ---
 
