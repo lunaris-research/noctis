@@ -22,7 +22,7 @@ FALLBACKS = {"BUY_ORDER": BUY_ORDERS[0], "STRATEGY_PRIORITY": (), "MARKET_DATA_P
              "PREMARKET_JOB_TIME": "09:00", "NOTIFY_FAILED_REPORT_TIME": "16:30", "OVERRUN_ALERT_COUNT": 3,
              "CALENDAR_MARGIN_DAYS": 10, "ENTRY_MODEL": PassAll.NAME, "HEALTH_ROLLUP_TIME": "02:00",
              "HEALTH_RAW_DAYS": 14, "DB_FULL_ALERT_PCT": 80, "DB_FULL_CLEAR_PCT": 75,
-             "HEALTH_QUERY_SECONDS": 10, "WATCHDOG_START": "09:00", "WATCHDOG_END": "16:30",
+             "HEALTH_QUERY_SECONDS": 10, "DB_LOCK_WAIT_SECONDS": 30, "WATCHDOG_START": "09:00", "WATCHDOG_END": "16:30",
              "WATCHDOG_STALE_MINUTES": 5, "ORDERS_PROBE_SECONDS": 5, "DIGEST_MINUTES": 60,
              "SUMMARY_LATEST_TIME": "18:00", "SCREEN_RUN_MINUTES": (0, 15), "SCREEN_RETRY_MINUTES": 15,
              "SCREENER_MAX_SECONDS": 30, "SCREENER_FLOAT_WORKERS": 4, "SCREENER_VERSION": "2.0.0", "LABEL_TIME_FRAME": "1Min",
@@ -40,6 +40,7 @@ LABEL_RETRY_DAYS_MAX = 365
 TRADING_ACCOUNT_MAX_CALLS_MIN = math.ceil(1 / min(FALLBACKS["TRADING_CALL_SHARES"].values()))
 TRADING_ACCOUNT_MAX_CALLS_MAX = 10_000
 SCREENER_FLOAT_WORKERS_MAX = 16
+DB_LOCK_WAIT_MAX_SECONDS = 3600
 TIME_FORMAT = "%H:%M"
 
 @dataclass(frozen=True)
@@ -60,6 +61,7 @@ class AppSettings:
     db_full_alert_pct: float = 80
     db_full_clear_pct: float = 75
     health_query_seconds: int = 10
+    db_lock_wait_seconds: int = 30
     orders_probe_seconds: int = 5
     digest_minutes: int = 60
     summary_latest_time: time = time(18, 0)
@@ -91,10 +93,11 @@ class AppSettings:
 
 @dataclass(frozen=True)
 class WatchdogSettings:
-    """The watchdog's settings after its check: its weekday New York window and its heartbeat age limit"""
+    """The watchdog's settings after its check: its weekday New York window, its heartbeat age limit and lock wait"""
     start: time
     end: time
     stale_minutes: int
+    db_lock_wait_seconds: int = 30
 
 def configured() -> dict:
     """Return the checked settings as constants.py has them
@@ -275,6 +278,7 @@ def check_app_settings(raw: dict, *, environment: str, profiles: dict = MARKET_D
                               f"{raw.get('DB_FULL_ALERT_PCT')}; using {full_pct} and {clear_pct}")
     query_seconds = check.pick("HEALTH_QUERY_SECONDS", lambda value: _is_int(value) and value >= 1,
                                "a whole number of 1 or more")
+    lock_wait = _pick_lock_wait(check)
     probe_seconds = check.pick("ORDERS_PROBE_SECONDS",
                                lambda value: _is_int(value) and 1 <= value <= ORDERS_PROBE_MAX_SECONDS,
                                f"a whole number from 1 to {ORDERS_PROBE_MAX_SECONDS}")
@@ -319,7 +323,8 @@ def check_app_settings(raw: dict, *, environment: str, profiles: dict = MARKET_D
                            overrun_alert_count=overruns, calendar_margin_days=margin, entry_model=entry_model,
                            health_rollup_time=_parse_time(rollup), health_raw_days=raw_days,
                            db_full_alert_pct=full_pct, db_full_clear_pct=clear_pct,
-                           health_query_seconds=query_seconds, orders_probe_seconds=probe_seconds,
+                           health_query_seconds=query_seconds, db_lock_wait_seconds=lock_wait,
+                           orders_probe_seconds=probe_seconds,
                            digest_minutes=digest_minutes, summary_latest_time=_parse_time(latest),
                            screen_run_minutes=tuple(runs), screen_retry_minutes=retry, screener_max_seconds=max_seconds,
                            screener_float_workers=float_workers, screener_version=version,
@@ -345,11 +350,17 @@ def check_watchdog_settings(raw: dict) -> tuple:
     end = _parse_time(check.pick("WATCHDOG_END", lambda value: _parse_time(value) is not None, "a time as HH:MM"))
     stale = check.pick("WATCHDOG_STALE_MINUTES", lambda value: _is_int(value) and value >= 1,
                        "a whole number of 1 or more")
+    lock_wait = _pick_lock_wait(check)
     if start >= end:
         check.problems.append(f"WATCHDOG_START {start:%H:%M} isn't before WATCHDOG_END {end:%H:%M}; using "
                               f"{FALLBACKS['WATCHDOG_START']!r} - {FALLBACKS['WATCHDOG_END']!r}")
         start, end = _parse_time(FALLBACKS["WATCHDOG_START"]), _parse_time(FALLBACKS["WATCHDOG_END"])
-    return WatchdogSettings(start=start, end=end, stale_minutes=stale), check.problems
+    return WatchdogSettings(start=start, end=end, stale_minutes=stale, db_lock_wait_seconds=lock_wait), check.problems
+
+def _pick_lock_wait(check: _Checker) -> int:
+    """Return DB_LOCK_WAIT_SECONDS, or its fallback with the problem noted"""
+    return check.pick("DB_LOCK_WAIT_SECONDS", lambda value: _is_int(value) and 1 <= value <= DB_LOCK_WAIT_MAX_SECONDS,
+                      f"a whole number from 1 to {DB_LOCK_WAIT_MAX_SECONDS}")
 
 def _build_entry_model(name: str, entry_models: dict, problems: list):
     """Return the entry model built from entry_models, or pass_all with the problem noted when it can't be built"""

@@ -19,7 +19,7 @@ A guide to the exits module: how a position gets sold safely, when day positions
 | `exits/sweep.py` | `run_exits`: once per cycle, find every position that has to close **now** and close each. |
 | `exits/watch.py` | `ExitWatch`: what the exits remember between cycles (closes in progress, alerts already sent). |
 | `exits/shares.py` | `ShareBook`: the cycle's one Alpaca share count, read once, lowered by every sell, and the tickers spent this cycle. |
-| `storage/exits.py` | The queries: open positions by holding type, closes in progress, a position's orders, open day buys, the orders a started close still has to cancel. Also saves a close's start. |
+| `storage/exits.py` | The queries: open positions by holding type, closes in progress, a position's orders, open day buys, the orders a started close still has to cancel. Also checks that a close's rows aren't held (`check_close_rows`) and saves a close's start. |
 | `data/market_calendar.py` | `session_times`: today's real open and close (early closes included); `is_market_open`: the one regular-hours rule. |
 | `config/constants.py` | `END_OF_DAY_CLOSE_MINUTES`, `CANCEL_WAIT_SECONDS`, `CLOSING_ALERT_MINUTES`. |
 
@@ -106,6 +106,8 @@ Closing position 42 (momentum AAPL, end_of_day): database 10, its orders 6, Alpa
 ```
 
 ### Step 2: saving the start
+
+**Its rows are checked first.** `close_position` reads the rows its sell writes or refers to (the position, its strategy and ticker, the orders it cancels) with a locking read (`check_close_rows`). A row another connection holds longer than `DB_LOCK_WAIT_SECONDS` fails the close with a lock timeout before anything is cancelled, so the stop and target keep working and the next sweep tries again. Without the check, the cancels would go out and the sell's insert would then fail on the held row, leaving the position with no stop.
 
 Once the first cancel goes out, the position may have no stop. If the bot restarted right then and remembered nothing, a swing position would sit unprotected until its strategy sold it. So just before the first cancel, `close_position` commits three columns on the position's row (`save_close_start`):
 
@@ -276,7 +278,8 @@ The fill stream books the sell's fill and closes the position (`docs/guides/fill
 | Sell rejected (e.g. halted) | Retried every minute **without waiting for a new signal**, also the next day; the position is found again by its rejected sell row | `place_order`'s rejection alert, then the 3-minute alert |
 | A close hits a bug or a database error | Rolled back; the other positions still close; retried every minute | Critical once per position, one recovery once its close goes through to Alpaca (`sent`, `nothing_to_sell`, `rejected`, `unknown`; not while it only waits) |
 | The bot restarts halfway through a close | The first sweep finds the saved start and finishes the close; buys stay blocked until its cancels are saved | The 3-minute alert, if it has been running that long |
-| A close's start can't be saved | The close goes on; a restart before the sell row is saved would forget it | Critical once per position, one more when it no longer matters |
+| A close's start can't be saved | The close goes on; a restart before the sell row is saved would forget it. A lost connection or a lock timeout stops the close before anything is cancelled instead | Critical once per position, one more when it no longer matters |
+| A row the close needs is held by another connection | Stopped before anything is cancelled (lock timeout after `DB_LOCK_WAIT_SECONDS`); the other positions still close; retried every minute | As a close's database error |
 | Alpaca has no record of an order the close waits for | After 3 minutes in a row it's saved as `not_sent` and the shares are sold | Critical once per order, one more if Alpaca has it after all |
 | A buy fill arrives after the close finished | The position opens again (`docs/guides/fill_stream.md` section 3g). If its close had a saved start, that start moves to now and the next sweep sells the shares | Critical once, from the fill; it says whether the bot sells them |
 | A signal sell handed over yesterday that the bot never touched (no cancel started, every exit leg still working) | Dropped at today's open: its stop and target still work; the strategy sells it if it signals again. Touched, or a leg not working: retried | Health, once, only when dropped |

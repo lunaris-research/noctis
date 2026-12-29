@@ -18,9 +18,10 @@ from storage.connections import is_duplicate_error
 from storage.fills import (TICKER_LENGTH, UNTRACKED_PREFIX, add_to_position, close_position, fill_seen,
                            find_order_row, fits_ticker, get_entry_defaults, get_last_sell,
                            get_open_positions_for_ticker, get_order_position, get_position, get_position_totals,
-                           get_strategy_id, insert_position, insert_trade, lock_position, raise_requested_quantity,
-                           reopen_position, save_broker_event, set_legs_position, set_order_position,
-                           set_order_price_from_trades, trade_exists, update_order_from_broker)
+                           get_strategy_id, insert_position, insert_trade, lock_open_positions_for_ticker,
+                           lock_position, raise_requested_quantity, reopen_position, save_broker_event,
+                           set_legs_position, set_order_position, set_order_price_from_trades, trade_exists,
+                           update_order_from_broker)
 from storage.orders import insert_order, save_rejection
 from storage.watchlist import get_or_create_ticker
 
@@ -112,6 +113,7 @@ def _record_buy_fill(conn, order: dict, update, alerts: list, now: datetime):
 
 def _position_for_manual_sell(conn, order: dict, update, alerts: list) -> int | None:
     """Pick the position a manual sell takes shares from: a manual one first, else the oldest open one"""
+    lock_open_positions_for_ticker(conn, order["ticker_id"])
     positions = get_open_positions_for_ticker(conn, order["ticker_id"])
     if not positions:
         alerts.append(Alert("critical", f"Manual sell of {update.fill_quantity} {update.ticker} "

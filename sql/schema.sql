@@ -3,6 +3,10 @@ SET ANSI_NULLS ON;
 SET QUOTED_IDENTIFIER ON;
 GO
 
+-- Reads see the last committed rows instead of waiting on writes, as on Azure SQL; fails if another connection is open.
+ALTER DATABASE CURRENT SET READ_COMMITTED_SNAPSHOT ON WITH NO_WAIT;
+GO
+
 CREATE TABLE strategies
 (
     strategy_id          INT IDENTITY(1,1) NOT NULL,

@@ -133,8 +133,11 @@ class FillStream:
         except CONNECT_ERRORS as error:
             self._drop_stream_connection()
             trades_log.error(f"Couldn't save an unreadable trade update: {error}")
+            where = f"it couldn't be saved ({type(error).__name__}), so it's only in trades.log"
+        else:
+            where = "saved raw in broker_events"
         self.send_alerts([Alert("critical", f"The fill stream got a message it couldn't read (event "
-                                       f"{data.get('event')!r}); saved raw in broker_events.")])
+                                       f"{data.get('event')!r}); {where}.")])
 
     async def _on_message(self, message: dict):
         """Pass one stream message's data part to handle_message"""

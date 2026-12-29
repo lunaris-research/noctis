@@ -21,6 +21,54 @@ class DatabaseNotConfigured(Exception):
     """Raised by get_connection when a database setting is missing, blank or not a value it can use"""
 
 CONNECT_ERRORS = (pyodbc.Error, credentials.MissingSecret, DatabaseNotConfigured)
+MS_PER_SECOND = 1000
+
+_lock_wait_seconds = None
+"""DB_LOCK_WAIT_SECONDS once a process start set it; None gives connections no limit"""
+
+def set_lock_wait(seconds: int):
+    """Give every connection get_connection opens from now on this lock wait
+
+    Parameters:
+        seconds (int): DB_LOCK_WAIT_SECONDS, already checked
+    """
+    global _lock_wait_seconds
+    _lock_wait_seconds = seconds
+
+def apply_lock_wait(conn, seconds: int):
+    """Make a statement on conn that waits longer than seconds for a lock fail with error 1222 instead
+
+    Parameters:
+        conn (Connection): An open database connection
+        seconds (int): How long a statement may wait for another connection's lock
+    """
+    conn.execute(f"SET LOCK_TIMEOUT {int(seconds) * MS_PER_SECOND}")
+
+def _limit_lock_wait(conn):
+    """Apply the lock wait set_lock_wait set; a connection that can't take it is closed, then its error raised"""
+    if _lock_wait_seconds is None:
+        return
+    try:
+        apply_lock_wait(conn, _lock_wait_seconds)
+    except pyodbc.Error:
+        try:
+            conn.close()
+        except pyodbc.Error as error:
+            db_log.warning(f"Couldn't close a connection that didn't take the lock wait: {error}")
+        raise
+
+def row_versioning_on(conn) -> bool | None:
+    """Check whether the database reads with row versioning (READ_COMMITTED_SNAPSHOT)
+
+    Parameters:
+        conn (Connection): An open database connection
+
+    Returns:
+        True or False, or None when the database's row can't be seen
+    """
+    row = conn.cursor().execute("SELECT is_read_committed_snapshot_on FROM sys.databases "
+                                "WHERE database_id = DB_ID()").fetchone()
+    return None if row is None else bool(row[0])
 
 def is_connection_error(e) -> bool:
     """Check whether a database error means the connection is gone or unusable (link failure, timeout, driver)
@@ -34,6 +82,17 @@ def is_connection_error(e) -> bool:
         True if the connection failed
     """
     return isinstance(e, (pyodbc.OperationalError, pyodbc.InterfaceError))
+
+def is_lock_timeout(error: Exception) -> bool:
+    """Check whether a caught error is SQL Server's lock timeout (1222): a statement waited past the lock wait
+
+    Parameters:
+        error (Exception): The caught error, of any kind
+
+    Returns:
+        True only for a pyodbc.Error numbered 1222
+    """
+    return isinstance(error, pyodbc.Error) and "(1222)" in str(error)
 
 def is_duplicate_error(e):
     """Check whether a database error is a UNIQUE violation
@@ -125,8 +184,8 @@ def database_setting_problems(environ=os.environ) -> list:
 def get_connection(*, login_seconds: int | None = None, log_failure: bool = True):
     """Open a database connection from the DB_* settings in the settings file and DB_PASSWORD from credentials
 
-    Every value but DB_TRUST_SERVER_CERT is braced, so a ; or } inside one can't add connection keywords. The
-    caller closes it.
+    Every value but DB_TRUST_SERVER_CERT is braced, so a ; or } inside one can't add connection keywords. It gets the
+    lock wait set_lock_wait set. The caller closes it.
 
     Parameters:
         login_seconds (int | None): How long the login may take; None leaves the driver's default
@@ -157,9 +216,10 @@ def get_connection(*, login_seconds: int | None = None, log_failure: bool = True
             f"TrustServerCertificate={_setting(os.environ, 'DB_TRUST_SERVER_CERT').lower()};",
             timeout=login_seconds or 0,
         )
+        _limit_lock_wait(conn)
         db_log.debug(f"Connected to {database} on {server}")
     except pyodbc.Error as e:
         if log_failure:
-            db_log.error(f"Failure to connect {database} on {server}. Message: {e}")
+            db_log.error(f"Failure to connect or set the lock wait on {database} on {server}. Message: {e}")
         raise
     return conn

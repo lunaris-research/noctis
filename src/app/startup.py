@@ -25,7 +25,7 @@ from monitoring import EmptyReader, RestartReason, read_restart_reason, restart_
 from monitoring import start as start_health_reader
 from notifications import configure as configure_notifications
 from notifications import send
-from storage.connections import get_connection
+from storage.connections import get_connection, row_versioning_on, set_lock_wait
 from storage.events import BOT_CRASHED, BOT_STARTED, BOT_STOPPED, SETTINGS_PROBLEM, insert_bot_event
 
 RESTART_REASON = "restart_reason"
@@ -33,6 +33,9 @@ NEEDS_A_LOOK = ("crash", "unknown")
 CRASH_DETAILS_CHARS = 500
 NOTIFICATIONS_PROBLEM = "notifications_problem"
 STARTUP_STEP_FAILED = "startup_step_failed"
+ROW_VERSIONING_OFF = ("The database reads without row versioning (READ_COMMITTED_SNAPSHOT is off): reads wait on other "
+                      "connections' writes, and a lock held longer than DB_LOCK_WAIT_SECONDS fails them. Run migration "
+                      "027 with the bot, the fill stream and the watchdog stopped.")
 REPO_DIR = Path(__file__).resolve().parent.parent.parent
 COMMIT_PATTERN = re.compile(r"[0-9a-f]{40}")
 UNKNOWN_COMMIT = "unknown"
@@ -85,7 +88,7 @@ def build_strategies(classes: list) -> tuple:
 
 def start_process(process: str, env: Environment, *, token: str | None, git_commit: str, connect=get_connection,
                   notify=send, raw: dict | None = None, extra_problems=(), configure=configure_notifications,
-                  start_monitor=start_health_reader, routes: dict = DISCORD_ROUTES) -> tuple:
+                  start_monitor=start_health_reader, routes: dict = DISCORD_ROUTES, lock_wait=set_lock_wait) -> tuple:
     """Start one process the same way for the bot and the fill stream
 
     A failure here is logged and alerted; it never stops the process.
@@ -103,11 +106,13 @@ def start_process(process: str, env: Environment, *, token: str | None, git_comm
         configure (callable): Sets up notifications, like notifications.configure
         start_monitor (callable): Starts the health reader, like monitoring.start
         routes (dict): DISCORD_ROUTES
+        lock_wait (callable): Gives every new database connection the checked lock wait, like set_lock_wait
 
     Returns:
         (AppSettings, the health reader; an EmptyReader when it couldn't start)
     """
     settings, problems = check_app_settings(configured() if raw is None else raw, environment=env.name)
+    lock_wait(settings.db_lock_wait_seconds)
     problems = list(extra_problems) + problems
     try:
         routing = configure(env.discord, token, routes, process=process)
@@ -121,6 +126,7 @@ def start_process(process: str, env: Environment, *, token: str | None, git_comm
         notify("critical", "Startup found problems; bad settings use safe values and bad Discord routes are "
                            "skipped:\n- " + "\n- ".join(listed))
     reason = _record_start(process, env.label, git_commit, problems, routing, connect, notify)
+    _check_row_versioning(connect, notify)
     notify("routine", f"Noctis {process} started: {env.trading_mode.upper()} · {env.name} · data plan "
                       f"{settings.market_data_plan} · commit {git_commit[:12]} · restart: {reason.text}.")
     if reason.kind in NEEDS_A_LOOK:
@@ -179,6 +185,23 @@ def _record_start(process, label, git_commit, problems, routing, connect, notify
         notify("critical", f"Couldn't record the {process} startup in bot_events: {type(error).__name__}: {error}. "
                            "It keeps going; the next steps try the database again.")
     return reason
+
+def _check_row_versioning(connect, notify):
+    """Alert health when the database reads without row versioning; a check that can't tell is only logged"""
+    try:
+        conn = connect()
+        try:
+            on = row_versioning_on(conn)
+        finally:
+            conn.close()
+    except Exception as error:
+        on, problem = None, f"{type(error).__name__}: {error}"
+    else:
+        problem = "its row in sys.databases can't be seen"
+    if on is None:
+        health_log.warning(f"Couldn't tell whether the database reads with row versioning: {problem}")
+    elif not on:
+        notify("health", ROW_VERSIONING_OFF)
 
 def _startup_step(services: Services, key: str, broken: str, next_step: str, action):
     """Run one startup step once; a failure is logged, alerted and saved in bot_events, and startup goes on"""

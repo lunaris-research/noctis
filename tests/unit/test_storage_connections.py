@@ -10,7 +10,8 @@ import pytest
 #Local Imports
 from credentials import MissingSecret
 from storage.connections import (CONNECT_ERRORS, DatabaseNotConfigured, database_setting_problems, get_connection,
-                                 is_connection_error, is_duplicate_error, is_lost_connection, rollback_quietly)
+                                 is_connection_error, is_duplicate_error, is_lock_timeout, is_lost_connection,
+                                 rollback_quietly, set_lock_wait)
 
 DB_SETTINGS = {"DB_SERVER": "localhost\\SQLEXPRESS", "DB_NAME": "noctis_dev", "DB_USER": "noctis_bot",
                "DB_TRUST_SERVER_CERT": "yes"}
@@ -22,13 +23,36 @@ class FakeConnect:
         self.strings = []
         self.timeouts = []
         self.error = None
+        self.connection = "connection"
 
     def __call__(self, text, timeout=0):
         self.strings.append(text)
         self.timeouts.append(timeout)
         if self.error is not None:
             raise self.error
-        return "connection"
+        return self.connection
+
+class FakeConnection:
+    """An open connection that keeps each statement it's given, and raises error on execute when set"""
+
+    def __init__(self, error=None, close_error=None):
+        self.statements = []
+        self.error = error
+        self.close_error = close_error
+        self.closed = False
+
+    def execute(self, statement):
+        self.statements.append(statement)
+        if self.error is not None:
+            raise self.error
+
+    def close(self):
+        self.closed = True
+        if self.close_error is not None:
+            raise self.close_error
+
+LOCK_TIMEOUT = pyodbc.ProgrammingError("42000", "[42000] [Microsoft][ODBC Driver 18 for SQL Server][SQL Server]Lock "
+                                                "request time out period exceeded. (1222) (SQLExecDirectW)")
 
 def database_settings(monkeypatch):
     """Set the non-secret database settings the way the settings file does, and fake pyodbc.connect"""
@@ -83,7 +107,9 @@ def test_to_db_time_rejects_naive():
                                          (pyodbc.ProgrammingError("42000", "truncated"), False),
                                          (pyodbc.DataError("22001", "too long"), False),
                                          (pyodbc.IntegrityError("23000", "duplicate"), False),
-                                         (pyodbc.Error("HY000", "general"), False)])
+                                         (pyodbc.Error("HY000", "general"), False),
+                                         (pyodbc.ProgrammingError("42000", "[SQL Server]Lock request time out period "
+                                                                           "exceeded. (1222)"), False)])
 def test_connection_errors_are_told_apart_from_data_errors(error, lost):
     """Call only a lost or unusable connection a connection error; errors about the data are not"""
     assert is_connection_error(error) is lost
@@ -95,6 +121,14 @@ def test_connection_errors_are_told_apart_from_data_errors(error, lost):
 def test_only_a_database_error_about_the_link_is_a_lost_connection(error, lost):
     """Call any error a lost connection only when it's a database error about the connection"""
     assert is_lost_connection(error) is lost
+
+@pytest.mark.parametrize("error, timed_out", [(LOCK_TIMEOUT, True),
+                                              (pyodbc.OperationalError("08S01", "link failure"), False),
+                                              (pyodbc.ProgrammingError("42000", "denied"), False),
+                                              (RuntimeError("(1222)"), False)])
+def test_lock_timeout_is_a_database_error_numbered_1222(error, timed_out):
+    """Call only a database error with SQL Server's number 1222 a lock timeout"""
+    assert is_lock_timeout(error) is timed_out
 
 class DeadConnection:
     """A connection whose rollback fails, as it does once the link is gone"""
@@ -139,6 +173,54 @@ def test_login_seconds_become_the_drivers_login_timeout(monkeypatch, use_secrets
     get_connection()
 
     assert connect.timeouts == [7, 0]
+
+def test_connection_gets_no_lock_wait_until_one_is_set(monkeypatch, use_secrets):
+    """Send nothing after connecting while no lock wait is set (a script that never starts a process)"""
+    connect = database_settings(monkeypatch)
+    connect.connection = FakeConnection()
+    use_secrets({"DB_PASSWORD": "fake-db-password"})
+
+    get_connection()
+
+    assert connect.connection.statements == []
+
+def test_set_lock_wait_is_sent_on_every_new_connection_in_milliseconds(monkeypatch, use_secrets):
+    """Limit how long each new connection waits for a lock, so a blocked statement fails instead of hanging"""
+    connect = database_settings(monkeypatch)
+    connect.connection = FakeConnection()
+    use_secrets({"DB_PASSWORD": "fake-db-password"})
+    set_lock_wait(30)
+
+    conn = get_connection()
+    get_connection()
+
+    assert conn is connect.connection
+    assert connect.connection.statements == ["SET LOCK_TIMEOUT 30000"] * 2
+
+def test_connection_that_cant_take_the_lock_wait_is_closed_and_raises(monkeypatch, use_secrets):
+    """Close a connection whose lock wait couldn't be set and raise, so no connection runs without its limit"""
+    connect = database_settings(monkeypatch)
+    connect.connection = FakeConnection(error=pyodbc.OperationalError("08S01", "Communication link failure"))
+    use_secrets({"DB_PASSWORD": "fake-db-password"})
+    set_lock_wait(30)
+
+    with pytest.raises(pyodbc.OperationalError):
+        get_connection()
+
+    assert connect.connection.closed
+
+def test_lock_wait_error_survives_a_close_that_fails_and_is_logged_as_such(monkeypatch, use_secrets, caplog):
+    """Raise the lock wait's own error when closing the connection fails too, and log that the lock wait failed"""
+    connect = database_settings(monkeypatch)
+    connect.connection = FakeConnection(error=pyodbc.ProgrammingError("42000", "set failed"),
+                                        close_error=pyodbc.OperationalError("08S01", "Communication link failure"))
+    use_secrets({"DB_PASSWORD": "fake-db-password"})
+    set_lock_wait(30)
+
+    with pytest.raises(pyodbc.ProgrammingError, match="set failed"):
+        get_connection()
+
+    assert "Failure to connect or set the lock wait" in caplog.text
 
 @pytest.mark.parametrize("log_failure, lines", [(True, 1), (False, 0)])
 def test_failed_connect_is_logged_unless_the_caller_logs_it_itself(monkeypatch, use_secrets, caplog, log_failure,

@@ -326,6 +326,18 @@ def test_manual_sell_closes_the_oldest_bot_position_as_manual(bot_conn, strategy
     position, = positions(bot_conn)
     assert (position.status, position.exit_reason, position.realized_pnl) == ("closed", "manual", Decimal("0.3000"))
 
+def test_ticker_positions_are_locked_before_a_manual_sell_picks_one(bot_conn, strategy_id):
+    """Lock the ticker's open positions before counting their shares, so a fill another process is saving is counted"""
+    open_position(bot_conn, strategy_id)
+    log = StatementLog(bot_conn)
+
+    handle_update(log, fill("alpaca-dashboard-sell", 10, Decimal("5.03"), "exec-manual-sell", side="sell"), NOW)
+
+    locked = next(i for i, sql in enumerate(log.statements)
+                  if sql.startswith("SELECT p.position_id FROM positions p WITH (UPDLOCK"))
+    counted = next(i for i, sql in enumerate(log.statements) if sql.startswith("SELECT p.position_id, s.strategy"))
+    assert locked < counted
+
 def test_manual_sell_spanning_two_positions_is_not_recorded(bot_conn, strategy_id):
     """Alert instead of guessing when one manual sell is bigger than the position it would come from"""
     open_position(bot_conn, strategy_id, quantity=5)

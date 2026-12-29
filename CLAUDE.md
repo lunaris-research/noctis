@@ -54,6 +54,7 @@ Algorithmic day-trading bot (Python, Alpaca, Azure SQL). The owner reviews every
 - **Append-only records:** `trades`, `broker_events` and `account_activities` are never updated; a correction is a new row.
 - **Derived values live in views, never stored:** counts and P/L are calculated, so they can't drift. Power BI reads only views.
 - **UTC everywhere:** store UTC; convert to Eastern only for the schedule and for display.
+- **Row versioning:** reads see the last committed rows and never wait on writes (`READ_COMMITTED_SNAPSHOT`). A read that decides a write takes a lock first (`UPDLOCK` or `READCOMMITTEDLOCK`), and a close checks its rows before it cancels anything.
 - **Market data:** SIP volume only, closed candles only; IEX only as "where is the price now".
 
 ## Style

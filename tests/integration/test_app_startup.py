@@ -12,6 +12,7 @@ import pyodbc
 import pytest
 
 #Local Imports
+from app import startup
 from app.environment import Environment
 from app.jobs import tick
 from app.loop import StopFlag
@@ -42,12 +43,64 @@ class Configure:
         return list(self.problems)
 
 def start(conn, *, raw=None, configure=None, notes=None, connect=None, extra_problems=(), start_monitor=None,
-          env=PROD_PAPER):
+          env=PROD_PAPER, lock_wait=None):
     """Call start_process for the bot with fakes"""
     return start_process("bot", env, token="token", git_commit="c" * 40,
                          connect=connect or Connector(conn), notify=(notes or Notes()).send, raw=raw,
                          extra_problems=extra_problems, configure=configure or Configure(),
-                         start_monitor=start_monitor or (lambda process: f"reader for {process}"))
+                         start_monitor=start_monitor or (lambda process: f"reader for {process}"),
+                         lock_wait=lock_wait or (lambda seconds: None))
+
+def test_lock_wait_is_set_before_the_first_connection(bot_conn):
+    """Give every database connection the checked DB_LOCK_WAIT_SECONDS, starting with the startup record's"""
+    order, connector = [], Connector(bot_conn)
+
+    def connect(**kwargs):
+        order.append("connect")
+        return connector(**kwargs)
+
+    settings, _ = start(bot_conn, connect=connect, lock_wait=lambda seconds: order.append(("lock_wait", seconds)))
+
+    assert order[0] == ("lock_wait", settings.db_lock_wait_seconds) and "connect" in order
+
+def health(notes: Notes) -> list:
+    """Every health message sent"""
+    return [message for kind, message in notes.sent if kind == "health"]
+
+def test_start_on_a_database_with_row_versioning_says_nothing_about_it(bot_conn):
+    """Send no row-versioning alert when the database reads with row versioning (the test database does)"""
+    notes = Notes()
+
+    start(bot_conn, notes=notes)
+
+    assert [message for message in health(notes) if "row versioning" in message] == []
+
+def test_start_on_a_database_without_row_versioning_alerts_health(bot_conn, monkeypatch):
+    """Alert health when the database reads without row versioning, so reads wait on writes; the start goes on"""
+    notes = Notes()
+    monkeypatch.setattr(startup, "row_versioning_on", lambda conn: False)
+
+    settings, _ = start(bot_conn, notes=notes)
+
+    assert health(notes) == ["The database reads without row versioning (READ_COMMITTED_SNAPSHOT is off): reads wait "
+                             "on other connections' writes, and a lock held longer than DB_LOCK_WAIT_SECONDS fails "
+                             "them. Run migration 027 with the bot, the fill stream and the watchdog stopped."]
+    assert settings.cycle_seconds > 0
+
+@pytest.mark.parametrize("answer", [None, pyodbc.ProgrammingError("42000", "denied")])
+def test_row_versioning_that_cant_be_read_is_only_logged(bot_conn, monkeypatch, caplog, answer):
+    """Log, and never alert or stop, when the row-versioning check can't tell or can't run"""
+    notes = Notes()
+
+    def check(conn):
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+    monkeypatch.setattr(startup, "row_versioning_on", check)
+
+    start(bot_conn, notes=notes)
+
+    assert health(notes) == [] and "Couldn't tell whether the database reads with row versioning" in caplog.text
 
 def test_start_records_the_process_environment_and_commit(bot_conn):
     """Save one bot_started row naming the process, environment and commit, and configure notifications for it"""
@@ -77,7 +130,7 @@ def test_settings_problems_are_recorded_and_alerted_once(bot_conn):
            "PREMARKET_JOB_TIME": "09:00", "NOTIFY_FAILED_REPORT_TIME": "16:30", "OVERRUN_ALERT_COUNT": 3,
            "CALENDAR_MARGIN_DAYS": 10, "ENTRY_MODEL": "pass_all", "HEALTH_ROLLUP_TIME": "02:00",
            "HEALTH_RAW_DAYS": 14, "DB_FULL_ALERT_PCT": 80, "DB_FULL_CLEAR_PCT": 75,
-           "HEALTH_QUERY_SECONDS": 10, "ORDERS_PROBE_SECONDS": 5, "DIGEST_MINUTES": 60,
+           "HEALTH_QUERY_SECONDS": 10, "DB_LOCK_WAIT_SECONDS": 30, "ORDERS_PROBE_SECONDS": 5, "DIGEST_MINUTES": 60,
            "SUMMARY_LATEST_TIME": "18:00", "SCREEN_RUN_MINUTES": (0, 15), "SCREEN_RETRY_MINUTES": 15,
            "SCREENER_MAX_SECONDS": 30, "SCREENER_FLOAT_WORKERS": 4, "SCREENER_VERSION": "1.0.0",
            "LABEL_TIME_FRAME": "1Min",
