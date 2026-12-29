@@ -100,7 +100,8 @@ def trade_exists(conn, fill_id: str) -> bool:
 def find_order_row(conn, alpaca_order_id: str | None, client_order_id: str | None) -> dict | None:
     """Find the bot's row for an order, by Alpaca's ID first, then by client_order_id
 
-    client_order_id finds a buy whose Alpaca ID isn't saved yet (the row is saved before sending).
+    client_order_id finds a buy whose Alpaca ID isn't saved yet (the row is saved before sending). It waits for an order
+    row another connection is still saving, so a fill both processes handle at once is never saved as a second order.
 
     Parameters:
         conn (Connection): An open database connection
@@ -113,7 +114,7 @@ def find_order_row(conn, alpaca_order_id: str | None, client_order_id: str | Non
     select = ("SELECT o.order_id, o.client_order_id, o.alpaca_order_id, o.side, o.order_type, o.[status], "
               "o.requested_quantity, o.filled_quantity, o.strategy_id, s.strategy, o.ticker_id, o.signal_id, "
               "o.position_id, o.parent_order_id, o.exit_reason, o.reject_reason "
-              "FROM orders o JOIN strategies s ON s.strategy_id = o.strategy_id ")
+              "FROM orders o WITH (READCOMMITTEDLOCK) JOIN strategies s ON s.strategy_id = o.strategy_id ")
     cursor = conn.cursor()
     row = None
     if alpaca_order_id is not None:
@@ -466,6 +467,20 @@ def get_last_sell(conn, position_id: int) -> dict | None:
         (position_id,),
     ).fetchone()
     return None if row is None else {"filled_at": row.filled_at, "exit_reason": row.exit_reason}
+
+def lock_open_positions_for_ticker(conn, ticker_id: int):
+    """Hold a ticker's open position rows until the transaction ends, before a manual sell picks one
+
+    A fill of one of them another connection is saving is waited for, so the shares read next count it. Doesn't
+    commit.
+
+    Parameters:
+        conn (Connection): An open database connection
+        ticker_id (int): The ticker's id
+    """
+    conn.cursor().execute("SELECT p.position_id FROM positions p WITH (UPDLOCK, ROWLOCK) "
+                          "WHERE p.ticker_id = ? AND p.[status] = 'open' ORDER BY p.position_id",
+                          (ticker_id,)).fetchall()
 
 def get_open_positions_for_ticker(conn, ticker_id: int) -> list:
     """Return a ticker's open positions with shares held, manual positions first, then oldest first

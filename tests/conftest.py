@@ -1,8 +1,8 @@
 """
 conftest.py
-Setup shared by every test: each test starts with no secret store configured and no masked values; fake_store makes
-credentials' store read a fake, and use_secrets also configures credentials with it; use_features replaces the features;
-capture_critical keeps the critical alerts modules send instead of posting them
+Setup shared by every test: each test starts with no secret store configured, no masked values and no database lock
+wait; fake_store makes credentials' store read a fake, and use_secrets also configures credentials with it;
+use_features replaces the features; capture_critical keeps the critical alerts modules send instead of posting them
 """
 
 #Third Party Libraries
@@ -15,6 +15,7 @@ import ml
 from credentials import seam
 from credentials.stores import STORES, KeyringStore
 from ml.features import Feature
+from storage import connections
 
 FAKE_SOURCE = "keyring"
 
@@ -40,6 +41,11 @@ def fresh_secrets(monkeypatch):
     """Give each test an unconfigured secret store and an empty set of masked values"""
     monkeypatch.setattr(logger, "_masked", logger.MaskedValues())
     monkeypatch.setattr(seam, "_current", seam.Credentials())
+
+@pytest.fixture(autouse=True)
+def no_lock_wait(monkeypatch):
+    """Give each test connections with no lock wait, so one a process start set never reaches the next test"""
+    monkeypatch.setattr(connections, "_lock_wait_seconds", None)
 
 @pytest.fixture
 def fake_store(monkeypatch):

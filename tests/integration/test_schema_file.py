@@ -1,7 +1,7 @@
 """
 test_schema_file.py
-Integration test that sql/schema.sql, the one-file build in the README, has every table and column the migrations
-build
+Integration tests that sql/schema.sql, the one-file build in the README, has every table and column the migrations
+build, and reads with row versioning like them
 """
 
 #Standard Library
@@ -29,3 +29,13 @@ def test_schema_file_has_every_column_the_migrations_build(admin_conn):
     built = {(table, column) for table, column in cursor.fetchall()}
 
     assert sorted(built - schema_file_columns()) == []
+
+def test_schema_file_turns_row_versioning_on():
+    """Build a new database that reads with row versioning, as migration 027 sets and Azure SQL has by default"""
+    assert "SET READ_COMMITTED_SNAPSHOT ON" in SCHEMA.read_text(encoding="utf-8")
+
+def test_row_versioning_migration_fails_instead_of_waiting_for_other_connections():
+    """Stop the row-versioning migration with an error when another connection is open, never hang on it"""
+    migration = SCHEMA.parent / "migrations" / "027_read_committed_snapshot.sql"
+
+    assert "SET READ_COMMITTED_SNAPSHOT ON WITH NO_WAIT" in migration.read_text(encoding="utf-8")

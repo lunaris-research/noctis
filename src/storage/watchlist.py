@@ -26,7 +26,8 @@ RUN_DETAIL = re.compile(r"\d{4}-\d{2}-\d{2} run (\d+):")
 def get_or_create_ticker(conn, ticker, today):
     """Return a ticker's id, creating the ticker if it doesn't exist yet
 
-    first_seen is only set when the ticker is created. Doesn't commit.
+    first_seen is only set when the ticker is created. The lookup waits for a ticker another connection is still saving,
+    so it's never inserted twice. Doesn't commit.
 
     Parameters:
         conn (Connection): An open database connection
@@ -37,7 +38,7 @@ def get_or_create_ticker(conn, ticker, today):
         The ticker_id as an int
     """
     cursor = conn.cursor()
-    cursor.execute("SELECT ticker_id FROM tickers WHERE ticker = ? ",
+    cursor.execute("SELECT ticker_id FROM tickers WITH (READCOMMITTEDLOCK) WHERE ticker = ? ",
                    (ticker,)
                    )
     row = cursor.fetchone()

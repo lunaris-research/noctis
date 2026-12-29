@@ -207,7 +207,7 @@ A fill whose order has no row (you traded in the Alpaca dashboard):
 1. **Wait first.** `place_order` saves its rows before sending, and legs within about a minute, so a missing row may just be late. The fill waits up to `UNKNOWN_ORDER_WAIT_SECONDS = 180`, retried every minute.
 2. **Still no row:** an `orders` row is created under the `manual` strategy, the fill is handled as usual, and one Discord note goes to `trades` for the position's holding type (`manual` defaults to `swing`, so `*-swing-trades`): `Manual trade recorded: buy 3 AAPL @ 5.01 (alpaca-dashboard-1)`. Each alert is an `Alert(kind, message, asset)` sent through `notifications.send` after the commit.
 3. **A manual buy** opens a `manual` position (`swing`, so the end-of-day close never touches it).
-4. **A manual sell** takes shares from a `manual` position in that ticker first, otherwise from the bot's **oldest** open position, closed with `exit_reason = manual`.
+4. **A manual sell** takes shares from a `manual` position in that ticker first, otherwise from the bot's **oldest** open position, closed with `exit_reason = manual`. It locks the ticker's open positions first (`lock_open_positions_for_ticker`), so a fill of one of them the other process is saving is counted before it picks.
 5. **One manual sell bigger than that position** (it would span two positions) can't be one `trades` row, because the fill ID is UNIQUE. Nothing is recorded, a critical alert says to fix it by hand, and reconciliation's share-count check blocks buys until then.
 
 ---

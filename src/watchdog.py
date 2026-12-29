@@ -21,7 +21,7 @@ from logger import LOG_DIR, health_log, install_excepthook
 from monitoring import last_heartbeats
 from notifications import configure as configure_notifications
 from notifications import send
-from storage.connections import get_connection
+from storage.connections import get_connection, set_lock_wait
 from storage.events import SETTINGS_PROBLEM
 
 PROCESS = "watchdog"
@@ -182,7 +182,7 @@ def save_problems(problems: list, connect=get_connection):
 
 def run(argv: list, *, now=utc_now, raw: dict | None = None, enter=enter_environment,
         configure=configure_notifications, read=_read_heartbeats, notify=send, log: WatchdogLog | None = None,
-        save_problems=save_problems) -> int:
+        save_problems=save_problems, lock_wait=set_lock_wait) -> int:
     """Run one check: outside the window exit at once, touching nothing; inside it enter the environment, then watch
 
     An identity problem exits with 78. Discord is set up without a failed-message file.
@@ -197,6 +197,7 @@ def run(argv: list, *, now=utc_now, raw: dict | None = None, enter=enter_environ
         notify (callable): Sends (kind, message), True when posted
         log (WatchdogLog | None): Where the alerts are remembered; logs/watchdog.log by default
         save_problems (callable): Saves the setting and routing problems in bot_events
+        lock_wait (callable): Gives every new database connection the checked lock wait, like set_lock_wait
 
     Returns:
         The exit code, 0
@@ -205,6 +206,7 @@ def run(argv: list, *, now=utc_now, raw: dict | None = None, enter=enter_environ
     moment = now()
     if not in_window(moment, settings):
         return 0
+    lock_wait(settings.db_lock_wait_seconds)
     env = enter(PROCESS, argv)
     problems += logger.LOG_DIR_PROBLEMS
     problems += configure(env.discord, credentials.get("DISCORD_BOT_TOKEN"), DISCORD_ROUTES, process=PROCESS,

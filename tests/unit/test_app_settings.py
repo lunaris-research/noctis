@@ -20,6 +20,7 @@ GOOD = {"BUY_ORDER": "strategy_priority", "STRATEGY_PRIORITY": ["momentum", "ict
         "CYCLE_SECONDS": 30, "PREMARKET_JOB_TIME": "08:45", "NOTIFY_FAILED_REPORT_TIME": "16:30",
         "OVERRUN_ALERT_COUNT": 2, "CALENDAR_MARGIN_DAYS": 5, "ENTRY_MODEL": "pass_all", "HEALTH_ROLLUP_TIME": "02:30",
         "HEALTH_RAW_DAYS": 7, "DB_FULL_ALERT_PCT": 90, "DB_FULL_CLEAR_PCT": 85, "HEALTH_QUERY_SECONDS": 20,
+        "DB_LOCK_WAIT_SECONDS": 20,
         "ORDERS_PROBE_SECONDS": 3, "DIGEST_MINUTES": 30, "SUMMARY_LATEST_TIME": "18:30",
         "SCREEN_RUN_MINUTES": [0, 20], "SCREEN_RETRY_MINUTES": 10, "SCREENER_MAX_SECONDS": 20,
         "SCREENER_FLOAT_WORKERS": 3, "SCREENER_VERSION": "1.2.0", "LABEL_TIME_FRAME": "5Min", "LABEL_COST_PER_SHARE": 0.02, "LABEL_RETRY_DAYS": 5,
@@ -205,6 +206,23 @@ def test_database_clear_level_and_query_seconds_fall_back_when_bad():
     assert [[problem.split(" ")[0] for problem in problems] for _, problems in results] == [
         ["DB_FULL_CLEAR_PCT", "HEALTH_QUERY_SECONDS"]] * 3
 
+@pytest.mark.parametrize("seconds", [1, 20, 3600])
+def test_lock_wait_is_kept_when_good(seconds):
+    """Keep DB_LOCK_WAIT_SECONDS as set, from 1 to 3600 seconds"""
+
+    settings, problems = check_app_settings(with_value("DB_LOCK_WAIT_SECONDS", seconds), environment="prod")
+
+    assert (settings.db_lock_wait_seconds, problems) == (seconds, [])
+
+@pytest.mark.parametrize("seconds", [0, 1.5, True, "30", 3601])
+def test_lock_wait_falls_back_when_bad(seconds):
+    """Use 30 seconds for a lock wait that isn't a whole number from 1 to 3600"""
+
+    settings, problems = check_app_settings(with_value("DB_LOCK_WAIT_SECONDS", seconds), environment="prod")
+
+    assert settings.db_lock_wait_seconds == 30
+    assert problems == [f"DB_LOCK_WAIT_SECONDS {seconds!r} isn't a whole number from 1 to 3600; using 30"]
+
 def test_database_clear_level_not_below_the_alert_level_falls_back_on_both():
     """Use the default alert and clear levels when the clear level isn't below the alert level"""
 
@@ -342,24 +360,27 @@ def test_model_without_a_text_name_and_version_falls_back_to_pass_all(model):
     assert (type(settings.entry_model), len(problems)) == (PassAll, 1)
     assert "nameless" in problems[0] and "NAME and VERSION" in problems[0]
 
-WATCHDOG = {"WATCHDOG_START": "09:15", "WATCHDOG_END": "16:15", "WATCHDOG_STALE_MINUTES": 10}
+WATCHDOG = {"WATCHDOG_START": "09:15", "WATCHDOG_END": "16:15", "WATCHDOG_STALE_MINUTES": 10,
+            "DB_LOCK_WAIT_SECONDS": 20}
 
 def test_watchdog_settings_are_kept_when_good():
-    """Keep the watchdog's window and staleness as set"""
+    """Keep the watchdog's window, staleness and lock wait as set"""
 
     settings, problems = check_watchdog_settings(WATCHDOG)
 
-    assert (settings.start, settings.end, settings.stale_minutes, problems) == (time(9, 15), time(16, 15), 10, [])
+    assert (settings.start, settings.end, settings.stale_minutes, settings.db_lock_wait_seconds, problems) == (
+        time(9, 15), time(16, 15), 10, 20, [])
 
 def test_bad_watchdog_settings_fall_back():
-    """Use the defaults for times that won't parse and a staleness below 1 minute"""
+    """Use the defaults for times that won't parse, a staleness below 1 minute and a lock wait below 1 second"""
 
     settings, problems = check_watchdog_settings({"WATCHDOG_START": "9am", "WATCHDOG_END": 1630,
-                                                  "WATCHDOG_STALE_MINUTES": 0})
+                                                  "WATCHDOG_STALE_MINUTES": 0, "DB_LOCK_WAIT_SECONDS": 0})
 
-    assert (settings.start, settings.end, settings.stale_minutes) == (time(9, 0), time(16, 30), 5)
+    assert (settings.start, settings.end, settings.stale_minutes, settings.db_lock_wait_seconds) == (
+        time(9, 0), time(16, 30), 5, 30)
     assert [problem.split(" ")[0] for problem in problems] == ["WATCHDOG_START", "WATCHDOG_END",
-                                                               "WATCHDOG_STALE_MINUTES"]
+                                                               "WATCHDOG_STALE_MINUTES", "DB_LOCK_WAIT_SECONDS"]
 
 def test_watchdog_window_that_ends_before_it_starts_falls_back():
     """Use the default window when the start isn't before the end"""

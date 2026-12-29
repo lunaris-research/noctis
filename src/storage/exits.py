@@ -1,6 +1,7 @@
 """
 exits.py
-Read what closing a position needs (open positions, their orders, open buys) and save that a close started
+Read what closing a position needs (open positions, their orders, open buys), check its rows aren't held and save
+that a close started
 """
 
 #Standard Library
@@ -94,6 +95,30 @@ def get_closing_positions(conn) -> list:
         "ORDER BY v.opened_at, v.position_id",
     )
     return _rows(cursor)
+
+def check_close_rows(conn, *, position_id: int, strategy_id: int, ticker_id: int, order_ids: list):
+    """Read the rows a close's sell writes or refers to with a locking read, before anything is cancelled
+
+    A row another connection holds longer than the lock wait fails it with a lock timeout. Holds nothing afterwards:
+    each lock ends with the statement. Doesn't commit.
+
+    Parameters:
+        conn (Connection): An open database connection with the lock wait
+        position_id (int): The position being closed
+        strategy_id (int): Its strategy
+        ticker_id (int): Its ticker
+        order_ids (list): The order_ids of the orders still working on it, cancelled next
+
+    Raises:
+        pyodbc.Error (lock timeout, 1222) if one of the rows is held longer than the lock wait
+    """
+    statement = ("SELECT 1 FROM positions WITH (READCOMMITTEDLOCK) WHERE position_id = ? "
+                 "UNION ALL SELECT 1 FROM strategies WITH (READCOMMITTEDLOCK) WHERE strategy_id = ? "
+                 "UNION ALL SELECT 1 FROM tickers WITH (READCOMMITTEDLOCK) WHERE ticker_id = ?")
+    if order_ids:
+        statement += (" UNION ALL SELECT 1 FROM orders WITH (READCOMMITTEDLOCK) "
+                      f"WHERE order_id IN ({', '.join('?' * len(order_ids))})")
+    conn.cursor().execute(statement, (position_id, strategy_id, ticker_id, *order_ids)).fetchall()
 
 def save_close_start(conn, position_id: int, started_at: datetime, exit_reason: str, signal_id: int | None) -> bool:
     """Save that the bot starts closing a position, so a restart finds the close again

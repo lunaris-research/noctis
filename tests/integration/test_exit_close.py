@@ -17,7 +17,7 @@ from execution.broker import OrderRejected
 from exits import ExitWatch, ShareBook, close_position
 from exit_samples import (MIDDAY, CommitCounter, FakeExitBroker, add_strategy, alpaca_unavailable,
                           bracket_position, leg, order_rows, sell_rows)
-from fill_samples import FailingConnection
+from fill_samples import FailingConnection, StatementLog
 from risk_samples import add_signal
 from storage.exits import get_unfinished_cancels
 from storage.orders import insert_order
@@ -293,6 +293,8 @@ def test_cancel_alpaca_has_no_answer_for_stays_unsaved(conn, alerts):
 
 START_SAVE = "UPDATE positions SET closing_started_at"
 START_DENIED = pyodbc.ProgrammingError("42000", "The UPDATE permission was denied on the object 'positions'")
+LOCK_TIMEOUT = pyodbc.ProgrammingError("42000", "[SQL Server]Lock request time out period exceeded. (1222)")
+CLOSE_ROWS_CHECK = "SELECT 1 FROM positions WITH (READCOMMITTEDLOCK)"
 
 def saved_start(conn, sample) -> tuple:
     """Return the saved start of a sample position's close: (time, reason, signal_id)"""
@@ -360,6 +362,29 @@ def test_start_that_cannot_be_saved_never_stops_the_sell(bot_conn, alerts, error
         "sell is saved, a restart forgets this close.",
         f"The start of closing position {position_id} no longer matters: its sell is saved, so a restart finds this "
         "close."]
+
+@pytest.mark.parametrize("statement", [START_SAVE, CLOSE_ROWS_CHECK])
+def test_locked_row_stops_the_close_before_anything_is_cancelled(bot_conn, alerts, statement):
+    """Raise before any cancel when a row the close writes is held by another connection, so the stop keeps working"""
+    sample = bracket_position(bot_conn, add_strategy(bot_conn))
+    broker = FakeExitBroker(sample["orders"], positions={"AAPL": 10})
+    failing = FailingConnection(bot_conn, statement, LOCK_TIMEOUT)
+
+    with pytest.raises(pyodbc.ProgrammingError):
+        close(failing, broker, sample, watch=ExitWatch())
+
+    assert ([call for call in broker.calls if call[0] in ("cancel", "sell")], starts_alerted(alerts)) == ([], [])
+
+def test_close_checks_its_rows_before_the_first_cancel(bot_conn):
+    """Check the position, strategy, ticker and working order rows with a locking read before cancelling anything"""
+    sample = bracket_position(bot_conn, add_strategy(bot_conn))
+    log = StatementLog(bot_conn)
+
+    close(log, FakeExitBroker(sample["orders"], positions={"AAPL": 10}), sample, watch=ExitWatch())
+
+    checked = next(i for i, sql in enumerate(log.statements) if sql.startswith(CLOSE_ROWS_CHECK))
+    cancel_saved = next(i for i, sql in enumerate(log.statements) if sql.startswith(CANCEL_SAVE))
+    assert checked < cancel_saved
 
 def test_start_that_keeps_failing_alerts_once_and_once_when_it_saves(bot_conn, alerts):
     """Alert a close's unsaved start on its first try only, and once when a later try saves it"""

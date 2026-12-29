@@ -17,8 +17,9 @@ from exits.shares import ShareBook
 from exits.watch import ExitWatch
 from logger import trades_log
 from notifications import send
-from storage.connections import is_lost_connection, rollback_quietly
-from storage.exits import get_legs_booked_elsewhere, get_position_orders, is_close_sell, save_close_start
+from storage.connections import is_lock_timeout, is_lost_connection, rollback_quietly
+from storage.exits import (check_close_rows, get_legs_booked_elsewhere, get_position_orders, is_close_sell,
+                           save_close_start)
 from storage.fills import FINAL_STATUSES, update_order_from_broker
 from storage.orders import DONE_STATUSES, mark_not_sent
 
@@ -120,7 +121,7 @@ def _alert(message: str):
     send("critical", message)
 
 def _save_start(conn, position: dict, watch: ExitWatch):
-    """Commit this close's start, or the newer signal of one saved; a failure is alerted once, never stops the sell"""
+    """Commit the close's start (or newer signal); a failure is alerted once, but a lost link or lock timeout raises"""
     position_id = position["position_id"]
     closing = watch.closing[position_id]
     if closing.start_saved and closing.saved_signal_id == closing.signal_id:
@@ -131,7 +132,8 @@ def _save_start(conn, position: dict, watch: ExitWatch):
         saved = save_close_start(conn, position_id, closing.since, closing.exit_reason, closing.signal_id)
         conn.commit()
     except Exception as error:
-        if is_lost_connection(error) or not rollback_quietly(conn, f"the start of closing position {position_id}"):
+        if (is_lost_connection(error) or is_lock_timeout(error)
+                or not rollback_quietly(conn, f"the start of closing position {position_id}")):
             raise
         if closing.start_saved:
             trades_log.warning(f"Signal {closing.signal_id} couldn't be saved on the close of position {position_id}; "
@@ -220,8 +222,8 @@ def close_position(position: dict, exit_reason: str, conn, broker, *, watch: Exi
         An ExitResult
 
     Raises:
-        pyodbc.Error if the database fails (nothing is sold after a failed read, and nothing is cancelled when the
-        connection is lost saving the start)
+        pyodbc.Error if the database fails (nothing is sold after a failed read; nothing is cancelled when the
+        connection is lost saving the start, or when a row the close needs is held longer than the lock wait)
     """
     now = now or _utc_now()
     position_id, ticker = position["position_id"], position["ticker"]
@@ -254,6 +256,8 @@ def close_position(position: dict, exit_reason: str, conn, broker, *, watch: Exi
             send("critical", f"Alpaca shows {held} shares of {ticker} (a short). Nothing was sold for position "
                           f"{position_id} ({position['strategy']}); check the account by hand.")
         return ExitResult(position_id, "short", detail=f"Alpaca shows {held} {ticker}")
+    check_close_rows(conn, position_id=position_id, strategy_id=position["strategy_id"],
+                     ticker_id=position["ticker_id"], order_ids=[order["order_id"] for order in working])
     _save_start(conn, position, watch)
     watch.touch(position_id)
     try:

@@ -114,6 +114,15 @@ def test_unreadable_message_is_kept_raw_and_alerted(bot_conn, sent):
     assert (saved.event_type, "something_new" in saved.raw_json) == ("something_new", True)
     assert [channel for channel, _ in sent] == ["critical"]
 
+def test_unreadable_message_that_cant_be_saved_says_so(sent):
+    """Say an unreadable message is only in the log when its raw row couldn't be saved, never that it was saved"""
+    stream = make_stream(BrokenConnection(), sent)
+
+    stream.handle_message({"event": "something_new", "execution_id": "x-1"})
+
+    assert [channel for channel, _ in sent] == ["critical"]
+    assert "couldn't be saved" in sent[0][1] and "saved raw" not in sent[0][1]
+
 def test_database_outage_alerts_and_keeps_listening(sent):
     """Alert and drop the connection instead of raising when the database is unreachable"""
     stream = make_stream(BrokenConnection(), sent)

@@ -5,11 +5,13 @@ Unit tests for what main.py builds at startup: the commit it runs and one instan
 
 #Standard Library
 import importlib
+import inspect
 import subprocess
 from types import SimpleNamespace
 
 #Local Imports
-from app.startup import build_strategies, read_git_commit, report_crash
+from app.startup import build_strategies, read_git_commit, report_crash, start_process
+from storage.connections import set_lock_wait
 
 class Good:
     """A strategy class that builds"""
@@ -26,6 +28,10 @@ def test_entry_points_import_without_running():
     entry_points = [importlib.import_module(name) for name in ("main", "fill_stream")]
 
     assert [module.PROCESS for module in entry_points] == ["bot", "fill_stream"]
+
+def test_start_sets_the_real_lock_wait_by_default():
+    """Hand the lock wait to storage.connections unless a test passes its own"""
+    assert inspect.signature(start_process).parameters["lock_wait"].default is set_lock_wait
 
 def test_commit_is_read_from_git():
     """Return git's commit hash, without the trailing newline"""

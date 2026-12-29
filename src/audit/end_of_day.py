@@ -34,7 +34,7 @@ from storage.audit import (count_audit_fills, count_catch_up_fills, get_cash_bas
                            get_open_audits, get_open_failure_keys, get_open_failure_tickers, get_order_fill_mismatches,
                            get_runs_after, get_saved_fill, get_trades_between, insert_activity, insert_audit,
                            insert_failures, insert_not_run, resolve_audits)
-from storage.connections import is_connection_error
+from storage.connections import is_connection_error, is_lock_timeout
 from storage.events import insert_bot_event
 from storage.exits import get_positions_by_holding_type
 from storage.fills import trade_exists
@@ -302,7 +302,7 @@ def _database_failed(conn, audit_date: date, error: Exception, watch: AuditWatch
     """Undo the run and alert once per cause; the day has no row, so the next catch-up audits it"""
     _rollback(conn)
     audit_log.error(f"Audit of {audit_date} failed on the database: {type(error).__name__}: {error}")
-    cause = "database" if is_connection_error(error) else "data"
+    cause = "database" if is_connection_error(error) or is_lock_timeout(error) else "data"
     if watch.outage(cause):
         alert(f"End-of-day audit of {audit_date} couldn't save: database error ({type(error).__name__}: {error}). "
               "The next catch-up audits the day again.")

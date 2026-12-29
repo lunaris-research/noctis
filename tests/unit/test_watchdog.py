@@ -5,6 +5,7 @@ Unit tests for the laptop watchdog
 
 #Standard Library
 from datetime import datetime, time, timedelta, timezone
+import inspect
 import sys
 import threading
 
@@ -14,6 +15,8 @@ import pytest
 #Local Imports
 import logger
 from app import Environment, WatchdogSettings
+from app.settings_check import configured
+from storage.connections import set_lock_wait
 from watchdog import WatchdogLog, in_window, main, run, watch
 
 SETTINGS = WatchdogSettings(start=time(9, 0), end=time(16, 30), stale_minutes=5)
@@ -223,12 +226,12 @@ class Recorder:
 
 def test_run_outside_the_window_touches_nothing(tmp_path):
     """Exit at once outside the window: no environment, database or Discord"""
-    enter, configure, read = Recorder(), Recorder(), Recorder()
+    enter, configure, read, lock_wait = Recorder(), Recorder(), Recorder(), Recorder()
 
     code = run([], now=lambda: utc(28, 17, 0), enter=enter, configure=configure, read=read,
-               log=WatchdogLog(tmp_path / "watchdog.log"))
+               log=WatchdogLog(tmp_path / "watchdog.log"), lock_wait=lock_wait)
 
-    assert (code, enter.calls, configure.calls, read.calls) == (0, [], [], [])
+    assert (code, enter.calls, configure.calls, read.calls, lock_wait.calls) == (0, [], [], [], [])
 
 def test_run_inside_the_window_checks_with_its_own_discord_setup(tmp_path):
     """Enter the environment, set up Discord without a failed-message file, and check the heartbeats"""
@@ -244,6 +247,25 @@ def test_run_inside_the_window_checks_with_its_own_discord_setup(tmp_path):
     assert configure.calls[0][0][0] == "dev"
     assert configure.calls[0][1] == {"process": "watchdog", "save_failed": False}
     assert [message.split(":")[0] for _, message in discord.sent] == ["Noctis bot heartbeat is stale"]
+
+def test_run_sets_the_real_lock_wait_by_default():
+    """Hand the lock wait to storage.connections unless a test passes its own"""
+    assert inspect.signature(run).parameters["lock_wait"].default is set_lock_wait
+
+def test_run_sets_the_lock_wait_before_reading_the_heartbeats(tmp_path):
+    """Give every database connection the checked lock wait before the heartbeats are read, so a lock can't hang it"""
+    now, order = utc(25, 15, 30), []
+
+    def read():
+        order.append("read")
+        return {"bot": now, "fill_stream": now}
+
+    run(["--env", "dev"], now=lambda: now, raw={**configured(), "DB_LOCK_WAIT_SECONDS": 12},
+        enter=Recorder(returns=Environment(name="dev", trading_mode="paper", settings_file=".env.dev")),
+        configure=Recorder(returns=[]), read=read, notify=Discord().send, log=WatchdogLog(tmp_path / "watchdog.log"),
+        lock_wait=lambda seconds: order.append(("lock_wait", seconds)))
+
+    assert order == [("lock_wait", 12), "read"]
 
 def test_discord_routing_problems_are_alerted_with_the_settings_once(tmp_path):
     """Alert the routing problems configure found together with the watchdog's settings, once, not at every run"""

@@ -1260,6 +1260,16 @@ def test_lost_connection_while_recording_a_fill_saves_nothing_and_stops(conn, st
     assert (report.status, report.cause, audit_rows(conn)) == ("failed", "database", [])
     assert len(alerts.sent) == 1 and "couldn't save" in alerts.sent[0]
 
+def test_lock_timeout_saving_the_run_is_a_database_failure(conn, alerts, notes, monkeypatch):
+    """Retry the day soon, as for an outage, when saving its run waited too long on a lock, not a day later"""
+    def locked(*args, **kwargs):
+        raise pyodbc.ProgrammingError("42000", "[SQL Server]Lock request time out period exceeded. (1222)")
+    monkeypatch.setattr(end_of_day, "insert_audit", locked)
+
+    report = audit(conn, FakeAuditBroker(), alerts, notes)
+
+    assert (report.status, report.cause, audit_rows(conn)) == ("failed", "database", [])
+
 def test_unreadable_activity_failure_is_resolved_when_the_day_reads_cleanly(conn, alerts, notes):
     """Resolve an unreadable_activity run once a re-audit of that day reads every activity"""
     broken = {"id": "20261102151000000::broken", "activity_type": "FEE", "date": "2026-11-02", "net_amount": "bad"}

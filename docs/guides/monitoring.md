@@ -332,6 +332,7 @@ The owner switches a strategy between `off`, `shadow` and `live` in the `strateg
 | `SUMMARY_LATEST_TIME` | `"18:00"` | New York time a summary goes out even if its job hasn't finished | default, `settings_problem` + alert |
 | `WATCHDOG_START`, `WATCHDOG_END` | `"09:00"`, `"16:30"` | the watchdog's weekday window, New York time (start before end) | defaults, alerted once by the watchdog |
 | `WATCHDOG_STALE_MINUTES` | `5` | how old a heartbeat may get (at least 1) | default, alerted once by the watchdog |
+| `DB_LOCK_WAIT_SECONDS` | `30` | how long the watchdog's heartbeat read may wait on a lock (1 to 3600; shared with the bot, `docs/guides/app.md` section 3a); a longer wait is its "can't read the database" alert | default, alerted once by the watchdog |
 
 The 5-minute check interval lives only in Task Scheduler (the code never reads it).
 
