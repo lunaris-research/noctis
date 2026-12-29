@@ -120,7 +120,7 @@ Everything else in Noctis falls back and runs on. These five refuse to start:
 | Check | Example refusal |
 |---|---|
 | unknown environment | `Unknown environment 'staging'. Expected one of ['dev', 'test', 'prod']` |
-| its settings file missing or unreadable | `test's settings file .env.test isn't in C:\...\algorithmic-trading-bot` |
+| its settings file missing or unreadable | `test's settings file .env.test isn't in C:\...\noctis` |
 | `TRADING_MODE` not paper / live | `TRADING_MODE 'Lvie' in .env.dev isn't one of ['paper', 'live']` |
 | unknown `SECRETS_SOURCE` | `SECRETS_SOURCE '' in .env.dev isn't one of ['keyring', 'keyvault']` |
 | dev / test guard | `dev runs only on paper; TRADING_MODE is 'live'`, `dev runs only against DEV_DB_SERVERS ['localhost\\SQLEXPRESS']; DB_SERVER is 'example.database.windows.net'` or `dev can't read secrets from Key Vault (it holds prod's keys); set SECRETS_SOURCE in .env.dev to keyring` |
