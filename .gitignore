@@ -225,3 +225,6 @@ scripts/jobs.py
 
 # claude-security plugin scan reports
 CLAUDE-SECURITY-*/
+
+# Workspaces
+*.code-workspace

@@ -50,16 +50,16 @@
       "PowerShell(*python* *src\\fill_stream.py*)",
       "Bash(*python* scripts/*)",
       "Bash(*python* ./scripts/*)",
-      "Bash(*python* *algorithmic-trading-bot/scripts/*)",
+      "Bash(*python* *noctis/scripts/*)",
       "Bash(*python* scripts\\*)",
       "Bash(*python* .\\scripts\\*)",
-      "Bash(*python* *algorithmic-trading-bot\\scripts\\*)",
+      "Bash(*python* *noctis\\scripts\\*)",
       "PowerShell(*python* scripts/*)",
       "PowerShell(*python* ./scripts/*)",
-      "PowerShell(*python* *algorithmic-trading-bot/scripts/*)",
+      "PowerShell(*python* *noctis/scripts/*)",
       "PowerShell(*python* scripts\\*)",
       "PowerShell(*python* .\\scripts\\*)",
-      "PowerShell(*python* *algorithmic-trading-bot\\scripts\\*)",
+      "PowerShell(*python* *noctis\\scripts\\*)",
       "Bash(git commit*)",
       "Bash(git push --force*)",
       "Bash(git push -f*)",
@@ -94,6 +94,17 @@
           {
             "type": "command",
             "command": "python \"$CLAUDE_PROJECT_DIR/.claude/hooks/block_get_content_roundtrip.py\"",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python \"$CLAUDE_PROJECT_DIR/.claude/hooks/check_secret_wall.py\"",
             "timeout": 10
           }
         ]
