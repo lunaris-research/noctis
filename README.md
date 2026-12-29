@@ -92,6 +92,10 @@ pytest tests/integration    # needs SQL Server Express at localhost\SQLEXPRESS (
 
 The integration tests rebuild a `noctis_test` database from the migrations and never read a settings file.
 
+On every push and pull request, GitHub Actions ([.github/workflows/ci.yml](.github/workflows/ci.yml)) runs the unit
+tests, scans every commit for secrets with gitleaks (the same version as the pre-commit hook) and checks the pinned
+requirements for known vulnerabilities with `pip-audit -r requirements.txt`. The integration tests run only locally.
+
 ## Docs
 
 - [docs/guides/](docs/guides/): a beginner guide for each module.
