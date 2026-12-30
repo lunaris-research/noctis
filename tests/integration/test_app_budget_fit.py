@@ -7,9 +7,12 @@ Integration tests for the job that warns when the live budgets stop fitting the 
 from dataclasses import replace
 import re
 
+#Third Party Libraries
+import pyodbc
+
 #Local Imports
 from app.jobs import tick
-from app_samples import AppBroker, at, bot_state, criticals, services, warnings
+from app_samples import AppBroker, Connector, at, bot_state, criticals, services, warnings
 from conftest import TEST_BOT_USER
 from cycle_samples import Notes
 from execution.broker import BrokerUnavailable
@@ -165,3 +168,20 @@ def test_budget_raised_while_already_over_warns_again_with_the_new_scale(bot_con
         tick(state, run, at(minute))
 
     assert [re.search(r"budget to (\d+)%", message).group(1) for message in budget_messages(notes)] == ["80", "66"]
+
+def test_every_database_outage_alerts_and_recovers_with_unchanged_budgets(bot_conn):
+    """Alert a failed check once and its recovery once in each outage, though the live budgets never changed"""
+    notes, connect = Notes(), Connector(bot_conn)
+    state, run = bot_state(), services(bot_conn, notes=notes, connect=connect)
+    tick(state, run, at("09:00"))
+
+    for down, up in ((("09:01", "09:02"), "09:03"), (("09:04", "09:05"), "09:06")):
+        connect.errors = [pyodbc.OperationalError("08S01", "down")] * 100
+        for minute in down:
+            tick(state, run, at(minute))
+        connect.errors = []
+        tick(state, run, at(up))
+
+    checks = [message.split(":")[0] for message in warnings(notes) if "live budgets" in message]
+    assert checks == ["Couldn't check whether the live budgets fit the account",
+                      "The live budgets are checked against the account again."] * 2

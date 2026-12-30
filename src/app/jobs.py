@@ -563,7 +563,7 @@ def _budget_fit(state: BotState, services: Services, now: datetime) -> bool:
     rows = with_connection(services, read)
     live = {row["strategy_id"]: row["budget"] for row in rows if row["mode"] == "live"}
     if live == state.live_budgets:
-        return False
+        return True
     fit = budget_fit(rows, float(services.broker.get_account().equity), services.trading_mode)
     over = fit.scale < 1.0
     if over:
