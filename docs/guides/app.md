@@ -131,7 +131,7 @@ The checked values reach the engine through `CycleInputs` (`buy_order`, `strateg
 
 ## 3b. A tick
 
-Every job runs in `run_job`: a job that raises is logged with its traceback, sent as **one** alert on its `Job.channel` (critical, or health for the watchlist, loaded, labeler, digests, summaries and mode check, which block no sell) and saved once as `job_failed` in `bot_events`. It's tried again on every tick, and the tick it works again sends one recovery alert (`job_recovered`). One broken job never stops the others.
+Every job runs in `run_job`: a job that raises is logged with its traceback, sent as **one** alert on its `Job.channel` (critical, or health for the watchlist, loaded, labeler, digests, summaries, mode check and budget checks, which block no sell) and saved once as `job_failed` in `bot_events`. It's tried again on every tick, and the tick it works again sends one recovery alert (`job_recovered`). One broken job never stops the others.
 
 | Job | When | If it fails |
 |---|---|---|
