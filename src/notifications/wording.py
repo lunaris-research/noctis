@@ -44,6 +44,18 @@ def et_time(moment: datetime) -> str:
     local = _new_york(moment)
     return f"{local.hour % 12 or 12}:{local.minute:02d} {'AM' if local.hour < 12 else 'PM'} ET"
 
+def et_range(start: datetime, end: datetime) -> str:
+    """Return a window as messages show it, e.g. "10:00 AM to 11:00 AM ET"
+
+    Parameters:
+        start (datetime): Its start; UTC when it has no time zone
+        end (datetime): Its end; UTC when it has no time zone
+
+    Returns:
+        Both 12-hour New York times, with ET once
+    """
+    return f"{et_time(start).removesuffix(' ET')} to {et_time(end)}"
+
 def et_day(day: date) -> str:
     """Return a day as messages show it, e.g. "Wed Dec 30"
 

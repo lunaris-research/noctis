@@ -10,6 +10,7 @@ from decimal import Decimal
 #Local Imports
 from app.settings_check import check_app_settings, configured
 from app.state import BotState, Services
+from conftest import TEST_BOT_USER
 from cycle_samples import CycleConnection, Notes
 from engine_samples import CALENDAR, Buyer, ny
 from execution.broker import BrokerAccount
@@ -179,6 +180,12 @@ def criticals(notes: Notes) -> list:
 def warnings(notes: Notes) -> list:
     """Every health message sent"""
     return [message for kind, message in notes.sent if kind == "health"]
+
+def switch(conn, strategy: str, mode: str):
+    """Change a strategy's mode the way the owner does: as the admin (the bot's role may not), then back to the bot"""
+    conn.execute("REVERT;")
+    conn.execute("UPDATE strategies SET mode = ? WHERE strategy = ?", (mode, strategy))
+    conn.execute(f"EXECUTE AS USER = '{TEST_BOT_USER}';")
 
 def routines(notes: Notes) -> list:
     """Every routine message sent"""

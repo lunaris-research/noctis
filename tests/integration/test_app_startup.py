@@ -103,7 +103,7 @@ def test_row_versioning_that_cant_be_read_is_only_logged(bot_conn, monkeypatch, 
 
     assert health(notes) == [] and "Couldn't tell whether the database reads with row versioning" in caplog.text
 
-def test_start_records_the_process_environment_and_commit(bot_conn):
+def test_start_records_the_process_environment_and_commit(bot_conn, caplog):
     """Save one bot_started row naming the process, environment and commit, and configure notifications for it"""
     configure, notes = Configure(), Notes()
 
@@ -112,8 +112,8 @@ def test_start_records_the_process_environment_and_commit(bot_conn):
     assert lifecycle(bot_conn, "bot_started") == [("bot", "c" * 40, "started on prod (paper)")]
     assert (configure.calls, reader, criticals(notes)) == (
         [("paper", "token", True, "bot", "paper")], "reader for bot", [])
-    assert routines(notes) == ["Noctis bot started: PAPER · prod · data plan delayed · commit cccccccccccc · "
-                               "restart: first start."]
+    assert routines(notes) == ["Bot started: paper account, delayed data"]
+    assert "bot started on prod (paper): delayed data, commit cccccccccccc, restart: first start" in caplog.text
     assert lifecycle(bot_conn, "restart_reason") == [("bot", None, "first start")]
     assert settings.cycle_seconds > 0
 
@@ -133,6 +133,7 @@ def test_settings_problems_are_recorded_and_alerted_once(bot_conn):
            "CALENDAR_MARGIN_DAYS": 10, "ENTRY_MODEL": "pass_all", "HEALTH_ROLLUP_TIME": "02:00",
            "HEALTH_RAW_DAYS": 14, "DB_FULL_ALERT_PCT": 80, "DB_FULL_CLEAR_PCT": 75,
            "HEALTH_QUERY_SECONDS": 10, "DB_LOCK_WAIT_SECONDS": 30, "ORDERS_PROBE_SECONDS": 5, "DIGEST_MINUTES": 60,
+           "DIGEST_MAX_TICKERS": 3,
            "SUMMARY_LATEST_TIME": "18:00", "SCREEN_RUN_MINUTES": (0, 15), "SCREEN_RETRY_MINUTES": 15,
            "SCREENER_MAX_SECONDS": 30, "SCREENER_FLOAT_WORKERS": 4, "SCREENER_VERSION": "1.0.0",
            "LABEL_TIME_FRAME": "1Min",
@@ -233,7 +234,7 @@ def test_bot_runs_startup_then_ticks_until_stopped_and_records_the_stop(bot_conn
 
     assert (order, len(cycle.inputs), sorted(state.runnable)) == (["settle", "settle"], 1, ["buyer"])
     assert lifecycle(bot_conn, "bot_stopped") == [("bot", None, "SIGTERM")]
-    assert routines(notes)[-1] == "Noctis bot stopped (SIGTERM)."
+    assert routines(notes)[-1] == "Bot stopped."
 
 def test_stop_during_startup_skips_the_loop(bot_conn):
     """Run no tick when the stop came during the startup steps, and still record the stop"""
@@ -319,6 +320,7 @@ def test_fill_stream_starts_under_its_own_process_name(bot_conn):
 
     assert configure.calls == [("paper", None, True, "fill_stream", "paper")]
     assert lifecycle(bot_conn, "bot_started") == [("fill_stream", "d" * 40, "started on prod (paper)")]
+    assert routines(notes) == ["Fill stream started: paper account, delayed data"]
 
 def test_bot_ticks_on_the_cycle_seconds_it_was_started_with(bot_conn):
     """Tick on 30-second boundaries when CYCLE_SECONDS is 30, and send the loop's alerts through notify"""
@@ -368,21 +370,21 @@ def test_start_with_an_unknown_commit_saves_no_commit(bot_conn):
 
     assert lifecycle(bot_conn, "bot_started") == [("bot", None, "started on dev (paper)")]
 
-def test_stop_before_the_services_exist_is_recorded(bot_conn):
+def test_stop_before_the_services_exist_is_recorded(bot_conn, caplog):
     """Save bot_stopped and say so when the bot stops while it waits for its Alpaca keys"""
     notes = Notes()
 
     stop_process(Reporter(connect=Connector(bot_conn), notify=notes.send), "bot", "SIGINT")
 
     assert lifecycle(bot_conn, "bot_stopped") == [("bot", None, "SIGINT")]
-    assert routines(notes) == ["Noctis bot stopped (SIGINT)."]
+    assert routines(notes) == ["Bot stopped."] and "bot stopped (SIGINT)" in caplog.text
 
 def healths(notes: Notes) -> list:
     """Every health message sent"""
     return [message for kind, message in notes.sent if kind == "health"]
 
 def test_crash_before_the_restart_is_saved_and_sent_to_health(bot_conn):
-    """Save the restart reason and send a crash to health as well as routine"""
+    """Save the restart reason and send a crash to health; the routine message only says the bot started"""
     insert_bot_event(bot_conn, "bot_started", "started on prod (paper)", process="bot", git_commit="c" * 40)
     insert_bot_event(bot_conn, "bot_crashed", "RuntimeError: boom", process="bot")
     notes = Notes()
@@ -391,10 +393,10 @@ def test_crash_before_the_restart_is_saved_and_sent_to_health(bot_conn):
 
     assert lifecycle(bot_conn, "restart_reason") == [("bot", None, "crash: RuntimeError: boom")]
     assert healths(notes) == ["Noctis bot restart: crash: RuntimeError: boom."]
-    assert routines(notes)[0].endswith("restart: crash: RuntimeError: boom.")
+    assert routines(notes) == ["Bot started: paper account, delayed data"]
 
-def test_clean_stop_before_the_restart_isnt_sent_to_health(bot_conn):
-    """Send a clean stop only in the routine message"""
+def test_clean_stop_before_the_restart_isnt_sent_to_health(bot_conn, caplog):
+    """Send only the routine message after a clean stop; the log says why it restarted"""
     insert_bot_event(bot_conn, "bot_started", "started on prod (paper)", process="bot", git_commit="c" * 40)
     insert_bot_event(bot_conn, "bot_stopped", "SIGINT", process="bot")
     notes = Notes()
@@ -402,7 +404,7 @@ def test_clean_stop_before_the_restart_isnt_sent_to_health(bot_conn):
     start(bot_conn, notes=notes)
 
     assert healths(notes) == []
-    assert routines(notes)[0].endswith("restart: clean stop (SIGINT).")
+    assert len(routines(notes)) == 1 and "restart: clean stop (SIGINT)" in caplog.text
 
 def test_restart_with_no_stop_record_names_the_last_heartbeat(bot_conn):
     """Send an unknown restart to health with the process's last heartbeat in New York time"""

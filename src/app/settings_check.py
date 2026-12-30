@@ -24,6 +24,7 @@ FALLBACKS = {"BUY_ORDER": BUY_ORDERS[0], "STRATEGY_PRIORITY": (), "MARKET_DATA_P
              "HEALTH_RAW_DAYS": 14, "DB_FULL_ALERT_PCT": 80, "DB_FULL_CLEAR_PCT": 75,
              "HEALTH_QUERY_SECONDS": 10, "DB_LOCK_WAIT_SECONDS": 30, "WATCHDOG_START": "09:00", "WATCHDOG_END": "16:30",
              "WATCHDOG_STALE_MINUTES": 5, "ORDERS_PROBE_SECONDS": 5, "DIGEST_MINUTES": 60,
+             "DIGEST_MAX_TICKERS": 3,
              "SUMMARY_LATEST_TIME": "18:00", "SCREEN_RUN_MINUTES": (0, 15), "SCREEN_RETRY_MINUTES": 15,
              "SCREENER_MAX_SECONDS": 30, "SCREENER_FLOAT_WORKERS": 4, "SCREENER_VERSION": "2.0.0", "LABEL_TIME_FRAME": "1Min",
              "LABEL_COST_PER_SHARE": 0.01, "LABEL_RETRY_DAYS": 3,
@@ -64,6 +65,7 @@ class AppSettings:
     db_lock_wait_seconds: int = 30
     orders_probe_seconds: int = 5
     digest_minutes: int = 60
+    digest_max_tickers: int = 3
     summary_latest_time: time = time(18, 0)
     screen_run_minutes: tuple = (0, 15)
     screen_retry_minutes: int = 15
@@ -286,6 +288,8 @@ def check_app_settings(raw: dict, *, environment: str, profiles: dict = MARKET_D
                                 lambda value: _is_int(value) and value >= DIGEST_MIN_MINUTES
                                 and MINUTES_PER_DAY % value == 0,
                                 f"a whole number of {DIGEST_MIN_MINUTES} or more that splits a day evenly")
+    digest_max_tickers = check.pick("DIGEST_MAX_TICKERS", lambda value: _is_int(value) and value >= 1,
+                                    "a whole number of 1 or more")
     latest = check.pick("SUMMARY_LATEST_TIME", lambda value: _parse_time(value) is not None, "a time as HH:MM")
     runs = check.pick("SCREEN_RUN_MINUTES", _is_run_minutes, "a list of different whole minutes from 0 to 1439")
     retry = check.pick("SCREEN_RETRY_MINUTES", lambda value: _is_int(value) and value >= 1,
@@ -325,7 +329,8 @@ def check_app_settings(raw: dict, *, environment: str, profiles: dict = MARKET_D
                            db_full_alert_pct=full_pct, db_full_clear_pct=clear_pct,
                            health_query_seconds=query_seconds, db_lock_wait_seconds=lock_wait,
                            orders_probe_seconds=probe_seconds,
-                           digest_minutes=digest_minutes, summary_latest_time=_parse_time(latest),
+                           digest_minutes=digest_minutes, digest_max_tickers=digest_max_tickers,
+                           summary_latest_time=_parse_time(latest),
                            screen_run_minutes=tuple(runs), screen_retry_minutes=retry, screener_max_seconds=max_seconds,
                            screener_float_workers=float_workers, screener_version=version,
                            data_max_calls=share_of(data_shares[environment], data_max_calls),

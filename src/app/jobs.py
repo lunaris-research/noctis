@@ -10,7 +10,7 @@ import json
 import math
 
 #Local Imports
-from app.clock import NEW_YORK, calendar_range, daily_due, ny_date
+from app.clock import calendar_range, daily_due, ny_date
 from app.settings_check import unknown_priority_names
 from app.state import BotState, Services
 from audit import BATCH_STOPPING_CAUSES, CALENDAR_TRADING_DAYS, audit_time
@@ -26,6 +26,7 @@ from ml import feature_candles
 from logger import db_log, health_log, routine_log
 from monitoring import (DIGEST_KINDS, SUMMARY_KINDS, asset_of, beat, digest_window, digests_sent, record_modes, rollup,
                         saved_modes, send_digests, send_summaries, summaries_sent, summary_due)
+from notifications import counted, et_time
 from storage.connections import to_db_time
 from risk import budget_fit, limits_in_effect
 from storage.events import ENTRY_MODEL_LOADED, FILL_CATCH_UP, RISK_LIMITS, insert_bot_event
@@ -237,8 +238,8 @@ def _restore_today(state: BotState, services: Services, today, max_tickers: int)
     state.watchlist, state.watchlist_day = restored.watchlist, today
     state.screen_runs, state.screen_retry_at, state.watchlist_sent = restored.runs, None, None
 
-def _screen_and_save(state: BotState, services: Services, today, run: int, max_tickers: int) -> str:
-    """Screen for one run, save its hits with the list they leave, and return what it skipped, for the message"""
+def _screen_and_save(state: BotState, services: Services, today, run: int, max_tickers: int):
+    """Screen for one run, save its hits with the list they leave, and log what it skipped"""
     screened = services.screen()
     tradable = _tradable_or_none(state, services, today)
     skipped = ", ".join([f"{cause} {count}" for cause, count in sorted(screened.skipped.items())]
@@ -253,8 +254,9 @@ def _screen_and_save(state: BotState, services: Services, today, run: int, max_t
 
     state.watchlist = with_connection(services, build)
     state.screen_runs = state.screen_runs | {run}
+    if skipped:
+        routine_log.info(f"Screener run {run} skipped {skipped}")
     _watch_screen_quality(state, services, run, screened)
-    return skipped
 
 def _watch_screen_quality(state: BotState, services: Services, run: int, screened):
     """Alert health once when a saved run had too many failed, no-ratio or late candidates, once when one is clean"""
@@ -273,11 +275,15 @@ def _watch_screen_quality(state: BotState, services: Services, run: int, screene
                        lambda message: services.notify("health", message))
 
 def _announce(state: BotState, services: Services, heading: str):
-    """Send the list to routine when it isn't the one last announced today"""
+    """Send the list to routine when it isn't the one last announced today, saying what the screener added to it"""
     tickers = state.watchlist.tickers
     if tickers == state.watchlist_sent:
         return
-    services.notify("routine", f"{heading}: {len(tickers)} tickers: {', '.join(tickers) or 'none'}")
+    before = state.watchlist_sent or ()
+    found = len([ticker for ticker in state.watchlist.hits() if ticker not in before])
+    source = f" ({found} {'new ' if before else ''}from the screener)" if found else ""
+    services.notify("routine", f"{heading}: {counted(len(tickers), 'ticker')}{source}: {', '.join(tickers)}" if tickers
+                    else f"{heading}: no tickers")
     state.watchlist_sent = tickers
 
 def _trim(state: BotState, max_tickers: int) -> bool:
@@ -295,48 +301,49 @@ def _watchlist(state: BotState, services: Services, now: datetime) -> bool:
     settings = state.settings
     max_tickers = MAX_TICKERS if state.max_tickers is None else state.max_tickers
     did = False
-    heading = f"Watchlist for {today}"
+    heading = "Watchlist"
     if state.watchlist_day != today:
         _restore_today(state, services, today, max_tickers)
         did = True
         if state.screen_runs:
-            heading = f"Watchlist restored after a restart ({today})"
+            heading = "Watchlist after the restart"
     if _trim(state, max_tickers):
         did = True
-        heading = f"Watchlist for {today} cut to {max_tickers} tickers by the data API budget"
+        heading = "Watchlist shortened to fit the data limit"
     opened, _ = session_times(state.calendar, now)
     run = due_run(settings.screen_run_minutes, state.screen_runs, opened, now,
                   stop_at=_last_screen_time(state, now), retry_at=state.screen_retry_at)
     if run is not None:
         first = not state.screen_runs
         try:
-            skipped = _screen_and_save(state, services, today, run, max_tickers)
+            _screen_and_save(state, services, today, run, max_tickers)
         except Exception:
             state.screen_retry_at, state.screen_failed = now + timedelta(minutes=settings.screen_retry_minutes), True
             try:
                 _announce(state, services, heading if state.screen_runs
-                          else f"Watchlist for {today}, popular fill only until the screener works")
+                          else "Watchlist without the screener, which failed")
             except Exception as error:
                 health_log.error(f"Couldn't announce the watchlist: {type(error).__name__}: {error}")
             raise
         state.screen_retry_at, state.screen_failed = None, False
         did = True
-        heading = f"Watchlist for {today}" if first else f"Watchlist for {today} updated by the {run}-minute screen"
-        if skipped:
-            heading += f" (skipped {skipped})"
+        heading = "Watchlist" if first else "Watchlist updated"
     _announce(state, services, heading)
     return did and state.screen_retry_at is None and not state.screen_failed
 
 def _open_status(state: BotState, services: Services, now: datetime) -> bool:
-    """Send the market-open message once, on the day's first open tick"""
+    """Send the market-open message once, on the day's first open tick, naming the live and shadow strategies"""
     today = ny_date(now)
     if state.done.get("open_status") == today or not is_market_open(state.calendar, now):
         return False
     _, close = session_times(state.calendar, now)
-    names = sorted(state.runnable or {})
-    services.notify("routine", f"Market open: closes {close.astimezone(NEW_YORK):%H:%M} ET. {len(names)} "
-                               f"strategies can run ({', '.join(names) or 'none'}); watchlist "
-                               f"{len(_today_watchlist(state, now).tickers)} tickers.")
+    names = {"live": [], "shadow": []}
+    for row in with_connection(services, get_strategy_rows):
+        if row["strategy"] in (state.runnable or {}) and row["mode"] in names:
+            names[row["mode"]].append(row["strategy"])
+    running = " ".join(f"{mode.capitalize()}: {', '.join(sorted(listed))}." for mode, listed in names.items() if listed)
+    services.notify("routine", f"Market open until {et_time(close)}. "
+                               f"{running or 'No strategy is live or in shadow.'}")
     state.done["open_status"] = today
     return True
 
@@ -387,8 +394,7 @@ def _close_status(state: BotState, services: Services, now: datetime) -> bool:
     _, close = session_times(state.calendar, now)
     if close is None or now < close:
         return False
-    services.notify("routine", f"Market closed at {close.astimezone(NEW_YORK):%H:%M} ET; trading cycles stop until "
-                               "the next open.")
+    services.notify("routine", "Market closed. Trading stops until the next open.")
     state.done["close_status"] = today
     return True
 
@@ -496,7 +502,8 @@ def _digests(state: BotState, services: Services, now: datetime) -> bool:
     def send(conn):
         conn.timeout = state.settings.health_query_seconds
         sent = digests_sent(conn) if before is None else before
-        return send_digests(conn, state.calendar, now, sent, minutes, _asset_classes(state), services.notify)
+        return send_digests(conn, state.calendar, now, sent, minutes, state.settings.digest_max_tickers,
+                            _asset_classes(state), services.notify)
 
     try:
         state.digests_sent = with_connection(services, send)
@@ -522,14 +529,14 @@ def _summaries(state: BotState, services: Services, now: datetime) -> bool:
                                   for kind in SUMMARY_KINDS):
         return False
     classes = _asset_classes(state)
-    strategy_assets = {asset_of(classes, name, strategy.DEFAULT_HOLDING_TYPE)
-                       for name, strategy in state.runnable.items()}
+    strategies = {name: asset_of(classes, name, strategy.DEFAULT_HOLDING_TYPE)
+                  for name, strategy in state.runnable.items()}
 
     def send(conn):
         conn.timeout = state.settings.health_query_seconds
         sent = summaries_sent(conn) if before is None else before
-        return send_summaries(conn, state.calendar, now, sent, ready, latest, classes, strategy_assets,
-                              services.notify)
+        return send_summaries(conn, state.calendar, now, sent, ready, latest, classes, strategies,
+                              state.settings.digest_max_tickers, services.notify)
 
     try:
         state.summaries_sent = with_connection(services, send)

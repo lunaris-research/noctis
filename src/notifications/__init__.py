@@ -17,7 +17,7 @@ from notifications.connection import check_connection
 from notifications.failed import FailedLog
 from notifications.routing import ASSET_KINDS, ASSETS, BOT_KINDS, check_routes, feed
 from notifications.sender import Notifier
-from notifications.wording import counted, et_day, et_time
+from notifications.wording import counted, et_day, et_range, et_time
 
 _notifier = Notifier()
 

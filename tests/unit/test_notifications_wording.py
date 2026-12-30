@@ -10,7 +10,7 @@ from datetime import date, datetime, timedelta, timezone
 import pytest
 
 #Local Imports
-from notifications import ASSET_KINDS, BOT_KINDS, counted, et_day, et_time
+from notifications import ASSET_KINDS, BOT_KINDS, counted, et_day, et_range, et_time
 from notifications.wording import tags
 
 @pytest.mark.parametrize("kind, tag", [("critical", "[critical]"), ("audit", "[audit]"), ("health", "[health]"),
@@ -62,6 +62,12 @@ def test_day_of_a_time_is_its_new_york_day(moment):
 def test_count_is_plural_unless_it_is_one(number, text):
     """Add an s to every count but 1"""
     assert counted(number, "buy") == text
+
+def test_time_range_names_the_zone_once():
+    """Write a window as two 12-hour times with ET at its end"""
+    noon = datetime(2026, 11, 25, 17, 0, tzinfo=timezone.utc)
+
+    assert et_range(noon - timedelta(minutes=90), noon) == "10:30 AM to 12:00 PM ET"
 
 def test_count_takes_an_irregular_plural():
     """Use the plural given for a word that doesn't just add an s"""

@@ -86,6 +86,10 @@ def build_strategies(classes: list) -> tuple:
                             f"({type(error).__name__}: {error}); it's skipped")
     return instances, problems
 
+def _title(process: str) -> str:
+    """Return a process's name as a message starts with it, e.g. "Fill stream" """
+    return process.replace("_", " ").capitalize()
+
 def start_process(process: str, env: Environment, *, token: str | None, git_commit: str, connect=get_connection,
                   notify=send, raw: dict | None = None, extra_problems=(), configure=configure_notifications,
                   start_monitor=start_health_reader, routes: dict = DISCORD_ROUTES, lock_wait=set_lock_wait) -> tuple:
@@ -127,8 +131,9 @@ def start_process(process: str, env: Environment, *, token: str | None, git_comm
                            "skipped:\n- " + "\n- ".join(listed))
     reason = _record_start(process, env.label, git_commit, problems, routing, connect, notify)
     _check_row_versioning(connect, notify)
-    notify("routine", f"Noctis {process} started: {env.trading_mode.upper()} · {env.name} · data plan "
-                      f"{settings.market_data_plan} · commit {git_commit[:12]} · restart: {reason.text}.")
+    health_log.info(f"{process} started on {env.label}: {settings.market_data_plan} data, commit {git_commit[:12]}, "
+                    f"restart: {reason.text}")
+    notify("routine", f"{_title(process)} started: {env.trading_mode} account, {settings.market_data_plan} data")
     if reason.kind in NEEDS_A_LOOK:
         notify("health", f"Noctis {process} restart: {reason.text}.")
     try:
@@ -237,7 +242,7 @@ def stop_process(services: Services | Reporter, process: str, reason: str | None
         reason (str | None): What asked for the stop, e.g. "SIGINT"
     """
     record_event(services, BOT_STOPPED, reason, process=process)
-    services.notify("routine", f"Noctis {process} stopped ({reason}).")
+    services.notify("routine", f"{_title(process)} stopped.")
     health_log.info(f"{process} stopped ({reason})")
 
 def run_bot(services: Services, settings: AppSettings, *, health_reader=None, stop: StopFlag | None = None,

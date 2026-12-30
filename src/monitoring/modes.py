@@ -12,6 +12,7 @@ from storage.events import MODE_CHANGED, insert_bot_event, last_modes
 from storage.strategies import get_strategy_rows
 
 ARROW = " -> "
+NO_MODE = "none"
 UNKNOWN = "unknown"
 """The last mode of a strategy whose saved row can't be read: its next mode is saved and said as a change"""
 
@@ -44,7 +45,7 @@ def mode_detail(change: ModeChange) -> str:
     Returns:
         e.g. "momentum: shadow -> live" ("none" as the old mode on a first load)
     """
-    return f"{change.strategy}: {change.old or 'none'}{ARROW}{change.new}"
+    return f"{change.strategy}: {change.old or NO_MODE}{ARROW}{change.new}"
 
 def mode_of(detail: str | None) -> str | None:
     """Return the new mode a mode_changed detail records
@@ -58,6 +59,17 @@ def mode_of(detail: str | None) -> str | None:
     if detail is None or ARROW not in detail:
         return None
     return detail.rsplit(ARROW, 1)[1].strip() or None
+
+def first_mode(detail: str) -> bool:
+    """Return whether a mode_changed detail records a strategy's first load, not a change
+
+    Parameters:
+        detail (str): A detail from mode_detail
+
+    Returns:
+        True when it had no mode before
+    """
+    return detail.rsplit(ARROW, 1)[0].endswith(f": {NO_MODE}")
 
 def saved_modes(conn) -> dict:
     """Return each strategy's last saved mode, read from bot_events
@@ -100,5 +112,5 @@ def record_modes(conn, known: dict, notify) -> dict:
     conn.commit()
     for change in changes:
         if change.old is not None:
-            notify("routine", f"Strategy {change.strategy} switched from {change.old} to {change.new}.")
+            notify("routine", f"{change.strategy} switched from {change.old} to {change.new}")
     return {**known, **{change.strategy_id: change.new for change in changes}}

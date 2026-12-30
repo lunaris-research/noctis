@@ -12,15 +12,16 @@ from zoneinfo import ZoneInfo
 from config.constants import MARKET_TIME_ZONE
 from data import session_times
 from logger import health_log
-from notifications import counted, feed
+from notifications import counted, et_range, feed
 from storage.connections import rollback_quietly
-from storage.digests import fill_counts, open_position_counts, signal_counts
+from storage.digests import open_position_counts, order_counts, signal_counts
 from storage.events import DIGEST_SENT, insert_bot_event, last_digests
 
 NEW_YORK = ZoneInfo(MARKET_TIME_ZONE)
 SHADOW = "shadow"
 DIGEST_KINDS = ("trades", "shadowing")
 _HEADINGS = {"trades": "Trades", "shadowing": "Shadow signals"}
+_SKIPPED = (("buy", "Not bought:"), ("sell", "Not sold:"))
 
 def _last_boundary(now: datetime, minutes: int) -> datetime:
     """Return the latest New York wall-clock time at or before now that is a whole number of windows after midnight"""
@@ -52,26 +53,47 @@ def digest_window(calendar: dict, now: datetime, sent_until: datetime | None, mi
     return (start, end) if end > start else None
 
 def _heading(kind: str, window: tuple) -> str:
-    """Return a digest's first line, e.g. "Trades 10:00-11:00 ET" """
-    start, end = (moment.astimezone(NEW_YORK) for moment in window)
-    return f"{_HEADINGS[kind]} {start:%H:%M}-{end:%H:%M} ET"
+    """Return a digest's first line, e.g. "Trades from 10:00 AM to 11:00 AM ET" """
+    return f"{_HEADINGS[kind]} from {et_range(*window)}"
 
-def _trades_lines(fills: list, signals: list, open_positions: dict) -> list:
+def ticker_list(counts: dict, max_tickers: int) -> str:
+    """Return the tickers a message names, the most repeated first, e.g. "LUMN x2, GAP, KSS, +4 more"
+
+    Parameters:
+        counts (dict): {ticker: how many times}
+        max_tickers (int): DIGEST_MAX_TICKERS
+
+    Returns:
+        At most max_tickers names, then how many tickers were left out
+    """
+    ordered = sorted(counts, key=lambda ticker: (-counts[ticker], ticker))
+    names = [ticker if counts[ticker] == 1 else f"{ticker} x{counts[ticker]}" for ticker in ordered[:max_tickers]]
+    left_out = len(ordered) - len(names)
+    return ", ".join(names + ([f"+{left_out} more"] if left_out else []))
+
+def _skipped_lines(signals: list, max_tickers: int) -> list:
+    """Return the untaken buys, then the untaken sells: a line per strategy and reason, naming the tickers"""
+    lines = []
+    for side, heading in _SKIPPED:
+        reasons = defaultdict(lambda: defaultdict(int))
+        for row in signals:
+            if row.side == side:
+                reasons[(row.strategy, row.description)][row.ticker] += row.signals
+        if reasons:
+            lines.append(heading)
+        lines += [f"- {strategy}: {ticker_list(tickers, max_tickers)} ({description})"
+                  for (strategy, description), tickers in sorted(reasons.items())]
+    return lines
+
+def _trades_lines(orders: list, signals: list, open_positions: dict, max_tickers: int) -> list:
     """Return the trades lines for one asset: each strategy's buys, sells and open positions, then what wasn't taken"""
     sides = defaultdict(lambda: {"buy": 0, "sell": 0})
-    for row in fills:
-        sides[(row.strategy, row.holding_type)][row.side] += row.fills
-    lines = [f"{strategy}: {counted(counts['buy'], 'buy')}, {counted(counts['sell'], 'sell')}, "
-             f"{open_positions.get((strategy, holding_type), 0)} open"
+    for row in orders:
+        sides[(row.strategy, row.holding_type)][row.side] += row.orders
+    lines = [f"{strategy}: {counted(counts['buy'], 'buy')}, {counted(counts['sell'], 'sell')}; "
+             f"{counted(open_positions.get((strategy, holding_type), 0), 'position')} open now"
              for (strategy, holding_type), counts in sorted(sides.items())]
-    reasons = defaultdict(lambda: defaultdict(int))
-    for row in signals:
-        reasons[row.strategy][row.skip_reason] += row.signals
-    if reasons:
-        lines.append("Not taken: " + "; ".join(
-            f"{strategy}: " + ", ".join(f"{number} {reason}" for reason, number in sorted(by_reason.items()))
-            for strategy, by_reason in sorted(reasons.items())))
-    return lines
+    return lines + _skipped_lines(signals, max_tickers)
 
 def _shadowing_lines(signals: list) -> list:
     """Return the shadowing lines for one asset: each strategy's shadow buys and sells"""
@@ -94,32 +116,33 @@ def asset_of(asset_classes: dict, strategy: str, holding_type: str) -> str:
     """
     return feed(holding_type, asset_classes.get(strategy, "stock"))
 
-def digest_messages(kind: str, window: tuple, fills: list, signals: list, open_positions: dict,
-                    asset_classes: dict) -> dict:
+def digest_messages(kind: str, window: tuple, orders: list, signals: list, open_positions: dict,
+                    asset_classes: dict, max_tickers: int) -> dict:
     """Return one digest message per asset that had something in the window
 
     Parameters:
         kind (str): One of DIGEST_KINDS
         window (tuple): (start, end) from digest_window
-        fills (list): FillCount rows for the window
+        orders (list): OrderCount rows for the window
         signals (list): SignalCount rows for the window
         open_positions (dict): {(strategy, holding_type): open positions} now
         asset_classes (dict): {strategy name: ASSET_CLASS} of the loaded strategies
+        max_tickers (int): DIGEST_MAX_TICKERS
 
     Returns:
         {asset: message}
     """
     by_asset = defaultdict(lambda: ([], []))
     shadow = kind == "shadowing"
-    for row in [] if shadow else fills:
+    for row in [] if shadow else orders:
         by_asset[asset_of(asset_classes, row.strategy, row.holding_type)][0].append(row)
     for row in signals:
         if (row.skip_reason == SHADOW) == shadow:
             by_asset[asset_of(asset_classes, row.strategy, row.holding_type)][1].append(row)
     messages = {}
-    for asset, (asset_fills, asset_signals) in by_asset.items():
+    for asset, (asset_orders, asset_signals) in by_asset.items():
         lines = (_shadowing_lines(asset_signals) if shadow
-                 else _trades_lines(asset_fills, asset_signals, open_positions))
+                 else _trades_lines(asset_orders, asset_signals, open_positions, max_tickers))
         messages[asset] = "\n".join([_heading(kind, window), *lines])
     return messages
 
@@ -208,8 +231,8 @@ def digests_sent(conn) -> dict:
                                "start again at the open")
     return {kind: end for kind, end in ends.items() if end is not None}
 
-def send_digests(conn, calendar: dict, now: datetime, sent: dict, minutes: int, asset_classes: dict,
-                 notify) -> dict:
+def send_digests(conn, calendar: dict, now: datetime, sent: dict, minutes: int, max_tickers: int,
+                 asset_classes: dict, notify) -> dict:
     """Send each kind's digest when a window is due, saving its digest_sent row first so a failed save sends nothing
 
     A kind that fails doesn't stop the other; the first failure is raised once both were tried.
@@ -220,6 +243,7 @@ def send_digests(conn, calendar: dict, now: datetime, sent: dict, minutes: int, 
         now (datetime): The time now, timezone-aware
         sent (dict): {kind: where its last digest ended}, from digests_sent or the last call
         minutes (int): DIGEST_MINUTES
+        max_tickers (int): DIGEST_MAX_TICKERS
         asset_classes (dict): {strategy name: ASSET_CLASS} of the loaded strategies
         notify (callable): Sends (kind, message, asset) like notifications.send
 
@@ -232,9 +256,10 @@ def send_digests(conn, calendar: dict, now: datetime, sent: dict, minutes: int, 
         window = digest_window(calendar, now, sent.get(kind), minutes)
         if window is None:
             return
-        fills = fill_counts(conn, *window) if kind == "trades" else []
+        orders = order_counts(conn, *window) if kind == "trades" else []
         open_positions = open_position_counts(conn) if kind == "trades" else {}
-        messages = digest_messages(kind, window, fills, signal_counts(conn, *window), open_positions, asset_classes)
+        messages = digest_messages(kind, window, orders, signal_counts(conn, *window), open_positions, asset_classes,
+                                   max_tickers)
         if messages:
             insert_bot_event(conn, DIGEST_SENT, digest_detail(kind, window, sorted(messages)))
             conn.commit()
