@@ -11,7 +11,8 @@ from typing import NamedTuple
 #Local Imports
 from data import session_times
 from logger import health_log
-from monitoring.digests import NEW_YORK, asset_of, counted, each_kind, send_each
+from monitoring.digests import NEW_YORK, asset_of, each_kind, send_each
+from notifications import counted
 from storage.digests import (data_health_counts, day_events, day_results, fill_counts, rate_limit_low,
                              shadow_results)
 from storage.events import DIGEST_SENT, insert_bot_event, last_digests

@@ -12,7 +12,7 @@ from zoneinfo import ZoneInfo
 from config.constants import MARKET_TIME_ZONE
 from data import session_times
 from logger import health_log
-from notifications import feed
+from notifications import counted, feed
 from storage.connections import rollback_quietly
 from storage.digests import fill_counts, open_position_counts, signal_counts
 from storage.events import DIGEST_SENT, insert_bot_event, last_digests
@@ -50,18 +50,6 @@ def digest_window(calendar: dict, now: datetime, sent_until: datetime | None, mi
     end = close_at if now >= close_at else _last_boundary(now, minutes)
     start = open_at if sent_until is None or sent_until < open_at else sent_until
     return (start, end) if end > start else None
-
-def counted(number: int, word: str) -> str:
-    """Return a count with its word, plural when it isn't 1
-
-    Parameters:
-        number (int): The count
-        word (str): The singular word, e.g. "buy"
-
-    Returns:
-        e.g. "1 buy" or "2 buys"
-    """
-    return f"{number} {word}" if number == 1 else f"{number} {word}s"
 
 def _heading(kind: str, window: tuple) -> str:
     """Return a digest's first line, e.g. "Trades 10:00-11:00 ET" """

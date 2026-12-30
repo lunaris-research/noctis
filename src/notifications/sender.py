@@ -19,10 +19,10 @@ from logger import ChangeLog, health_log, redact, routine_log
 from notifications.discord import PostFailure, post_message, split_message
 from notifications.failed import REPORT, FailedLog
 from notifications.routing import resolve
+from notifications.wording import et_day, et_time, tags
 
 CRITICAL = "critical"
 FALLBACK = "health"
-MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
 OUTAGE = "outage"
 UNPOSTED = "unposted"
 REFUSED = "refused"
@@ -32,19 +32,20 @@ def _utc_now() -> datetime:
     return datetime.now(timezone.utc)
 
 def _delay_marker(failed_at: datetime) -> str:
-    """Return the prefix a resent part carries, e.g. "(delayed, first failed Nov 27 10:32 ET) " """
-    local = failed_at.astimezone(ZoneInfo(MARKET_TIME_ZONE))
-    return f"(delayed, first failed {MONTHS[local.month - 1]} {local.day} {local:%H:%M} ET) "
+    """Return the prefix a resent part carries, e.g. "(delayed, first failed Fri Nov 27 10:32 AM ET) " """
+    return f"(delayed, first failed {et_day(failed_at)} {et_time(failed_at)}) "
 
 def _refused_marker(status: int) -> str:
     """Return the prefix a critical part sent to FALLBACK carries, e.g. "[critical channel refused: status 403] " """
     return f"[critical channel refused: status {status}] "
 
-PART_LIMIT = (DISCORD_MAX_MESSAGE_CHARS - len(_delay_marker(datetime(2026, 12, 31, 23, 59, tzinfo=timezone.utc)))
+PART_LIMIT = (DISCORD_MAX_MESSAGE_CHARS - len(_delay_marker(datetime(2026, 12, 31, 3, 59, tzinfo=timezone.utc)))
               - len(_refused_marker(404)))
 
 class Notifier:
     """Holds one process's routing setup; no method raises
+
+    Every part of a message starts with its kind and label (the environment when no label is given).
 
     A message is posted by the bot to its kind's channel, when the channel and the token are set. Without them it's
     logged, and a critical one is also saved to failed_log (when there is one, and the same text isn't already
@@ -55,8 +56,10 @@ class Notifier:
     once to the health channel, marked with why; one refused there too stays waiting. A critical is never dropped.
     """
     def __init__(self, environment: str | None = None, token: str | None = None, routes: dict | None = None,
-                 http_post=requests.post, sleep=time.sleep, failed_log: FailedLog | None = None, clock=_utc_now):
+                 http_post=requests.post, sleep=time.sleep, failed_log: FailedLog | None = None, clock=_utc_now,
+                 label: str | None = None):
         self.environment = environment
+        self.label = label or environment
         self.table = None if routes is None else routes.get(environment)
         self.token = token or None
         self.http_post = http_post
@@ -125,12 +128,14 @@ class Notifier:
             return 0
 
     def _send(self, kind, message, asset):
-        """Route, mark, split and post one message, saving what doesn't go out"""
+        """Tag, route, split and post one message, saving what doesn't go out"""
         text = redact(message)
         if kind == CRITICAL and DISCORD_MENTION not in text:
-            text = f"{text} {DISCORD_MENTION}"
-        kind, asset, text = self._reroute(kind, asset, text)
-        parts = split_message(text, PART_LIMIT)
+            text = f"{text} {DISCORD_MENTION}" if text else DISCORD_MENTION
+        kind, asset, prefix = self._reroute(kind, asset, tags(kind, self.label))
+        prefix = prefix[:PART_LIMIT // 2]
+        parts = [prefix + part for part in split_message(text, PART_LIMIT - len(prefix))]
+        text = prefix + text
         if not parts:
             health_log.warning(f"Empty Discord {kind} message not sent")
             return False
@@ -272,7 +277,7 @@ class Notifier:
                          "they go out.")
         if not lines:
             return 0
-        text = f"{' '.join(lines)} {DISCORD_MENTION}"
+        text = f"{tags(CRITICAL, self.label)}{' '.join(lines)} {DISCORD_MENTION}"
         url = self._url(CRITICAL, None)
         failure = self._deliver(CRITICAL, url, text) if url else None
         if url is None or failure:

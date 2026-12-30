@@ -115,7 +115,7 @@ def start_process(process: str, env: Environment, *, token: str | None, git_comm
     lock_wait(settings.db_lock_wait_seconds)
     problems = list(extra_problems) + problems
     try:
-        routing = configure(env.discord, token, routes, process=process)
+        routing = configure(env.discord, token, routes, process=process, label=env.tag)
     except Exception as error:
         health_log.error("Configuring notifications failed", exc_info=error)
         routing = [f"notifications.configure failed: {type(error).__name__}: {error}"]

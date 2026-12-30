@@ -17,11 +17,12 @@ from notifications.connection import check_connection
 from notifications.failed import FailedLog
 from notifications.routing import ASSET_KINDS, ASSETS, BOT_KINDS, check_routes, feed
 from notifications.sender import Notifier
+from notifications.wording import counted, et_day, et_time
 
 _notifier = Notifier()
 
-def configure(environment: str, token: str | None, routes: dict, *, process: str, save_failed: bool = True,
-              log_dir: Path = LOG_DIR, http_post=requests.post, sleep=time.sleep) -> list:
+def configure(environment: str, token: str | None, routes: dict, *, process: str, label: str | None = None,
+              save_failed: bool = True, log_dir: Path = LOG_DIR, http_post=requests.post, sleep=time.sleep) -> list:
     """Set up routing for this process
 
     Bad entries are left out and the rest still work; each problem is logged and returned for the caller to
@@ -33,6 +34,8 @@ def configure(environment: str, token: str | None, routes: dict, *, process: str
         token (str | None): The Discord bot token; None or empty logs every message and saves critical ones
         routes (dict): DISCORD_ROUTES
         process (str): One of MESSAGE_PROCESSES; an unknown one saves no failed messages
+        label (str | None): Where every message says it came from ("dev", "test", "paper" or "live"); None uses
+            environment
         save_failed (bool): False for a process that saves no failed messages; process isn't checked then
         log_dir (Path): Folder for the failed-message file
         http_post (callable): How to post, like requests.post
@@ -53,7 +56,7 @@ def configure(environment: str, token: str | None, routes: dict, *, process: str
         problems.append(f"Unknown process {process!r}. Expected one of {list(MESSAGE_PROCESSES)}; failed messages "
                         f"aren't saved for resending")
     _notifier = Notifier(environment=environment, token=token, routes=clean, http_post=http_post, sleep=sleep,
-                         failed_log=failed_log)
+                         failed_log=failed_log, label=label)
     for problem in problems:
         health_log.warning(f"Discord routing: {problem}")
     return problems

@@ -61,7 +61,8 @@ def main(argv=None, *, outside: Outside | None = None, jobs_path: Path = JOBS_PA
                                 configure=outside.configure_secrets, configure_notifications=outside.configure,
                                 notify=outside.notify_critical)
         token = outside.get_secret("DISCORD_BOT_TOKEN")
-        problems = list(env.problems) + outside.configure(env.discord, token, DISCORD_ROUTES, process=PROCESS)
+        problems = list(env.problems) + outside.configure(env.discord, token, DISCORD_ROUTES, process=PROCESS,
+                                                          label=env.tag)
         if not token:
             health_log.error("DISCORD_BOT_TOKEN isn't in the secret store, so the scheduler can't send alerts: "
                              "failures are only in GitHub tickets, scripts/reports/ and this log")

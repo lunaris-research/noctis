@@ -167,7 +167,8 @@ def test_failed_post_saves_the_failed_part_and_the_rest(log_path):
 
     sender.send("routine", text)
 
-    assert [line["message"] for line in lines(log_path)] == ["y" * 1500, "z" * 1500]
+    assert [line["message"] for line in lines(log_path)] == ["[routine] [paper] " + "y" * 1500,
+                                                             "[routine] [paper] " + "z" * 1500]
 
 def test_logged_only_message_is_not_saved(log_path):
     """Save nothing for a kind whose channel isn't set up: it was never meant to be posted"""
@@ -184,7 +185,8 @@ def test_unknown_route_is_saved_under_health(log_path):
     sender.send("critcal", "Kill switch on")
 
     [line] = lines(log_path)
-    assert (line["kind"], line["message"]) == ("health", "[no route: critcal/None] Kill switch on")
+    assert (line["kind"], line["message"]) == ("health", "[no route: critcal/None] [critcal] [paper] "
+                                                       "Kill switch on")
 
 def test_resend_marks_the_delay_and_the_line_sent(log_path):
     """Resend a failed message marked with when it first failed (New York time), then never again"""
@@ -196,7 +198,8 @@ def test_resend_marks_the_delay_and_the_line_sent(log_path):
     first, second = sender.retry_failed(), sender.retry_failed()
 
     assert (first, second) == (1, 0)
-    assert discord.contents()[-1] == "(delayed, first failed Nov 27 10:32 ET) Market is open"
+    assert discord.contents()[-1] == ("(delayed, first failed Fri Nov 27 10:32 AM ET) [routine] [paper] "
+                                      "Market is open")
 
 def test_critical_is_resent_before_older_messages(log_path):
     """Resend critical first, then the rest oldest first"""
@@ -238,7 +241,7 @@ def test_rejected_message_doesnt_block_the_rest(log_path):
     resent = sender.retry_failed()
 
     assert (resent, sender.failed_log.pending()) == (1, [])
-    assert [entry.message for entry in sender.failed_log.dropped()] == ["rejected one"]
+    assert [entry.message for entry in sender.failed_log.dropped()] == ["[routine] [paper] rejected one"]
 
 def test_failed_resend_is_not_saved_again(log_path):
     """Keep one line per message: a resend that fails adds nothing"""
@@ -282,7 +285,8 @@ def test_resend_skips_a_kind_no_longer_set_up(log_path):
 
     resent = sender.retry_failed()
 
-    assert (resent, [entry.message for entry in sender.failed_log.pending()]) == (1, ["routine one"])
+    assert (resent, [entry.message for entry in sender.failed_log.pending()]) == (
+        1, ["[routine] [paper] routine one"])
 
 def test_resend_never_raises(log_path, monkeypatch):
     """Return 0 instead of raising when reading the log fails unexpectedly"""
@@ -304,6 +308,22 @@ def test_every_saved_part_fits_with_its_marker(log_path):
 
     assert discord.calls and all(len(content) <= DISCORD_MAX_MESSAGE_CHARS for content in discord.contents())
 
+@pytest.mark.parametrize("failed_at", [datetime(2026, 12, 31, 3, 59, tzinfo=timezone.utc),
+                                       datetime(2026, 12, 30, 17, 59, tzinfo=timezone.utc),
+                                       datetime(2026, 5, 13, 14, 32, tzinfo=timezone.utc)])
+def test_longest_delay_marker_leaves_the_part_whole(log_path, failed_at):
+    """Keep a full-size part's end when it's resent to health with both markers, whatever the time it failed"""
+    part = "w" * (PART_LIMIT - 3) + "end"
+    sender = notifier(FakeDiscord(), log_path)
+    sender.failed_log.save("critical", None, [part], failed_at)
+    calls = []
+    sender.http_post = critical_channel_answers(404, calls)
+
+    sender.retry_failed()
+
+    [content] = [content for channel, content in calls if channel == HEALTH]
+    assert content.endswith(part) and len(content) <= DISCORD_MAX_MESSAGE_CHARS
+
 def test_report_sends_one_summary_and_rotates(log_path):
     """Send one critical line naming how many messages are still waiting and where, then start a new file"""
     discord = FakeDiscord(down=True)
@@ -317,7 +337,7 @@ def test_report_sends_one_summary_and_rotates(log_path):
 
     assert waiting == 2
     assert discord.channels() == [CRITICAL]
-    assert "2 Discord messages couldn't be delivered" in discord.contents()[0]
+    assert discord.contents()[0].startswith("[critical] [paper] 2 Discord messages couldn't be delivered")
     assert "notifications_failed_bot.log.2026-11-27" in discord.contents()[0]
     assert sender.failed_log.pending() == []
 
@@ -810,7 +830,8 @@ def test_report_line_is_not_carried_into_the_next_day(log_path):
     sender.report_failed()
 
     pending = sender.failed_log.pending()
-    assert [entry.message for entry in pending if entry.origin == "carried"] == [f"Kill switch on {DISCORD_MENTION}"]
+    assert [entry.message for entry in pending if entry.origin == "carried"] == [
+        f"[critical] [paper] Kill switch on {DISCORD_MENTION}"]
     assert [entry.origin for entry in pending].count("report") == 1
 
 def test_report_counts_only_the_days_own_failures(log_path, caplog):
@@ -849,7 +870,7 @@ def test_two_reports_carry_each_critical_once(log_path):
         clock.now += timedelta(days=1)
 
     assert [entry.message for entry in sender.failed_log.pending() if entry.origin != "report"] == \
-           [f"Kill switch on {DISCORD_MENTION}"]
+           [f"[critical] [paper] Kill switch on {DISCORD_MENTION}"]
 
 def test_critical_refused_by_both_channels_doesnt_block_the_rest(log_path):
     """Try a critical both channels refuse once per process, so a pile of them can't keep newer parts waiting"""
@@ -1013,7 +1034,8 @@ def test_critical_with_nowhere_to_go_is_saved_when_the_file_cant_be_read(log_pat
     with caplog.at_level(logging.WARNING, logger="health"):
         sender.send("critical", "Kill switch on")
 
-    assert [line["message"] for line in lines(log_path)] == [f"Kill switch on {DISCORD_MENTION}"]
+    assert [line["message"] for line in lines(log_path)] == [
+        f"[critical] [paper] Kill switch on {DISCORD_MENTION}"]
     assert "Couldn't check" in caplog.text
 
 def test_critical_with_nowhere_to_go_saves_only_its_parts_not_waiting(log_path):

@@ -147,7 +147,7 @@ def test_main_sets_up_discord_for_dev_saving_what_fails(tmp_path):
 
     args, kwargs = started.configured[0]
     assert args[:2] == ("dev", "fake-discord")
-    assert kwargs == {"process": "scheduler"}
+    assert kwargs == {"process": "scheduler", "label": "dev"}
 
 def test_main_exits_2_and_alerts_on_a_bad_jobs_file(tmp_path):
     """Exit 2 with one alert listing the problems, and run nothing, when the jobs file can't be used"""

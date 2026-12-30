@@ -245,8 +245,22 @@ def test_run_inside_the_window_checks_with_its_own_discord_setup(tmp_path):
 
     assert enter.calls == [(("watchdog", ["--env", "dev"]), {})]
     assert configure.calls[0][0][0] == "dev"
-    assert configure.calls[0][1] == {"process": "watchdog", "save_failed": False}
+    assert configure.calls[0][1] == {"process": "watchdog", "label": "dev", "save_failed": False}
     assert [message.split(":")[0] for _, message in discord.sent] == ["Noctis bot heartbeat is stale"]
+
+@pytest.mark.parametrize("name, trading_mode, channel, label", [("test", "paper", "dev", "test"),
+                                                                ("prod", "paper", "paper", "paper"),
+                                                                ("prod", "live", "live", "live")])
+def test_run_labels_its_messages_with_where_it_runs(tmp_path, name, trading_mode, channel, label):
+    """Post to the environment's channels, with test told apart from dev and prod named by its account"""
+    now = utc(25, 15, 30)
+    configure = Recorder(returns=[])
+
+    run(["--env", name], now=lambda: now, configure=configure, read=lambda: {"bot": now, "fill_stream": now},
+        enter=Recorder(returns=Environment(name=name, trading_mode=trading_mode, settings_file=".env")),
+        notify=Discord().send, log=WatchdogLog(tmp_path / "watchdog.log"))
+
+    assert (configure.calls[0][0][0], configure.calls[0][1]["label"]) == (channel, label)
 
 def test_run_sets_the_real_lock_wait_by_default():
     """Hand the lock wait to storage.connections unless a test passes its own"""

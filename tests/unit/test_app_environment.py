@@ -536,7 +536,30 @@ def test_refusal_sets_up_notifications_that_save_nothing(fake_store):
                       configure_notifications=lambda *args, **kwargs: calls.append((args, kwargs)),
                       notify=posted, exit=lambda code: None)
 
-    assert calls == [(("dev", "fake-bot-token", DISCORD_ROUTES), {"process": "fill_stream", "save_failed": False})]
+    assert calls == [(("dev", "fake-bot-token", DISCORD_ROUTES), {"process": "fill_stream", "save_failed": False,
+                                                                "label": "dev"})]
+
+@pytest.mark.parametrize("name, trading_mode, label", [("test", None, "test"), ("dev", "live", "dev"),
+                                                       ("prod", "paper", "paper"), ("prod", None, "live")])
+def test_refusal_is_tagged_with_its_environment(fake_store, monkeypatch, name, trading_mode, label):
+    """Tag a refusal test or dev by name, and prod by the account its channel is for"""
+    fake_store({"DISCORD_BOT_TOKEN": "fake-bot-token"}, environment=name)
+    monkeypatch.setitem(environment.REFUSAL_SECRETS_SOURCES, name, "keyring")
+    labels = []
+
+    enter_environment("bot", ["--env", name], environ={}, load=failing_load("refused", trading_mode=trading_mode),
+                      configure_notifications=lambda *args, **kwargs: labels.append(kwargs["label"]),
+                      notify=posted, exit=lambda code: None)
+
+    assert labels == [label]
+
+@pytest.mark.parametrize("name, trading_mode, tag", [("dev", "paper", "dev"), ("test", "paper", "test"),
+                                                     ("prod", "paper", "paper"), ("prod", "live", "live")])
+def test_environment_tag_says_which_account_prod_uses(name, trading_mode, tag):
+    """Tag dev and test by name and prod by its account, so a live message always says live"""
+    env = environment.Environment(name=name, trading_mode=trading_mode, settings_file=".env")
+
+    assert env.tag == tag
 
 def test_refusal_of_an_unknown_environment_sets_up_no_notifications():
     """Leave notifications alone for an unknown environment name (there's no channel to post to)"""

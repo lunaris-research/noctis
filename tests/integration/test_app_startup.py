@@ -30,6 +30,7 @@ from storage.health import insert_health_status
 DOWN = pyodbc.OperationalError("08001", "TCP Provider: No connection could be made")
 PROD_PAPER = Environment(name="prod", trading_mode="paper", settings_file=".env")
 DEV = Environment(name="dev", trading_mode="paper", settings_file=".env.dev")
+TEST = Environment(name="test", trading_mode="paper", settings_file=".env.test")
 
 class Configure:
     """Stands in for notifications.configure: records its call and returns the given problems"""
@@ -38,8 +39,8 @@ class Configure:
         self.problems = list(problems)
         self.calls = []
 
-    def __call__(self, environment, token, routes, *, process):
-        self.calls.append((environment, token, routes is DISCORD_ROUTES, process))
+    def __call__(self, environment, token, routes, *, process, label):
+        self.calls.append((environment, token, routes is DISCORD_ROUTES, process, label))
         return list(self.problems)
 
 def start(conn, *, raw=None, configure=None, notes=None, connect=None, extra_problems=(), start_monitor=None,
@@ -109,7 +110,8 @@ def test_start_records_the_process_environment_and_commit(bot_conn):
     settings, reader = start(bot_conn, configure=configure, notes=notes)
 
     assert lifecycle(bot_conn, "bot_started") == [("bot", "c" * 40, "started on prod (paper)")]
-    assert (configure.calls, reader, criticals(notes)) == ([("paper", "token", True, "bot")], "reader for bot", [])
+    assert (configure.calls, reader, criticals(notes)) == (
+        [("paper", "token", True, "bot", "paper")], "reader for bot", [])
     assert routines(notes) == ["Noctis bot started: PAPER · prod · data plan delayed · commit cccccccccccc · "
                                "restart: first start."]
     assert lifecycle(bot_conn, "restart_reason") == [("bot", None, "first start")]
@@ -297,7 +299,7 @@ def test_failed_catch_up_is_alerted_and_recorded(bot_conn):
 
 def test_configure_that_raises_is_recorded_and_the_start_goes_on(bot_conn):
     """Record a notifications.configure that raises as a notifications_problem, and still start the reader"""
-    def broken(environment, token, routes, *, process):
+    def broken(environment, token, routes, *, process, label):
         raise RuntimeError("bad routes")
 
     notes = Notes()
@@ -315,7 +317,7 @@ def test_fill_stream_starts_under_its_own_process_name(bot_conn):
     start_process("fill_stream", PROD_PAPER, token=None, git_commit="d" * 40, connect=Connector(bot_conn),
                   notify=notes.send, configure=configure, start_monitor=lambda process: None)
 
-    assert configure.calls == [("paper", None, True, "fill_stream")]
+    assert configure.calls == [("paper", None, True, "fill_stream", "paper")]
     assert lifecycle(bot_conn, "bot_started") == [("fill_stream", "d" * 40, "started on prod (paper)")]
 
 def test_bot_ticks_on_the_cycle_seconds_it_was_started_with(bot_conn):
@@ -346,8 +348,17 @@ def test_dev_start_posts_to_the_dev_discord_environment(bot_conn):
     start_process("bot", DEV, token="token", git_commit="e" * 40, connect=Connector(bot_conn), notify=Notes().send,
                   configure=configure, start_monitor=lambda process: None)
 
-    assert configure.calls == [("dev", "token", True, "bot")]
+    assert configure.calls == [("dev", "token", True, "bot", "dev")]
     assert lifecycle(bot_conn, "bot_started") == [("bot", "e" * 40, "started on dev (paper)")]
+
+def test_test_start_posts_to_the_dev_channels_labelled_test(bot_conn):
+    """Share Discord's dev channels on test, but label its messages test"""
+    configure = Configure()
+
+    start_process("bot", TEST, token="token", git_commit="e" * 40, connect=Connector(bot_conn), notify=Notes().send,
+                  configure=configure, start_monitor=lambda process: None)
+
+    assert configure.calls == [("dev", "token", True, "bot", "test")]
 
 def test_start_with_an_unknown_commit_saves_no_commit(bot_conn):
     """Save the start with no commit when git couldn't say which one runs"""

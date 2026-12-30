@@ -210,7 +210,7 @@ def run(argv: list, *, now=utc_now, raw: dict | None = None, enter=enter_environ
     env = enter(PROCESS, argv)
     problems += logger.LOG_DIR_PROBLEMS
     problems += configure(env.discord, credentials.get("DISCORD_BOT_TOKEN"), DISCORD_ROUTES, process=PROCESS,
-                          save_failed=False)
+                          label=env.tag, save_failed=False)
     for problem in problems:
         health_log.warning(f"Watchdog setting problem: {problem}")
     watch(moment, settings, read_heartbeats=read, log=log or WatchdogLog(), notify=notify, problems=problems,
