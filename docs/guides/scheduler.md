@@ -206,7 +206,7 @@ Every alert goes to the `health` kind (the `dev-all` channel, which takes every 
 | A failed run | `Scheduler: job audit (paper_audit_check.py) exited with code 1. Report: scheduler_audit_20261215_1620.txt. GitHub ticket #12 opened.` |
 | Killed | `... was stopped at its 60 min time limit. ... It was stopped before its own cleanup. A paper check can leave orders or shares on the paper account: run one with --cleanup.` |
 | Skipped | `... was skipped: its time, 10:30 New York, passed more than 15 min before it could start (was the computer off or asleep?). ...` |
-| End of the day | `Scheduler done for 2026-12-15: 1 passed, 1 failed (1 failed).` |
+| End of the day | `Scheduler done for Tue Dec 15: 1 passed, 1 failed (1 failed).` |
 
 **An alert Discord doesn't take isn't lost.** It's saved in `logs/notifications_failed_scheduler.log` and sent again while the scheduler waits, marked "delayed". What's left at the end of the day goes out at the next start.
 
@@ -294,7 +294,7 @@ All of `scripts/reports/` is git-ignored. Tickets in GitHub hold only the safe f
 | A process won't end when its job is stopped | The next job still runs | In the job's alert: "a process it started is still running" | The owner ends it |
 | The daily record can't be read, or is damaged | Nothing more runs today, exit 1 | Once | The owner fixes or deletes the file |
 | A second scheduler starts | It stops at once without running anything | None; once if the first is stuck on another day | The first one ends |
-| The scheduler itself crashes | Nothing more runs today, exit 1 | Once: "Scheduler crashed (...)" | The next start |
+| The scheduler itself crashes | Nothing more runs today, exit 1 | Once: "Scheduler crashed. ..." (the error is in the log) | The next start |
 
 ---
 

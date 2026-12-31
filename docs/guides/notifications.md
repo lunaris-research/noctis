@@ -14,7 +14,8 @@ A guide to the `notifications` package: how one `send(kind, message, asset)` cal
 
 | File | Job |
 |---|---|
-| `notifications/__init__.py` | The front door: `configure`, `send`, `retry_failed`, `report_failed`, `check_connection`. The rest of the bot imports only from here. |
+| `notifications/__init__.py` | The front door: `configure`, `send`, `retry_failed`, `report_failed`, `check_connection`, `feed` and the wording helpers. The rest of the bot imports only from here. |
+| `notifications/wording.py` | Pure: the tags every message starts with, and the helpers that word times, days, counts and lists (section 3d). |
 | `notifications/routing.py` | Pure: the lists of environments, kinds and assets; `check_routes` (clean the routing table) and `resolve` (find one message's channel). |
 | `notifications/discord.py` | Pure apart from the HTTP call: `split_message` (fit Discord's 2000 characters) and `post_message` (post one part, wait once on a short rate limit), which returns `None` or a `PostFailure` (`status`, `detail`, and `outage`: network error, 401, 429 or 5xx). |
 | `notifications/sender.py` | `Notifier`: one process's setup (environment, token, routes) and the send, resend and end-of-day report logic. A message is posted by the bot (`_url`, `_post`) when its channel and the token are set; with neither it's logged (and a critical one is saved for resending). |
@@ -51,8 +52,8 @@ Other code imports only from `notifications`:
 
 | Name | What it does | Called by |
 |---|---|---|
-| `configure(environment, token, routes, *, process, save_failed=True)` | Sets up one process: its environment's routes, the bot token and its failed-message file; returns the routing problems for the caller to alert | `app/startup.py`, `app/environment.py` (a refusal), `watchdog.py`, `scripts/scheduler.py` |
-| `send(kind, message, asset=None)` | Sends one message; returns whether it was posted; **never raises** | nearly every module, usually passed in as `notify` |
+| `configure(environment, token, routes, *, process, label=None, save_failed=True)` | Sets up one process: its environment's routes, the bot token, the label its messages carry (`paper`, `live`, `dev`, `test`) and its failed-message file; returns the routing problems for the caller to alert | `app/startup.py`, `app/environment.py` (a refusal), `watchdog.py`, `scripts/scheduler.py` |
+| `send(kind, message, asset=None, detail=None)` | Sends one message (`detail` is never sent: it tells two problems with the same text apart); returns whether it was posted; **never raises** | nearly every module, usually passed in as `notify` |
 | `retry_failed()` | Resends saved parts, every minute (section 5) | the cycle, the `resend` job, the fill stream's upkeep |
 | `report_failed()` | The daily failed-message line, then rotates the file (section 5) | the `failed_report` job, the fill stream's upkeep |
 | `feed(holding_type, asset_class="stock")` | Picks the asset for a per-asset message (section 3a) | `fills/handler.py`, `monitoring/digests.py` |
@@ -113,6 +114,33 @@ DISCORD_ROUTES = {
 
 ---
 
+## 3d. How messages are worded
+
+Messages are read on a phone, so they're short: what happened, and what to do about it. Everything else goes to the logs.
+
+```
+[critical] [live] Buying stopped: the bot can't save orders. Sells still work.
+[health] [paper] momentum failed on AAPL, MSFT, F, +2 more. Its other tickers still run.
+```
+
+- **Tags:** `send` starts every message with its kind and the process's label (`tags`). The caller never writes them.
+- **Plain words:** no error text, setting names, table names or IDs, unless changing that setting is the fix. No emojis.
+- **The log comes first.** The full detail (error, IDs, numbers) is logged before the short message goes out. `ChangeLog.failed` / `recovered` / `update` take `detail=` for the log line beside the message; a fill alert has `Alert.detail`; a risk event has `message` (saved and logged) and `alert` (sent).
+- **At most 3 names** (`MAX_NAMES`), then "+N more".
+
+| Helper | Gives |
+|---|---|
+| `et_time(moment)` | `10:05 AM ET` |
+| `et_range(start, end)` | `10:00 AM to 11:00 AM ET` |
+| `et_day(day)` | `Wed Nov 25` |
+| `counted(number, noun)` | `1 buy`, `2 buys` |
+| `named(items)` | `AAPL, F, GAP, +2 more` |
+| `and_list(items)` | `AAPL, F, GAP and 2 more` |
+
+A time without a time zone is read as UTC, as the database stores it. `execution.order_name` turns one of the bot's order IDs into words (`momentum buy AAPL`).
+
+---
+
 ## 4. Settings
 
 All in `config/constants.py`:
@@ -148,7 +176,7 @@ logs/notifications_failed_bot.log           (also ..._fill_stream.log and ..._sc
 - **Only real failures are saved.** A non-critical kind whose channel isn't set up yet is only logged, never saved; a critical one with nowhere to go is saved.
 - **The script scheduler** resends its own file while it waits for a job and after the day's summary. It never rotates the file: what's left goes out the next time it runs (`docs/guides/scheduler.md` section 3e).
 - **The watchdog saves nothing** (`configure(..., save_failed=False)`; it alerts the routing problems once, with its settings): an alert it couldn't post isn't marked as sent in its own memory, so its next check (5 minutes later) sends it again (`docs/guides/monitoring.md` section 3h).
-- **Every minute, `retry_failed()`** (the bot: by the cycle, or the `resend` job on a tick without one; the fill stream: by its upkeep after each catch-up; one resend runs at a time): critical first, then oldest first, posting at most `NOTIFY_RETRY_BATCH` (10) parts per minute so the backlog can't trip a new rate limit. Each resent part starts with **`(delayed, first failed Nov 27 10:32 ET)`**. The batch stops at the bot's first **outage** (network error, 401 bad token, 429, 5xx). A part **stays waiting** while the bot is down, or when it has nowhere to go (no token, or its kind has no channel; it doesn't use a slot); it's **dropped** (`{"dropped": id, "reason": …}`, logged with its text, counted in the 16:30 summary) only when Discord refused it on its own (another 4xx). A critical part is never dropped: a refusal sends it to `health`, marked (section 6), and if that's refused too it stays waiting but is **skipped** (no slot, no posts) until a critical alert gets through to either channel or the process restarts (it keeps its id when carried, so the 16:30 rotation doesn't un-skip it), so a pile of them can't keep newer parts waiting. With no token the resend reads nothing. A failed resend adds no new line. If a part was posted but its `sent` line can't be written (a full disk), it's logged as an error and not posted again by this process, and the 16:30 rotation treats it as sent (not carried, not counted). **A critical both channels keep refusing never goes away on its own:** it's carried into each new day's file and counted in each 16:30 line until a channel takes it. To give up on one, append `{"dropped": "<id>", "reason": "owner"}` to the file by hand.
+- **Every minute, `retry_failed()`** (the bot: by the cycle, or the `resend` job on a tick without one; the fill stream: by its upkeep after each catch-up; one resend runs at a time): critical first, then oldest first, posting at most `NOTIFY_RETRY_BATCH` (10) parts per minute so the backlog can't trip a new rate limit. Each resent part starts with **`(delayed, first failed Fri Nov 27 10:32 AM ET)`**. The batch stops at the bot's first **outage** (network error, 401 bad token, 429, 5xx). A part **stays waiting** while the bot is down, or when it has nowhere to go (no token, or its kind has no channel; it doesn't use a slot); it's **dropped** (`{"dropped": id, "reason": …}`, logged with its text, counted in the 16:30 summary) only when Discord refused it on its own (another 4xx). A critical part is never dropped: a refusal sends it to `health`, marked (section 6), and if that's refused too it stays waiting but is **skipped** (no slot, no posts) until a critical alert gets through to either channel or the process restarts (it keeps its id when carried, so the 16:30 rotation doesn't un-skip it), so a pile of them can't keep newer parts waiting. With no token the resend reads nothing. A failed resend adds no new line. If a part was posted but its `sent` line can't be written (a full disk), it's logged as an error and not posted again by this process, and the 16:30 rotation treats it as sent (not carried, not counted). **A critical both channels keep refusing never goes away on its own:** it's carried into each new day's file and counted in each 16:30 line until a channel takes it. To give up on one, append `{"dropped": "<id>", "reason": "owner"}` to the file by hand.
 - **Room for the marker:** messages are split a little under 2000 characters (`PART_LIMIT`), so a part plus its marker always fits.
 - **After the close, `report_failed()`** at `NOTIFY_FAILED_REPORT_TIME` (16:30 ET; each process reports its own file: the bot's `failed_report` job, the fill stream's upkeep): one critical line says *"N Discord messages couldn't be delivered today; they're in notifications_failed_bot.log.2026-11-27"*, counting only the day's own parts (waiting or dropped), and adds *"Critical Discord messages still waiting: M; they're resent until they go out"* when any were carried (today's waiting criticals are in both counts: they're listed in the day's file and carried). Then the file is **rotated** (renamed with the New York date, `-2` if that name exists). Critical parts still waiting are **carried** into the new file with their first `failed_at` (marked `"origin": "carried"`); other parts left in a rotated file are not resent: read them there. Reading, renaming and carrying happen under the file's lock, so a part saved meanwhile is never stranded; the carried parts are written to `<file>.carry` first, **under their own ids**, and moved into the new file once the day's file is renamed. A carry left behind (a crash, a rename or delete another program blocked, a full disk) is moved in at the next read (the resend every minute, or the next start), skipping every part whose id is already in the file, then removed. So a failure at any step never loses a carried part and never makes one wait twice: a carry whose rename never happened adds nothing (its parts are still waiting in the file), and one moved in just before a crash isn't added again. A carry that can't be moved in is logged once in `health.log` and tried again at every read. Every write first ends a line a crash cut off, so the next line is still read. If the line can't be posted (Discord down, no channel or token), it's saved to the new file (`"origin": "report"`, with a `health.log` warning) and resent; it's never carried, since the next report replaces it.
 - **A line that can't be read** (cut off by a crash, edited by hand) is skipped and logged once to `health.log`; the rest still go.
@@ -159,7 +187,7 @@ logs/notifications_failed_bot.log           (also ..._fill_stream.log and ..._sc
 
 | Situation | What happens |
 |---|---|
-| No `DISCORD_BOT_TOKEN` | nothing is posted: critical → one `health.log` warning (not one per message), each text logged, and its parts saved for resending, leaving out any part with the same text already waiting in the file (checked in the file, so a restart doesn't save it twice; if the file can't be read for that check, `health.log` warns and every part is saved); it goes out once the token is set and the process restarts, and until then the resend doesn't read the file. Everything else → `routine.log` only. Startup lists the missing token as a problem (alerted, recorded in `bot_events`). |
+| No `DISCORD_BOT_TOKEN` | nothing is posted: critical → one `health.log` warning (not one per message), each text logged, and its parts saved for resending, leaving out any part already waiting in the file (checked in the file, so a restart doesn't save it twice; two fill problems with the same text but another `detail` are both saved; if the file can't be read for that check, `health.log` warns and every part is saved); it goes out once the token is set and the process restarts, and until then the resend doesn't read the file. Everything else → `routine.log` only. Startup lists the missing token as a problem (alerted, recorded in `bot_events`). |
 | Kind listed but its channel is `None` | same as above, no warning (it's just not set up yet) |
 | Misspelled kind, unknown asset, or a per-asset kind without an asset | goes to the environment's `health` channel as `[no route: kind/asset] message`; `health.log` warns **once per route**. It's a bug to fix. A unit test checks every real kind has a route in every environment. |
 | `critical` route missing or mistyped | **never rerouted to health**: it's logged and saved for resending, with one warning at startup |
@@ -179,7 +207,7 @@ logs/notifications_failed_bot.log           (also ..._fill_stream.log and ..._sc
 
 ## 8. Checking it
 
-- `pytest tests/unit/test_notifications_routing.py tests/unit/test_notifications_discord.py tests/unit/test_notifications_send.py tests/unit/test_notifications_failed.py tests/unit/test_notifications_check.py`
+- `pytest tests/unit/test_alert_wording.py tests/unit/test_notifications_wording.py tests/unit/test_notifications_routing.py tests/unit/test_notifications_discord.py tests/unit/test_notifications_send.py tests/unit/test_notifications_failed.py tests/unit/test_notifications_check.py`
 - After you create the server (`docs/guides/discord.md` section 3c): put the token in the keyring as `DISCORD_BOT_TOKEN` (`scripts/tools/set_secrets.py --env dev`), paste the channel IDs into `DISCORD_ROUTES`, and send one test message per channel during the paper check.
 
 - `python scripts/tools/discord_check.py --environment dev` posts one test message to every channel set for an environment and prints PASS or FAIL per channel (the owner runs it).

@@ -19,7 +19,7 @@ from audit_samples import (AFTER_CLOSE, DAY, Alerts, Notes, FakeAuditBroker, dat
                            trading_calendar)
 from fill_samples import CommitCounter, add_bracket, add_sell, add_strategy, fill, order, positions
 from fills.events import from_activity
-from fills.handler import HandleResult, process_update
+from fills.handler import Alert, HandleResult, process_update
 from storage.fills import save_broker_event
 from risk_samples import as_admin
 from audit.matching import day_window
@@ -215,9 +215,9 @@ def test_price_mismatch_fails_then_a_correction_resolves_it(conn, strategy_id, a
     first, second = audit_rows(conn)
     assert (first.status, first.price_mismatches, second.status) == ("fail", 1, "pass")
     assert first.resolved_at is not None and report.resolved == (first.audit_id,)
-    assert "resolved" in notes.of("audit")[-1]
+    assert "audit's problems are fixed" in notes.of("audit")[-1]
 
-def test_quantity_mismatch_fails(conn, strategy_id, alerts, notes):
+def test_quantity_mismatch_fails(conn, strategy_id, alerts, notes, caplog):
     """Fail a day whose fill has a different share count at Alpaca"""
     buy, target = round_trip(conn, strategy_id)
 
@@ -225,9 +225,9 @@ def test_quantity_mismatch_fails(conn, strategy_id, alerts, notes):
 
     assert audit_rows(conn)[0].quantity_mismatches == 1
     assert [row.kind for row in failure_rows(conn)] == ["quantity_mismatch"]
-    assert "• quantity_mismatch on AAPL fill exec-leg: Alpaca 9, database 10" in notes.of("audit")[1]
+    assert "- quantity_mismatch on AAPL fill exec-leg: Alpaca 9, database 10" in caplog.text
 
-def test_order_whose_fills_dont_add_up_fails(conn, strategy_id, alerts, notes):
+def test_order_whose_fills_dont_add_up_fails(conn, strategy_id, alerts, notes, caplog):
     """Fail on an order whose filled quantity isn't the sum of its trades"""
     ids = add_bracket(conn, strategy_id)
     buy = buy_fill()
@@ -238,8 +238,7 @@ def test_order_whose_fills_dont_add_up_fails(conn, strategy_id, alerts, notes):
     audit(conn, FakeAuditBroker([fill_activity(buy), fill_activity(leg_fill())]), alerts, notes)
 
     assert [tuple(row) for row in failure_rows(conn)] == [("order_fill_mismatch", "AAPL", None)]
-    assert ("• order_fill_mismatch on AAPL: order leg-stop-1 filled 3, its trades hold 0"
-            in notes.of("audit")[1])
+    assert "- order_fill_mismatch on AAPL: order leg-stop-1 filled 3, its trades hold 0" in caplog.text
 
 def test_repeated_failure_alerts_only_the_first_time(conn, strategy_id, alerts, notes):
     """Send no new alert when a re-audit finds the same open problem again (reminders cover it)"""
@@ -273,7 +272,7 @@ def test_audit_after_an_outage_says_it_runs_again(conn, alerts, notes):
     report = audit(conn, FakeAuditBroker(), alerts, notes, watch=watch)
 
     assert report.status == "pass"
-    assert alerts.sent[-1] == "The end-of-day audit is running again."
+    assert alerts.sent[-1] == "The end-of-day audit runs again."
 
 def test_failure_after_the_run_row_is_written_rolls_the_run_back(conn, alerts, notes, monkeypatch):
     """Roll back a half-saved run when resolving fails after the row was inserted; only the activities stay committed"""
@@ -304,7 +303,7 @@ def test_database_down_saves_nothing_and_alerts(conn, alerts, notes, monkeypatch
     assert conn.rollbacks >= 1
     assert len(alerts.sent) == 1 and "database" in alerts.sent[0]
 
-def test_unexpected_error_saves_nothing_alerts_and_never_raises(conn, alerts, notes, monkeypatch):
+def test_unexpected_error_saves_nothing_alerts_and_never_raises(conn, alerts, notes, monkeypatch, caplog):
     """Catch an error nobody expected (e.g. an odd activity from Alpaca): roll back, alert, carry on"""
     def broken(*args, **kwargs):
         raise KeyError("symbol")
@@ -313,8 +312,8 @@ def test_unexpected_error_saves_nothing_alerts_and_never_raises(conn, alerts, no
     report = audit(conn, FakeAuditBroker(), alerts, notes)
 
     assert (report.status, audit_rows(conn)) == ("failed", [])
-    assert len(alerts.sent) == 1 and "KeyError" in alerts.sent[0]
-    assert "Nothing was saved" not in alerts.sent[0]
+    assert len(alerts.sent) == 1 and "audit failed" in alerts.sent[0]
+    assert "KeyError" in caplog.text and "were saved; the audit result wasn't" in caplog.text
 
 def test_open_swing_position_at_the_close_is_a_share_mismatch_that_blocks_nothing(conn, swing_id, alerts, notes):
     """Record a share mismatch at the close without blocking buys; the next match resolves it"""
@@ -392,7 +391,8 @@ def test_day_position_still_open_the_next_day_is_not_alerted_again(conn, strateg
 
     assert open_blocked_tickers(conn) == frozenset({"AAPL"})
     assert len(alerts.sent) == 1
-    assert sum("problems:" in message and "eod_position_open" in message for message in notes.of("audit")) == 1
+    assert sum(message.startswith("Mon Nov 2 failed") and "still open after the close" in message
+               for message in notes.of("audit")) == 1
 
 def hold_second_position(conn, strategy_id):
     """Fill a second bracket buy of AAPL on NEXT_DAY through the stream, never sold, and return the fill"""
@@ -410,8 +410,8 @@ def test_second_day_position_on_a_ticker_with_an_open_failure_is_alerted(conn, s
     audit(conn, FakeAuditBroker([fill_activity(again)], positions={"AAPL": 20}), alerts, notes, audit_date=NEXT_DAY,
           now=NEXT_CLOSE)
 
-    assert alerts.sent[-1] == ("Audit of 2026-11-03 failed: 1 problem(s), buys of AAPL blocked. Details in the audit "
-                               "channel.")
+    assert alerts.sent[-1] == ("The Tue Nov 3 audit found 1 problem. Buys of AAPL are stopped until it's fixed. "
+                               "Details are in the audit channel.")
 
 def sell_next_morning(conn, strategy_id):
     """Sell the held AAPL position through the stream on NEXT_DAY's morning and return the fill"""
@@ -430,7 +430,7 @@ def test_closed_day_position_clears_the_failure_at_the_next_now_check(conn, stra
 
     assert (report.status, audit_rows(conn)[0].resolved_at is not None) == ("pass", True)
     assert open_blocked_tickers(conn) == frozenset()
-    assert notes.of("audit")[-1] == "Audit failure of 2026-11-02 resolved (eod_position_open)."
+    assert notes.of("audit")[-1] == "The Mon Nov 2 audit's problems are fixed."
     assert len(alerts.sent) == 1
 
 def test_closing_one_of_two_day_positions_resolves_it_and_keeps_the_ticker_blocked(conn, strategy_id, alerts, notes):
@@ -444,7 +444,7 @@ def test_closing_one_of_two_day_positions_resolves_it_and_keeps_the_ticker_block
           audit_date=NEXT_DAY, now=NEXT_CLOSE)
 
     first = positions(conn)[0].position_id
-    assert f"Audit problems of 2026-11-02 resolved: eod_position_open on AAPL position {first}." in notes.of("audit")
+    assert "Fixed from the Mon Nov 2 audit:\n- AAPL: still open after the close" in notes.of("audit")
     assert open_blocked_tickers(conn) == frozenset({"AAPL"})
 
 def test_closed_day_position_lifts_its_block_while_another_problem_keeps_the_day_open(conn, strategy_id, alerts,
@@ -495,9 +495,8 @@ def test_re_audit_of_the_day_without_the_now_checks_carries_the_day_position_fai
     first, second = audit_rows(conn)
     kinds = conn.execute("SELECT kind FROM audit_failures WHERE audit_id = ?", second.audit_id).fetchall()
     assert (first.resolved_at is not None, [row.kind for row in kinds]) == (True, ["eod_position_open"])
-    assert ("Audit of 2026-11-02 ❌ stocks: 1 of 1 fills matched, orders ✅, still open from earlier runs: "
-            "eod_position_open on AAPL (shares, cash and positions not checked). Buys of AAPL blocked; sells still go "
-            "out.") in notes.of("audit")
+    assert ("Mon Nov 2 failed: 1 problem\n- AAPL: still open after the close\nBuys of AAPL are stopped until this is "
+            "fixed.\nShares, cash and positions weren't checked.") in notes.of("audit")
     assert second.notes.endswith("; 1 unchecked share, cash or open-position problems carried from earlier runs")
     assert open_blocked_tickers(conn) == frozenset({"AAPL"})
 
@@ -509,8 +508,8 @@ def test_carried_day_position_failure_isnt_resolved_while_its_position_stays_ope
 
     audit(conn, FakeAuditBroker(positions={"AAPL": 10}), alerts, notes, audit_date=NEXT_DAY, now=NEXT_CLOSE)
 
-    assert [message for message in notes.of("audit") if "resolved" in message] == [
-        "Audit problems of 2026-11-02 resolved: price_mismatch on AAPL fill exec-buy."]
+    assert [message for message in notes.of("audit") if "ixed" in message.splitlines()[0]] == [
+        "Fixed from the Mon Nov 2 audit:\n- AAPL: a fill's price doesn't match Alpaca"]
     assert open_blocked_tickers(conn) == frozenset({"AAPL"})
 
 def test_past_day_without_the_now_checks_leaves_shares_and_cash_empty(conn, alerts, notes):
@@ -555,7 +554,7 @@ def test_cash_explained_by_fills_and_a_fee_passes(conn, strategy_id, alerts, not
     assert report.status == "pass"
     assert audit_rows(conn)[-1].expected_cash == Decimal("1001.9800")
 
-def test_unexplained_cash_fails_without_blocking_buys(conn, strategy_id, alerts, notes):
+def test_unexplained_cash_fails_without_blocking_buys(conn, strategy_id, alerts, notes, caplog):
     """Fail a cash difference nothing explains, list it in the alert, and block no ticker"""
     seed_cash_baseline(conn)
     updates = round_trip(conn, strategy_id)
@@ -564,8 +563,8 @@ def test_unexplained_cash_fails_without_blocking_buys(conn, strategy_id, alerts,
 
     assert [tuple(row) for row in failure_rows(conn)] == [("cash", None, None)]
     assert open_blocked_tickers(conn) == frozenset()
-    assert "• cash:" in notes.of("audit")[1] and "difference 5.00" in notes.of("audit")[1]
-    assert "no buys blocked" in alerts.sent[0]
+    assert "- cash:" in caplog.text and "difference 5.00" in caplog.text
+    assert "stopped" not in alerts.sent[0]
 
 def test_owners_adjustment_explains_cash_and_resolves_the_failure(conn, strategy_id, alerts, notes):
     """Pass once the owner adds an adjustment for the unexplained cash, and resolve the earlier failure"""
@@ -580,7 +579,7 @@ def test_owners_adjustment_explains_cash_and_resolves_the_failure(conn, strategy
 
     failed = audit_rows(conn)[1]
     assert (report.status, report.resolved) == ("pass", (failed.audit_id,))
-    assert "resolved" in notes.of("audit")[-1]
+    assert "audit's problems are fixed" in notes.of("audit")[-1]
 
 def test_catch_up_audits_each_missed_trading_day_skipping_the_holiday(conn, strategy_id, alerts, notes):
     """Audit each trading day since the first order or trade, oldest first, but the holiday and today before close"""
@@ -635,7 +634,7 @@ def test_catch_up_stops_at_the_cap_and_alerts_once(conn, strategy_id, alerts, no
     catch_up_audits(conn, FakeAuditBroker(error="down"), AFTER_CLOSE, CALENDAR, watch, alert=alerts, notify=notes)
 
     assert [r.audit_date for r in audit_rows(conn)][:3] == [date(2026, 10, 29), date(2026, 10, 30), DAY]
-    assert sum("older than" in message for message in notes.of("audit")) == 1
+    assert sum("too old" in message for message in notes.of("audit")) == 1
 
 def test_catch_up_stops_the_batch_when_alpaca_is_down_and_redoes_it_next_time(conn, swing_id, alerts, notes):
     """Write one not_run row, leave the later days, and audit them all at the next catch-up"""
@@ -717,7 +716,7 @@ def test_unreadable_saved_row_of_the_missing_fill_falls_back_to_alpacas_activity
     assert (report.status, report.audit_fills) == ("pass", 1)
     assert [(p.status, p.exit_reason) for p in positions(conn)] == [("closed", "take_profit")]
 
-def test_unreadable_activity_is_a_failure_and_the_rest_is_still_audited(conn, strategy_id, alerts, notes):
+def test_unreadable_activity_is_a_failure_and_the_rest_is_still_audited(conn, strategy_id, alerts, notes, caplog):
     """Save a failure for an activity that can't be read, alert once, and still match every other fill"""
     updates = round_trip(conn, strategy_id)
     broken = {"id": "20261102151000000::broken", "activity_type": "FILL"}
@@ -727,9 +726,9 @@ def test_unreadable_activity_is_a_failure_and_the_rest_is_still_audited(conn, st
     row, = audit_rows(conn)
     assert (report.status, row.fills_at_alpaca, row.fills_in_db) == ("fail", 2, 2)
     assert [tuple(r) for r in failure_rows(conn)] == [("unreadable_activity", None, "20261102151000000::broken")]
-    assert alerts.sent == ["Audit of 2026-11-02 failed: 1 problem(s), no buys blocked. Details in the audit channel."]
-    assert notes.of("audit")[1].startswith("Audit of 2026-11-02 problems:\n• unreadable_activity id "
-                                           "20261102151000000::broken: KeyError")
+    assert alerts.sent == ["The Mon Nov 2 audit found 1 problem. Details are in the audit channel."]
+    assert ("Audit of 2026-11-02 problems:\n- unreadable_activity id 20261102151000000::broken: "
+            "KeyError") in caplog.text
 
 def broken_match(*args, **kwargs):
     """Stand in for match_fills and raise an error nobody expected"""
@@ -795,7 +794,7 @@ def test_not_run_save_failure_is_logged_even_when_already_alerted(conn, alerts, 
 
     assert "OperationalError" in caplog.text
 
-def test_unreadable_alpaca_answer_is_a_not_run(conn, alerts, notes):
+def test_unreadable_alpaca_answer_is_a_not_run(conn, alerts, notes, caplog):
     """Save not_run when Alpaca's answer can't be read at all (not only when it doesn't answer)"""
     class GarbledBroker(FakeAuditBroker):
         def get_activities(self, since, until):
@@ -804,6 +803,9 @@ def test_unreadable_alpaca_answer_is_a_not_run(conn, alerts, notes):
     report = audit(conn, GarbledBroker(), alerts, notes)
 
     assert (report.status, audit_rows(conn)[0].status) == ("not_run", "not_run")
+    assert alerts.sent == ["The Mon Nov 2 audit couldn't run: Alpaca's answer couldn't be read. The bot tries again on "
+                           "its own."]
+    assert "ValueError: Expecting value" in caplog.text
 
 def test_missing_cash_skips_only_the_cash_check(conn, alerts, notes):
     """Audit the fills and shares when Alpaca sends no cash; leave the cash check empty and say so in the notes"""
@@ -814,7 +816,7 @@ def test_missing_cash_skips_only_the_cash_check(conn, alerts, notes):
     assert (report.status, row.alpaca_cash, row.share_mismatches) == ("pass", None, 0)
     assert "cash not checked" in row.notes
 
-def test_catch_up_never_raises(conn, alerts, notes, monkeypatch):
+def test_catch_up_never_raises(conn, alerts, notes, monkeypatch, caplog):
     """Return a failed report and alert once when something unexpected breaks the catch-up, never raising"""
     def broken(*args, **kwargs):
         raise RuntimeError("calendar is empty")
@@ -823,7 +825,8 @@ def test_catch_up_never_raises(conn, alerts, notes, monkeypatch):
     reports = catch_up_audits(conn, FakeAuditBroker(), AFTER_CLOSE, CALENDAR, AuditWatch(), alert=alerts, notify=notes)
 
     assert [(r.audit_date, r.status, r.cause) for r in reports] == [(DAY, "failed", "unexpected")]
-    assert len(alerts.sent) == 1 and "RuntimeError" in alerts.sent[0]
+    assert len(alerts.sent) == 1 and "audit failed" in alerts.sent[0]
+    assert "RuntimeError: calendar is empty" in caplog.text
 
 def test_catch_up_database_failure_says_it_couldnt_read(conn, alerts, notes, monkeypatch):
     """Say the catch-up couldn't read which days need an audit, not that a day's audit couldn't save"""
@@ -831,8 +834,20 @@ def test_catch_up_database_failure_says_it_couldnt_read(conn, alerts, notes, mon
 
     reports = catch_up_audits(conn, FakeAuditBroker(), AFTER_CLOSE, CALENDAR, AuditWatch(), alert=alerts, notify=notes)
 
-    assert "couldn't read which days need an audit" in alerts.sent[0]
+    assert "The audit couldn't read the database" in alerts.sent[0]
     assert [(r.status, r.cause) for r in reports] == [("failed", "database")]
+
+def test_reminder_logs_every_name_it_leaves_out(conn, monkeypatch, caplog):
+    """Log every blocked ticker of a reminder whose message names only the first few"""
+    monkeypatch.setattr(end_of_day, "get_open_audits", lambda conn: [{"audit_date": DAY}])
+    monkeypatch.setattr(end_of_day, "open_blocked_tickers", lambda conn: frozenset({"AAPL", "F", "KSS", "MSFT", "T"}))
+    reminders = Notes()
+
+    with caplog.at_level("INFO"):
+        audit_reminders(conn, MARKET_OPEN, CALENDAR, AuditWatch(), alert=Alerts(), notify=reminders)
+
+    assert "AAPL, F, KSS and 2 more" in reminders.sent[0]
+    assert "AAPL, F, KSS, MSFT, T" in caplog.text
 
 def test_reminder_never_raises(conn, monkeypatch):
     """Return False when something unexpected breaks the reminder"""
@@ -914,7 +929,7 @@ def test_fill_the_audit_cant_record_fails_the_day_and_blocks_the_ticker(conn, sw
     buy, target = buy_fill(), leg_fill()
     stream(conn, buy)
     monkeypatch.setattr(end_of_day, "process_update",
-                        lambda *args, **kwargs: HandleResult("failed", [("critical", "Couldn't handle a fill", None)]))
+                        lambda *args, **kwargs: HandleResult("failed", [Alert("critical", "Couldn't record a fill")]))
 
     report = audit(conn, FakeAuditBroker([fill_activity(buy), fill_activity(target)]), alerts, notes)
 
@@ -922,7 +937,7 @@ def test_fill_the_audit_cant_record_fails_the_day_and_blocks_the_ticker(conn, sw
     assert (report.status, row.missing_in_db, row.audit_fills) == ("fail", 1, 0)
     assert [tuple(r) for r in failure_rows(conn)] == [("missing_in_db", "AAPL", "exec-leg"),
                                                        ("share_mismatch", "AAPL", None)]
-    assert "Couldn't handle a fill" in alerts.sent
+    assert "Couldn't record a fill" in alerts.sent
     assert not any("recorded" in message for message in alerts.sent)
     assert open_blocked_tickers(conn) == frozenset({"AAPL"})
 
@@ -973,16 +988,17 @@ def test_re_audit_with_no_share_check_keeps_a_share_failure_open(conn, strategy_
 
     assert audit_rows(conn)[0].resolved_at is None
 
-def test_re_audit_alerts_only_the_new_problem(conn, strategy_id, alerts, notes):
+def test_re_audit_alerts_only_the_new_problem(conn, strategy_id, alerts, notes, caplog):
     """Alert a new problem found by a re-audit without repeating the one already open"""
     buy, _ = round_trip(conn, strategy_id)
     audit(conn, FakeAuditBroker([fill_activity(buy)]), alerts, notes)
+    caplog.clear()
 
     audit(conn, FakeAuditBroker([fill_activity(buy, price="5.01")]), alerts, notes)
 
-    problems = [message for message in notes.of("audit") if "problems:" in message]
-    assert len(alerts.sent) == 2 and len(problems) == 2
-    assert "price_mismatch" in problems[1] and "missing_at_alpaca" not in problems[1]
+    assert len(alerts.sent) == 2 and "found 1 problem." in alerts.sent[1]
+    [listed] = [text for text in caplog.messages if text.startswith("Audit of 2026-11-02 problems:")]
+    assert "price_mismatch" in listed and "missing_at_alpaca" not in listed
 
 def test_batch_after_the_close_checks_shares_and_cash_on_the_last_day_only(conn, strategy_id, alerts, notes):
     """Check shares and cash once, on the newest day of a catch-up batch"""
@@ -1013,11 +1029,11 @@ def test_reminder_names_days_that_couldnt_be_audited(conn, alerts, notes):
 
     sent = audit_reminders(conn, MARKET_OPEN, CALENDAR, AuditWatch(), alert=Alerts(), notify=reminders)
 
-    assert sent is True and "2026-11-02" in reminders.sent[0] and "couldn't be audited" in reminders.sent[0]
+    assert sent is True and "Not audited yet: Mon Nov 2" in reminders.sent[0]
 
 OPTION = "AAPL261120C00150000"
 
-def test_option_fill_is_an_untracked_symbol_failure_and_the_rest_is_audited(conn, strategy_id, alerts, notes):
+def test_option_fill_is_an_untracked_symbol_failure_and_the_rest_is_audited(conn, strategy_id, alerts, notes, caplog):
     """Fail a symbol too long for the ticker column with no ticker; never record or share-check it; audit the rest"""
     updates = round_trip(conn, strategy_id)
     option = {**fill_activity(updates[0], fill_id="exec-opt"), "symbol": OPTION}
@@ -1029,13 +1045,13 @@ def test_option_fill_is_an_untracked_symbol_failure_and_the_rest_is_audited(conn
     assert (report.status, row.fills_at_alpaca, row.share_mismatches) == ("fail", 2, 0)
     assert [tuple(r) for r in failure_rows(conn)] == [("untracked_symbol", None, "exec-opt")]
     assert conn.execute("SELECT COUNT(*) FROM broker_events WHERE execution_id = 'exec-opt'").fetchone()[0] == 0
-    assert len(alerts.sent) == 1 and "no buys blocked" in alerts.sent[0]
-    assert (f"• untracked_symbol fill exec-opt: {OPTION} can't be recorded (the symbol is longer than 10 characters, "
-            "e.g. an option); check it by hand") in "\n".join(notes.of("audit"))
+    assert len(alerts.sent) == 1 and "stopped" not in alerts.sent[0]
+    assert (f"- untracked_symbol fill exec-opt: {OPTION} can't be recorded (the symbol is longer than 10 characters, "
+            "e.g. an option); check it by hand") in caplog.text
 
 @pytest.mark.parametrize("error", [pyodbc.DataError("22001", "String or binary data would be truncated"),
                                    RuntimeError("handler bug: truncated")])
-def test_fill_that_cant_be_saved_leaves_the_others_recorded(conn, alerts, notes, monkeypatch, error):
+def test_fill_that_cant_be_saved_leaves_the_others_recorded(conn, alerts, notes, monkeypatch, error, caplog):
     """Record the day's other missed fills when one can't be; that one stays missing_in_db and is named"""
     first = fill("dash-a", 3, Decimal("7.00"), "exec-a", at=BUY_AT)
     second = fill("dash-b", 2, Decimal("7.00"), "exec-b", at=SELL_AT)
@@ -1051,7 +1067,8 @@ def test_fill_that_cant_be_saved_leaves_the_others_recorded(conn, alerts, notes,
 
     assert (report.status, report.audit_fills) == ("fail", 1)
     assert [tuple(r) for r in failure_rows(conn)] == [("missing_in_db", "AAPL", "exec-a")]
-    assert any("exec-a" in message and "truncated" in message for message in alerts.sent)
+    assert any("couldn't record a fill of AAPL" in message for message in alerts.sent)
+    assert "Audit couldn't record fill exec-a (AAPL)" in caplog.text and "truncated" in caplog.text
 
 def test_catch_up_goes_on_after_a_day_that_fails_unexpectedly(conn, swing_id, alerts, notes, monkeypatch):
     """Audit the later days when one day's audit fails for a reason other than an outage"""
@@ -1090,7 +1107,7 @@ def test_catch_up_after_a_day_that_failed_unexpectedly_says_every_day_is_audited
 
     catch_up_audits(conn, broker, AFTER_CLOSE, CALENDAR, watch, alert=alerts, notify=notes)
 
-    assert alerts.sent[-1] == "Every day the audit couldn't finish before has now been audited."
+    assert alerts.sent[-1] == "Every day the audit missed is audited now."
 
 def test_catch_up_stops_when_the_database_connection_is_lost(conn, strategy_id, alerts, notes, monkeypatch):
     """Stop the batch at the first day whose save loses the database connection"""
@@ -1131,7 +1148,7 @@ def test_re_audit_that_couldnt_read_an_activity_keeps_the_older_block(conn, stra
     stream(conn, buy)
     real = end_of_day.process_update
     monkeypatch.setattr(end_of_day, "process_update",
-                        lambda *args, **kwargs: HandleResult("failed", [("critical", "Couldn't handle a fill", None)]))
+                        lambda *args, **kwargs: HandleResult("failed", [Alert("critical", "Couldn't record a fill")]))
     audit(conn, FakeAuditBroker([fill_activity(buy), fill_activity(target)], positions={"AAPL": 0}), alerts, notes)
     monkeypatch.setattr(end_of_day, "process_update", real)
     unreadable_target = {"id": fill_activity(target)["id"], "activity_type": "FILL"}
@@ -1150,7 +1167,7 @@ def test_problem_gone_from_a_replacing_run_is_alerted_as_resolved(conn, strategy
 
     gone = notes.of("audit")[-1]
     assert len(alerts.sent) == 1
-    assert "price_mismatch" in gone and "resolved" in gone and "missing_at_alpaca" not in gone
+    assert gone == "Fixed from the Mon Nov 2 audit:\n- AAPL: a fill's price doesn't match Alpaca"
 
 def test_now_checks_on_an_earlier_day_ask_for_activities_up_to_now(conn, alerts, notes):
     """Ask for activities up to now when cash is checked on an earlier day, so a later fee is expected"""
@@ -1171,7 +1188,7 @@ def test_reminder_alerts_once_when_it_cant_check_and_once_when_it_can_again(conn
     monkeypatch.setattr(end_of_day, "get_open_audits", real)
     audit_reminders(conn, MARKET_OPEN + timedelta(minutes=2), CALENDAR, watch, alert=reminders, notify=Notes())
 
-    assert len(reminders.sent) == 2 and "couldn't check" in reminders.sent[0] and "again" in reminders.sent[1]
+    assert len(reminders.sent) == 2 and "Couldn't check" in reminders.sent[0] and "again" in reminders.sent[1]
     assert conn.rollbacks == 2
 
 def test_reminder_never_raises_on_a_broken_calendar(conn):
@@ -1190,7 +1207,7 @@ def test_reminder_names_trading_days_with_no_audit_row(conn, strategy_id):
 
     sent = audit_reminders(conn, MARKET_OPEN, CALENDAR, AuditWatch(), alert=Alerts(), notify=reminders)
 
-    assert sent is True and "2026-11-02" in reminders.sent[0]
+    assert sent is True and "Mon Nov 2" in reminders.sent[0]
 
 def test_saved_but_unhandled_fill_is_recorded_from_its_own_event(conn, strategy_id, alerts, notes):
     """Record a saved but unhandled fill from its own event, with its order and strategy, not as an audit_fill"""
@@ -1229,15 +1246,15 @@ def test_activity_that_isnt_a_record_is_an_unreadable_failure(conn, alerts, note
     assert report.status == "fail"
     assert [tuple(row) for row in failure_rows(conn)] == [("unreadable_activity", None, "not a record")]
 
-def test_unexpected_error_before_anything_is_saved_says_so(conn, alerts, notes, monkeypatch):
-    """Say nothing was saved when the run breaks before the activities are committed"""
+def test_unexpected_error_before_anything_is_saved_says_so(conn, alerts, notes, monkeypatch, caplog):
+    """Log that nothing was saved when the run breaks before the activities are committed"""
     def broken(*args, **kwargs):
         raise RuntimeError("odd record")
     monkeypatch.setattr(end_of_day, "insert_activity", broken)
 
     audit(conn, FakeAuditBroker([dated_activity("FEE", "-0.02")]), alerts, notes)
 
-    assert "Nothing was saved" in alerts.sent[0] and "were saved" not in alerts.sent[0]
+    assert "Nothing of that audit was saved" in caplog.text and "were saved" not in caplog.text
     assert (conn.execute("SELECT COUNT(*) FROM account_activities").fetchone()[0], audit_rows(conn)) == (0, [])
 
 def test_activities_of_a_past_day_without_the_now_checks_end_at_the_days_end(conn, alerts, notes):
@@ -1258,7 +1275,7 @@ def test_lost_connection_while_recording_a_fill_saves_nothing_and_stops(conn, st
     report = audit(conn, FakeAuditBroker([fill_activity(buy), fill_activity(target)]), alerts, notes)
 
     assert (report.status, report.cause, audit_rows(conn)) == ("failed", "database", [])
-    assert len(alerts.sent) == 1 and "couldn't save" in alerts.sent[0]
+    assert len(alerts.sent) == 1 and "couldn't be saved" in alerts.sent[0]
 
 def test_lock_timeout_saving_the_run_is_a_database_failure(conn, alerts, notes, monkeypatch):
     """Retry the day soon, as for an outage, when saving its run waited too long on a lock, not a day later"""
@@ -1278,7 +1295,7 @@ def test_unreadable_activity_failure_is_resolved_when_the_day_reads_cleanly(conn
     report = audit(conn, FakeAuditBroker([{**broken, "net_amount": "-0.02"}]), alerts, notes, check_now=False)
 
     assert (report.status, report.resolved) == ("pass", (failed.audit_id,))
-    assert "resolved" in notes.of("audit")[-1]
+    assert "audit's problems are fixed" in notes.of("audit")[-1]
 
 def test_activity_too_big_for_its_columns_is_unreadable_and_the_rest_is_audited(conn, strategy_id, alerts, notes):
     """Fail an activity too big for its columns as unreadable_activity before any insert, so it can't stop the run"""
@@ -1326,12 +1343,12 @@ def test_day_failing_on_its_data_alerts_once_across_catch_ups(conn, strategy_id,
     for _ in range(2):
         catch_up_audits(conn, broker, AFTER_CLOSE, CALENDAR, watch, alert=alerts, notify=notes)
 
-    assert sum("couldn't save" in message for message in alerts.sent) == 1
-    assert not any("running again" in message for message in alerts.sent)
+    assert sum("couldn't be saved" in message for message in alerts.sent) == 1
+    assert not any("audit runs again" in message for message in alerts.sent)
 
 def unhandled(*args, **kwargs):
     """Stand in for process_update and fail to handle the fill, with the handler's alert"""
-    return HandleResult("failed", [("critical", "Couldn't handle", None)])
+    return HandleResult("failed", [Alert("critical", "Couldn't record a fill")])
 
 @pytest.mark.parametrize("failing", [unhandled, broken_match])
 def test_fill_that_stays_unrecorded_alerts_once_across_re_audits(conn, strategy_id, alerts, notes, monkeypatch,
@@ -1346,8 +1363,9 @@ def test_fill_that_stays_unrecorded_alerts_once_across_re_audits(conn, strategy_
     for _ in range(3):
         audit(conn, broker, alerts, notes, check_now=False)
 
-    assert sum("problems:" in message and "exec-leg" in message for message in notes.of("audit")) == 1
-    assert sum("Couldn't handle" in message or "couldn't record" in message for message in alerts.sent) == 1
+    assert sum("missing in the database" in message for message in notes.of("audit")) == 3
+    assert sum("Couldn't record" in message or "couldn't record" in message for message in alerts.sent) == 1
+    assert sum("audit found" in message for message in alerts.sent) == 1
 
 def test_re_audit_without_the_share_check_lifts_a_fixed_tickers_block(conn, swing_id, alerts, notes, monkeypatch):
     """Unblock a ticker a re-audit without the share check found fixed, resolving the old run and carrying shares"""
@@ -1369,7 +1387,8 @@ def test_re_audit_without_the_share_check_lifts_a_fixed_tickers_block(conn, swin
                            report.audit_id).fetchall()
     assert [(row.ticker, json.loads(row.details)) for row in carried] == [
         ("AAPL", {"carried_from": first.audit_id}), ("MSFT", {"carried_from": first.audit_id})]
-    assert "missing_in_db on AAPL fill exec-leg" in notes.of("audit")[-1] and "resolved" in notes.of("audit")[-1]
+    assert notes.of("audit")[-1] == ("Fixed from the Mon Nov 2 audit:\n"
+                                     "- AAPL: a fill at Alpaca is missing in the database")
 
 def test_option_the_stream_kept_raw_is_one_untracked_failure_and_never_recorded(conn, alerts, notes):
     """Count an option fill the stream kept raw as one untracked_symbol failure, with no audit_fill or second row"""
@@ -1387,8 +1406,7 @@ def test_passed_audit_posts_one_line_to_the_audit_channel_and_nothing_critical(c
 
     audit(conn, FakeAuditBroker([fill_activity(u) for u in updates]), alerts, notes)
 
-    assert notes.of("audit") == ["Audit of 2026-11-02 ✅ stocks: 2 of 2 fills matched, orders ✅, shares ✅, cash ✅, "
-                                 "end-of-day positions closed ✅"]
+    assert notes.of("audit") == ["Mon Nov 2 passed: all 2 fills match"]
     assert alerts.sent == []
 
 def test_day_with_no_fills_says_so_in_its_line(conn, alerts, notes):
@@ -1396,40 +1414,37 @@ def test_day_with_no_fills_says_so_in_its_line(conn, alerts, notes):
 
     audit(conn, FakeAuditBroker(), alerts, notes)
 
-    assert notes.of("audit") == ["Audit of 2026-11-02 ✅ stocks: no fills, shares ✅, cash ✅, "
-                                 "end-of-day positions closed ✅"]
+    assert notes.of("audit") == ["Mon Nov 2 passed: no fills"]
 
-def test_failed_audit_points_critical_to_the_audit_channel(conn, strategy_id, alerts, notes):
+def test_failed_audit_points_critical_to_the_audit_channel(conn, strategy_id, alerts, notes, caplog):
     """Send one critical pointer with the count and blocked tickers, and the details to the audit channel"""
     buy, _ = hold_overnight(conn, strategy_id)
 
     audit(conn, FakeAuditBroker([fill_activity(buy, price="5.01")], positions={"AAPL": 10}), alerts, notes)
 
     position_id = positions(conn)[0].position_id
-    assert alerts.sent == ["Audit of 2026-11-02 failed: 2 problem(s), buys of AAPL blocked. Details in the audit "
-                           "channel."]
+    assert (f"- eod_position_open on AAPL: day position {position_id}, 10 shares, opened 09:31 ET, still open after "
+            "the close") in caplog.text
+    assert alerts.sent == ["The Mon Nov 2 audit found 2 problems. Buys of AAPL are stopped until they're fixed. "
+                           "Details are in the audit channel."]
     assert notes.of("audit") == [
-        "Audit of 2026-11-02 ❌ stocks: 0 of 1 fills matched (price_mismatch on AAPL), orders ✅, shares ✅, cash ✅, "
-        "end-of-day positions closed ❌ (AAPL). Buys of AAPL blocked; sells still go out.",
-        "Audit of 2026-11-02 problems:\n"
-        "• price_mismatch on AAPL fill exec-buy: Alpaca 5.01, database 5.00\n"
-        f"• eod_position_open on AAPL: day position {position_id}, 10 shares, opened 09:31 ET, still open after the "
-        "close"]
+        "Mon Nov 2 failed: 2 problems\n- AAPL: a fill's price doesn't match Alpaca\n- AAPL: still open after the "
+        "close\nBuys of AAPL are stopped until this is fixed."]
 
-def test_problem_list_shows_both_sides_of_each_problem(conn, strategy_id, alerts, notes):
-    """List a fill Alpaca never made, a share difference and unexplained cash with their numbers"""
+def test_problem_list_shows_both_sides_of_each_problem(conn, strategy_id, alerts, notes, caplog):
+    """Log a fill Alpaca never made, a share difference and unexplained cash with their numbers"""
     seed_cash_baseline(conn)
     buy, _ = round_trip(conn, strategy_id)
 
     audit(conn, FakeAuditBroker([fill_activity(buy)], positions={"MSFT": 5}, cash="1007.00"), alerts, notes)
 
-    assert notes.of("audit")[1] == (
-        "Audit of 2026-11-02 problems:\n"
-        "• missing_at_alpaca on AAPL fill exec-leg: database sell 10 @ 5.20, not at Alpaca\n"
-        "• share_mismatch on MSFT: Alpaca 5 shares, database 0\n"
-        "• cash: Alpaca 1007.00, expected 1002.00 (difference 5.00); other activities that day: none")
-    assert alerts.sent == ["Audit of 2026-11-02 failed: 3 problem(s), buys of AAPL blocked. Details in the audit "
-                           "channel."]
+    assert ("Audit of 2026-11-02 problems:\n"
+            "- missing_at_alpaca on AAPL fill exec-leg: database sell 10 @ 5.20, not at Alpaca\n"
+            "- share_mismatch on MSFT: Alpaca 5 shares, database 0\n"
+            "- cash: Alpaca 1007.00, expected 1002.00 (difference 5.00); other activities that day: "
+            "none") in caplog.text
+    assert alerts.sent == ["The Mon Nov 2 audit found 3 problems. Buys of AAPL are stopped until they're fixed. "
+                           "Details are in the audit channel."]
 
 def test_failure_that_blocks_nothing_says_so_in_the_pointer(conn, strategy_id, alerts, notes):
     """Say no buys are blocked when the only problem is cash"""
@@ -1438,9 +1453,8 @@ def test_failure_that_blocks_nothing_says_so_in_the_pointer(conn, strategy_id, a
 
     audit(conn, FakeAuditBroker([fill_activity(u) for u in updates], cash="1007.00"), alerts, notes)
 
-    assert alerts.sent == ["Audit of 2026-11-02 failed: 1 problem(s), no buys blocked. Details in the audit channel."]
-    assert notes.of("audit")[0] == ("Audit of 2026-11-02 ❌ stocks: 2 of 2 fills matched, orders ✅, shares ✅, "
-                                    "cash ❌, end-of-day positions closed ✅")
+    assert alerts.sent == ["The Mon Nov 2 audit found 1 problem. Details are in the audit channel."]
+    assert notes.of("audit") == ["Mon Nov 2 failed: 1 problem\n- The cash doesn't match Alpaca"]
 
 def test_re_audit_with_the_same_problems_posts_only_its_line(conn, strategy_id, alerts, notes):
     """Post the re-audit's line but no new pointer or problem list when it finds only known problems"""
@@ -1450,9 +1464,9 @@ def test_re_audit_with_the_same_problems_posts_only_its_line(conn, strategy_id, 
     audit(conn, FakeAuditBroker([fill_activity(buy_fill())]), later_alerts, later_notes)
 
     assert later_alerts.sent == []
-    assert later_notes.of("audit") == [
-        "Audit of 2026-11-02 ❌ stocks: 1 of 1 fills matched (missing_at_alpaca on AAPL), orders ✅, shares ✅, cash ✅, "
-        "end-of-day positions closed ✅. Buys of AAPL blocked; sells still go out."]
+    assert later_notes.of("audit") == ["Mon Nov 2 failed: 1 problem\n"
+                                       "- AAPL: a fill in the database isn't at Alpaca\n"
+                                       "Buys of AAPL are stopped until this is fixed."]
 
 def test_resolved_problems_go_to_the_audit_channel(conn, strategy_id, alerts, notes):
     """Post a resolved failure in the audit channel, not as a critical alert"""
@@ -1467,7 +1481,7 @@ def test_resolved_problems_go_to_the_audit_channel(conn, strategy_id, alerts, no
     audit(conn, FakeAuditBroker([fill_activity(buy, price="5.21"), fill_activity(target)]), later_alerts, later_notes)
 
     assert later_alerts.sent == []
-    assert "Audit failure of 2026-11-02 resolved (price_mismatch)." in later_notes.of("audit")
+    assert "The Mon Nov 2 audit's problems are fixed." in later_notes.of("audit")
 
 def test_line_names_late_fills(conn, swing_id, alerts, notes):
     """Note in the line the fills this audit recorded because the stream and its catch-up missed them"""
@@ -1477,8 +1491,7 @@ def test_line_names_late_fills(conn, swing_id, alerts, notes):
 
     audit(conn, FakeAuditBroker([fill_activity(buy), fill_activity(target)]), alerts, notes)
 
-    assert notes.of("audit") == ["Audit of 2026-11-02 ✅ stocks: 2 of 2 fills matched (1 recorded by the audit), "
-                                 "orders ✅, shares ✅, cash ✅, end-of-day positions closed ✅"]
+    assert notes.of("audit") == ["Mon Nov 2 passed: all 2 fills match"]
     assert len(alerts.sent) == 1 and "recorded 1 fill" in alerts.sent[0]
 
 def test_catch_up_day_before_the_last_says_which_run_the_now_checks_are_left_to(conn, swing_id, alerts, notes):
@@ -1490,33 +1503,31 @@ def test_catch_up_day_before_the_last_says_which_run_the_now_checks_are_left_to(
     catch_up_audits(conn, FakeAuditBroker([fill_activity(buy)], positions={"AAPL": 10}), AFTER_CLOSE, CALENDAR,
                     AuditWatch(), alert=alerts, notify=notes)
 
-    assert notes.of("audit") == [
-        "Audit of 2026-10-30 ✅ stocks: 1 of 1 fills matched, orders ✅ (shares, cash and positions left to the "
-        "2026-11-02 run)",
-        "Audit of 2026-11-02 ✅ stocks: no fills, shares ✅, cash ✅, end-of-day positions closed ✅"]
+    assert notes.of("audit") == ["Fri Oct 30 passed: the 1 fill matches. Shares, cash and positions are checked "
+                                 "with the Mon Nov 2 audit.",
+                                 "Mon Nov 2 passed: no fills"]
 
 def test_run_without_the_now_checks_says_they_werent_checked(conn, alerts, notes):
     """Say shares, cash and positions weren't checked on a run without the now checks and no later run in its batch"""
 
     audit(conn, FakeAuditBroker(), alerts, notes, check_now=False)
 
-    assert notes.of("audit") == ["Audit of 2026-11-02 ✅ stocks: no fills (shares, cash and positions not checked)"]
+    assert notes.of("audit") == ["Mon Nov 2 passed: no fills. Shares, cash and positions weren't checked."]
 
 def test_cash_alpaca_didnt_send_is_shown_as_not_checked(conn, alerts, notes):
     """Show cash as not checked, not passed, when Alpaca sent no cash"""
 
     audit(conn, FakeAuditBroker(cash=None), alerts, notes)
 
-    assert notes.of("audit") == ["Audit of 2026-11-02 ✅ stocks: no fills, shares ✅, cash not checked, "
-                                 "end-of-day positions closed ✅"]
+    assert notes.of("audit") == ["Mon Nov 2 passed: no fills. Cash wasn't checked."]
 
 def test_not_run_posts_its_line_and_alerts_the_outage(conn, alerts, notes):
     """Post a not_run line in the audit channel and keep the outage alert critical"""
 
     audit(conn, FakeAuditBroker(error="down"), alerts, notes)
 
-    assert notes.of("audit") == ["Audit of 2026-11-02 not run: Alpaca didn't answer: down. The next catch-up audits "
-                                 "the day again."]
+    assert notes.of("audit") == ["The Mon Nov 2 audit couldn't run: Alpaca didn't answer. The bot tries again on "
+                                 "its own."]
     assert len(alerts.sent) == 1 and "couldn't run" in alerts.sent[0]
 
 def test_reminder_goes_to_the_audit_channel(conn, strategy_id, alerts, notes):
@@ -1538,25 +1549,24 @@ def test_days_past_the_cap_go_to_the_audit_channel(conn, strategy_id, alerts, no
     catch_up_audits(conn, FakeAuditBroker(error="down"), AFTER_CLOSE, CALENDAR, AuditWatch(), alert=alerts,
                     notify=notes)
 
-    assert sum("older than" in message for message in notes.of("audit")) == 1
-    assert not any("older than" in message for message in alerts.sent)
+    assert sum("too old" in message for message in notes.of("audit")) == 1
+    assert not any("too old" in message for message in alerts.sent)
 
 def broken_message(*args, **kwargs):
     """Stand in for a message builder that hits a bug"""
     raise KeyError("price")
 
-def test_pointer_goes_out_when_the_problem_list_cant_be_built(conn, strategy_id, alerts, notes, monkeypatch):
-    """Send the critical pointer, the line and a plain note when building the problem list fails; the run is saved"""
+def test_pointer_goes_out_when_the_problem_list_cant_be_built(conn, strategy_id, alerts, notes, monkeypatch, caplog):
+    """Send the critical pointer and the result, and log a note when the problem list can't be built; save the run"""
     buy, _ = hold_overnight(conn, strategy_id)
     monkeypatch.setattr(end_of_day, "problem_list", broken_message)
 
     report = audit(conn, FakeAuditBroker([fill_activity(buy, price="5.01")], positions={"AAPL": 10}), alerts, notes)
 
     assert report.status == "fail" and len(audit_rows(conn)) == 1
-    assert alerts.sent == ["Audit of 2026-11-02 failed: 2 problem(s), buys of AAPL blocked. Details in the audit "
-                           "channel."]
-    assert notes.of("audit")[1] == ("Audit of 2026-11-02: 2 new problem(s); the list couldn't be built "
-                                    "(KeyError). They're in audit_failures.")
+    assert alerts.sent == ["The Mon Nov 2 audit found 2 problems. Buys of AAPL are stopped until they're fixed. "
+                           "Details are in the audit channel."]
+    assert "the list of its 2 new problems couldn't be built (KeyError)" in caplog.text
 
 def test_plain_pointer_goes_out_when_the_pointer_cant_be_built(conn, strategy_id, alerts, notes, monkeypatch):
     """Send a plain critical pointer when building the real one fails, and still post the line"""
@@ -1565,9 +1575,8 @@ def test_plain_pointer_goes_out_when_the_pointer_cant_be_built(conn, strategy_id
 
     audit(conn, FakeAuditBroker([fill_activity(buy, price="5.01")], positions={"AAPL": 10}), alerts, notes)
 
-    assert alerts.sent == ["Audit of 2026-11-02 failed: 2 new problem(s); the message couldn't be built (KeyError). "
-                           "They're in audit_failures."]
-    assert notes.of("audit")[0].startswith("Audit of 2026-11-02 ❌ stocks:")
+    assert alerts.sent == ["The Mon Nov 2 audit found 2 problems. Check the log."]
+    assert notes.of("audit")[0].startswith("Mon Nov 2 failed: 2 problems")
 
 def test_audit_channel_that_fails_doesnt_stop_the_pointer_or_the_report(conn, strategy_id, alerts, monkeypatch):
     """Send the critical pointer first and still return the run when every audit-channel message fails to send"""
@@ -1580,8 +1589,8 @@ def test_audit_channel_that_fails_doesnt_stop_the_pointer_or_the_report(conn, st
                        AFTER_CLOSE, CALENDAR, alert=alerts, notify=broken_notify)
 
     assert report.status == "fail"
-    assert alerts.sent == ["Audit of 2026-11-02 failed: 2 problem(s), buys of AAPL blocked. Details in the audit "
-                           "channel."]
+    assert alerts.sent == ["The Mon Nov 2 audit found 2 problems. Buys of AAPL are stopped until they're fixed. "
+                           "Details are in the audit channel."]
 
 def test_reminder_names_the_ticker_a_day_position_blocks(conn, strategy_id, alerts, notes):
     """Name the ticker an open day position blocks in the market-hours reminder"""
@@ -1591,17 +1600,17 @@ def test_reminder_names_the_ticker_a_day_position_blocks(conn, strategy_id, aler
 
     audit_reminders(conn, MARKET_OPEN, CALENDAR, AuditWatch(), alert=Alerts(), notify=reminders)
 
-    assert "Buys of AAPL stay blocked." in reminders.of("audit")[0]
+    assert "Buys of AAPL are stopped until they're fixed." in reminders.of("audit")[0]
 
-def test_position_opened_on_an_earlier_day_shows_its_date(conn, strategy_id, alerts, notes):
-    """Show the date with the time when the open position was opened before the audited day"""
+def test_position_opened_on_an_earlier_day_shows_its_date(conn, strategy_id, alerts, notes, caplog):
+    """Log the date with the time when the open position was opened before the audited day"""
     hold_overnight(conn, strategy_id)
 
     audit(conn, FakeAuditBroker(positions={"AAPL": 10}), alerts, notes, audit_date=NEXT_DAY, now=NEXT_CLOSE)
 
-    assert "10 shares, opened 2026-11-02 09:31 ET, still open after the close" in notes.of("audit")[1]
+    assert "10 shares, opened 2026-11-02 09:31 ET, still open after the close" in caplog.text
 
-def test_problem_whose_numbers_cant_be_read_says_so(conn, strategy_id, alerts, notes, monkeypatch):
+def test_problem_whose_numbers_cant_be_read_says_so(conn, strategy_id, alerts, notes, monkeypatch, caplog):
     """Show a problem without its numbers, and say they couldn't be read, when its details are broken"""
     buy, _ = round_trip(conn, strategy_id)
     real = end_of_day.match_fills
@@ -1618,8 +1627,7 @@ def test_problem_whose_numbers_cant_be_read_says_so(conn, strategy_id, alerts, n
 
     audit(conn, FakeAuditBroker([fill_activity(buy)]), alerts, notes)
 
-    assert notes.of("audit")[1] == ("Audit of 2026-11-02 problems:\n• missing_at_alpaca on AAPL fill exec-leg "
-                                    "(its numbers couldn't be read)")
+    assert "- missing_at_alpaca on AAPL fill exec-leg (its numbers couldn't be read)" in caplog.text
 
 def test_not_run_line_goes_out_once_per_outage(conn, alerts, notes):
     """Post the not-run line once per Alpaca outage, not on every retry"""
@@ -1628,7 +1636,7 @@ def test_not_run_line_goes_out_once_per_outage(conn, alerts, notes):
     for _ in range(2):
         audit(conn, FakeAuditBroker(error="down"), alerts, notes, watch=watch)
 
-    assert sum(message.startswith("Audit of 2026-11-02 not run") for message in notes.of("audit")) == 1
+    assert sum(message.startswith("The Mon Nov 2 audit couldn't run") for message in notes.of("audit")) == 1
 
 def test_new_day_position_on_a_ticker_whose_old_one_was_decided_is_alerted(conn, strategy_id, alerts, notes):
     """Alert a ticker's new open day position though its older, closed one still sits in an open run"""
@@ -1643,8 +1651,8 @@ def test_new_day_position_on_a_ticker_whose_old_one_was_decided_is_alerted(conn,
     audit(conn, FakeAuditBroker([fill_activity(again)], positions={"AAPL": 10}), alerts, notes,
           audit_date=date(2026, 11, 4), now=datetime(2026, 11, 4, 21, 30, tzinfo=timezone.utc))
 
-    assert alerts.sent[-1] == ("Audit of 2026-11-04 failed: 1 problem(s), buys of AAPL blocked. Details in the audit "
-                               "channel.")
+    assert alerts.sent[-1] == ("The Wed Nov 4 audit found 1 problem. Buys of AAPL are stopped until it's fixed. "
+                               "Details are in the audit channel.")
 
 def test_resolved_message_leaves_out_a_position_still_open(conn, strategy_id, alerts, notes):
     """Don't post an open-position failure as resolved when a later check still finds the position open"""
@@ -1655,7 +1663,8 @@ def test_resolved_message_leaves_out_a_position_still_open(conn, strategy_id, al
 
     audit(conn, FakeAuditBroker([wrong_price]), alerts, notes, now=NEXT_CLOSE + timedelta(hours=1), check_now=False)
 
-    assert not any("resolved" in message and "eod_position_open" in message for message in notes.of("audit"))
+    assert not any(message.startswith("Fixed from") and "still open after the close" in message
+                   for message in notes.of("audit"))
     assert open_blocked_tickers(conn) == frozenset({"AAPL"})
 
 def test_line_that_cant_be_built_is_replaced_by_a_plain_note(conn, alerts, notes, monkeypatch):
@@ -1664,7 +1673,7 @@ def test_line_that_cant_be_built_is_replaced_by_a_plain_note(conn, alerts, notes
 
     audit(conn, FakeAuditBroker(), alerts, notes)
 
-    assert notes.of("audit") == ["Audit of 2026-11-02: pass; its line couldn't be built (KeyError)."]
+    assert notes.of("audit") == ["Mon Nov 2 passed. Check the log for the details."]
 
 def test_not_run_line_that_cant_be_built_still_alerts_the_outage(conn, alerts, notes, monkeypatch):
     """Post a plain not-run note and still send the outage alert when the not-run line can't be built"""
@@ -1672,11 +1681,11 @@ def test_not_run_line_that_cant_be_built_still_alerts_the_outage(conn, alerts, n
 
     audit(conn, FakeAuditBroker(error="down"), alerts, notes)
 
-    assert notes.of("audit") == ["Audit of 2026-11-02 not run (KeyError in its message)."]
+    assert notes.of("audit") == ["The Mon Nov 2 audit couldn't run. Check the log."]
     assert len(alerts.sent) == 1 and "couldn't run" in alerts.sent[0]
 
 def test_critical_alert_that_fails_doesnt_stop_the_audit_channel(conn, strategy_id, notes):
-    """Still post the line and the problem list and return the run when sending the critical pointer fails"""
+    """Still post the result and return the run when sending the critical pointer fails"""
     buy, _ = hold_overnight(conn, strategy_id)
 
     def broken_alert(message):
@@ -1685,7 +1694,7 @@ def test_critical_alert_that_fails_doesnt_stop_the_audit_channel(conn, strategy_
     report = run_audit(conn, FakeAuditBroker([fill_activity(buy, price="5.01")], positions={"AAPL": 10}), DAY,
                        AFTER_CLOSE, CALENDAR, alert=broken_alert, notify=notes)
 
-    assert report.status == "fail" and len(notes.of("audit")) == 2
+    assert report.status == "fail" and len(notes.of("audit")) == 1
 
 def test_reminder_doesnt_name_a_lifted_block(conn, strategy_id, alerts, notes):
     """Say no buys are blocked once the open position closed, though its day stays open for another problem"""
@@ -1698,4 +1707,4 @@ def test_reminder_doesnt_name_a_lifted_block(conn, strategy_id, alerts, notes):
     audit_reminders(conn, datetime(2026, 11, 4, 14, 31, tzinfo=timezone.utc), CALENDAR, AuditWatch(), alert=Alerts(),
                     notify=reminders)
 
-    assert "No buys are blocked." in reminders.of("audit")[0]
+    assert "Buys of" not in reminders.of("audit")[0]

@@ -11,10 +11,12 @@ from typing import NamedTuple
 #Local Imports
 from data import session_times
 from logger import health_log
-from monitoring.digests import NEW_YORK, asset_of, counted, each_kind, send_each
-from storage.digests import (data_health_counts, day_events, day_results, fill_counts, rate_limit_low,
-                             shadow_results)
+from monitoring.digests import NEW_YORK, asset_of, each_kind, send_each, ticker_list
+from monitoring.modes import ARROW, first_mode
+from notifications import counted, et_day, et_time
+from storage.digests import DayEvent, data_warning_counts, day_events, day_results, order_counts, shadow_results
 from storage.events import DIGEST_SENT, insert_bot_event, last_digests
+from storage.strategies import get_strategy_rows
 
 READY = "ready"
 LATE = "late"
@@ -22,22 +24,22 @@ SUMMARY_KINDS = ("summary_trades", "summary_shadow")
 SUMMARY_EVENTS = ("restart_reason", "job_failed", "kill_switch", "drawdown_limit", "daily_halt_day",
                   "daily_halt_swing", "mode_changed")
 """The bot_events a trades summary lists"""
-_LATE_NOTES = {"summary_trades": "Audit not finished; numbers may change.",
-               "summary_shadow": "Labeler not finished; numbers may change."}
+_LATE_NOTES = {"summary_trades": "The audit isn't finished; numbers may change.",
+               "summary_shadow": "The shadow results aren't finished; numbers may change."}
 
 class SummaryFacts(NamedTuple):
     """What one day's summaries report, read once
 
-    Fills, closed positions, shadow buys, events, the bot's rate-limit peak (least left, most calls) and data checks
-    by status.
+    Orders, closed positions, shadow buys, events, the data checks that weren't ok by ticker, and the strategies that
+    are off (named only when they traded).
     """
     day: date
-    fills: list
+    orders: list
     results: list
     shadow: list
     events: list
-    rate_limit: tuple
-    data_checks: dict
+    data_warnings: dict
+    off: frozenset = frozenset()
 
 def summary_due(calendar: dict, now: datetime, sent_day: date | None, ready: bool, latest: time) -> str | None:
     """Return whether today's summary of one kind is due
@@ -63,15 +65,18 @@ def summary_due(calendar: dict, now: datetime, sent_day: date | None, ready: boo
     return LATE if now >= datetime.combine(today, latest, NEW_YORK) else None
 
 def _pnl(total) -> str:
-    """Return a P/L for a summary line: "unknown" when a closed position had none"""
-    return "unknown" if total is None else f"{total:.2f}"
+    """Return a P/L for a summary line, e.g. "-$8.25"; "unknown" when a closed position had none"""
+    if total is None:
+        return "unknown"
+    cents = round(total, 2)
+    return f"{'-' if cents < 0 else ''}${abs(cents):,.2f}"
 
-def _trades_lines(facts: SummaryFacts, asset: str, asset_classes: dict) -> list:
-    """Return one asset's strategy lines: fills by side, positions closed, wins and P/L"""
+def _trades_lines(facts: SummaryFacts, asset: str, asset_classes: dict, loaded: set) -> list:
+    """Return one asset's strategy lines: orders by side, positions closed, wins and P/L, or that it had no trades"""
     sides = defaultdict(lambda: {"buy": 0, "sell": 0})
-    for row in facts.fills:
+    for row in facts.orders:
         if asset_of(asset_classes, row.strategy, row.holding_type) == asset:
-            sides[row.strategy][row.side] += row.fills
+            sides[row.strategy][row.side] += row.orders
     results = defaultdict(lambda: [0, 0, 0])
     for row in facts.results:
         if asset_of(asset_classes, row.strategy, row.holding_type) == asset:
@@ -79,26 +84,54 @@ def _trades_lines(facts: SummaryFacts, asset: str, asset_classes: dict) -> list:
             totals[0] += row.closed
             totals[1] += row.wins
             totals[2] = None if totals[2] is None or row.realized_pnl is None else totals[2] + row.realized_pnl
-    lines = []
-    for strategy in sorted(set(sides) | set(results)):
+    lines, traded = [], set(sides) | set(results)
+    for strategy in sorted(traded | loaded):
+        if strategy not in traded:
+            lines.append(f"{strategy}: no trades")
+            continue
         buys, sells = sides[strategy]["buy"], sides[strategy]["sell"]
         closed, wins, pnl = results[strategy]
         lines.append(f"{strategy}: {counted(buys, 'buy')}, {counted(sells, 'sell')}; {closed} closed, {wins} won; "
                      f"P/L {_pnl(pnl)}")
     return lines or ["No trades today."]
 
-def _bot_lines(facts: SummaryFacts) -> list:
-    """Return the bot-wide lines: the rate-limit peak, data checks by status and the day's events"""
+def _said(event: DayEvent) -> str | None:
+    """Return what one event says happened, in plain words; None for a strategy's first mode, which isn't a change"""
+    details = event.details or ""
+    if event.event_type == "restart_reason":
+        return f"{(event.process or 'bot').replace('_', ' ')} {'started' if details == 'first start' else 'restarted'}"
+    if event.event_type == "job_failed":
+        return f"{details.split(':')[0].replace('_', ' ') or 'a'} job failed"
+    if event.event_type == "kill_switch":
+        return "kill switch came on"
+    if event.event_type == "mode_changed" and ARROW not in details:
+        return f"{event.strategy or 'a strategy'}'s mode changed"
+    if event.event_type == "mode_changed":
+        return None if first_mode(details) else details.replace(":", " switched from", 1).replace(ARROW, " to ")
+    limit = ("drawdown limit" if event.event_type == "drawdown_limit"
+             else f"daily limit for {event.event_type.removeprefix('daily_halt_')} trades")
+    return f"{event.strategy or 'a strategy'} hit its {limit}"
+
+def _event_line(events: list) -> list:
+    """Return the day's events as one line, each said once with its time, or its count and last time"""
+    times = defaultdict(list)
+    for event in events:
+        said = _said(event)
+        if said is not None:
+            times[said].append(event.occurred_at)
+    if not times:
+        return []
+    return ["Today: " + ", ".join(f"{said} at {et_time(at[0])}" if len(at) == 1
+                                  else f"{said} {len(at)} times, last at {et_time(at[-1])}"
+                                  for said, at in times.items())]
+
+def _bot_lines(facts: SummaryFacts, max_tickers: int) -> list:
+    """Return the bot-wide lines: the data checks that weren't ok and the day's events"""
     lines = []
-    least_left, most_calls = facts.rate_limit
-    if least_left is not None or most_calls is not None:
-        lines.append(f"Rate limit: least {least_left} calls left, most {most_calls} calls a minute")
-    if facts.data_checks:
-        lines.append("Data checks: " + ", ".join(f"{number} {status}"
-                                                 for status, number in sorted(facts.data_checks.items())))
-    if facts.events:
-        lines.append("Events:\n" + "\n".join(f"- {event_type}: {details}" for event_type, details in facts.events))
-    return lines
+    if facts.data_warnings:
+        lines.append(f"Data warnings: {sum(facts.data_warnings.values())} "
+                     f"({ticker_list(facts.data_warnings, max_tickers)})")
+    return lines + _event_line(facts.events)
 
 def _shadow_lines(facts: SummaryFacts, asset: str, asset_classes: dict) -> list:
     """Return one asset's shadow lines: each strategy's shadow buys and their simulated outcomes"""
@@ -106,12 +139,12 @@ def _shadow_lines(facts: SummaryFacts, asset: str, asset_classes: dict) -> list:
     for row in sorted(facts.shadow):
         if asset_of(asset_classes, row.strategy, row.holding_type) != asset:
             continue
-        lines.append(f"{row.strategy}: {counted(row.buys, 'buy')}: {row.wins} won, {row.losses} lost, "
-                     f"{row.waiting} waiting, {row.off_list} off the list; exits: {row.take_profit} take profit, "
-                     f"{row.stop_loss} stop loss, {row.end_of_day} end of day")
+        lines.append(f"{row.strategy}: {counted(row.buys, 'buy')}; {row.wins} won, {row.losses} lost, "
+                     f"{row.waiting} waiting" + (f", {row.off_list} not scored" if row.off_list else ""))
     return lines or ["No shadow buys today."]
 
-def summary_messages(kind: str, facts: SummaryFacts, late: bool, asset_classes: dict, strategy_assets) -> dict:
+def summary_messages(kind: str, facts: SummaryFacts, late: bool, asset_classes: dict, strategies: dict,
+                     max_tickers: int) -> dict:
     """Return one summary message per asset: every asset with something today and every loaded strategy's asset
 
     Parameters:
@@ -119,18 +152,20 @@ def summary_messages(kind: str, facts: SummaryFacts, late: bool, asset_classes: 
         facts (SummaryFacts): The day's facts
         late (bool): True when sent at SUMMARY_LATEST_TIME before its job finished
         asset_classes (dict): {strategy name: ASSET_CLASS} of the loaded strategies
-        strategy_assets (iterable): The assets of the loaded strategies
+        strategies (dict): {strategy name: asset} of the loaded strategies
+        max_tickers (int): DIGEST_MAX_TICKERS
 
     Returns:
         {asset: message}
     """
     trades = kind == "summary_trades"
-    rows = (facts.fills + facts.results) if trades else facts.shadow
-    assets = set(strategy_assets) | {asset_of(asset_classes, row.strategy, row.holding_type) for row in rows}
-    heading = f"{'Daily summary' if trades else 'Shadow summary'} {facts.day:%Y-%m-%d}"
+    rows = (facts.orders + facts.results) if trades else facts.shadow
+    assets = set(strategies.values()) | {asset_of(asset_classes, row.strategy, row.holding_type) for row in rows}
+    heading = f"{'' if trades else 'Shadow trades, '}{et_day(facts.day)}"
     messages = {}
     for asset in sorted(assets):
-        lines = ([*_trades_lines(facts, asset, asset_classes), *_bot_lines(facts)] if trades
+        loaded = {name for name, its_asset in strategies.items() if its_asset == asset and name not in facts.off}
+        lines = ([*_trades_lines(facts, asset, asset_classes, loaded), *_bot_lines(facts, max_tickers)] if trades
                  else _shadow_lines(facts, asset, asset_classes))
         if late:
             lines.append(_LATE_NOTES[kind])
@@ -188,14 +223,15 @@ def _read_facts(conn, day: date, kind: str) -> SummaryFacts:
     start = datetime.combine(day, time(0), NEW_YORK)
     end = datetime.combine(day + timedelta(days=1), time(0), NEW_YORK)
     if kind == "summary_shadow":
-        return SummaryFacts(day=day, fills=[], results=[], shadow=shadow_results(conn, start, end), events=[],
-                            rate_limit=(None, None), data_checks={})
-    return SummaryFacts(day=day, fills=fill_counts(conn, start, end), results=day_results(conn, day), shadow=[],
+        return SummaryFacts(day=day, orders=[], results=[], shadow=shadow_results(conn, start, end), events=[],
+                            data_warnings={})
+    return SummaryFacts(day=day, orders=order_counts(conn, start, end), results=day_results(conn, day), shadow=[],
                         events=day_events(conn, start, end, SUMMARY_EVENTS),
-                        rate_limit=rate_limit_low(conn, start, end), data_checks=data_health_counts(conn, start, end))
+                        data_warnings=data_warning_counts(conn, start, end),
+                        off=frozenset(name for name, row in get_strategy_rows(conn).items() if row["mode"] == "off"))
 
 def send_summaries(conn, calendar: dict, now: datetime, sent: dict, ready: dict, latest: time, asset_classes: dict,
-                   strategy_assets, notify) -> dict:
+                   strategies: dict, max_tickers: int, notify) -> dict:
     """Send each kind's summary when it's due, saving its digest_sent row first so a failed save sends nothing
 
     A kind that fails doesn't stop the other; the first failure is raised once both were tried.
@@ -208,7 +244,8 @@ def send_summaries(conn, calendar: dict, now: datetime, sent: dict, ready: dict,
         ready (dict): {kind: True once today's audit (summary_trades) or labeler run (summary_shadow) finished}
         latest (time): SUMMARY_LATEST_TIME
         asset_classes (dict): {strategy name: ASSET_CLASS} of the loaded strategies
-        strategy_assets (iterable): The assets of the loaded strategies
+        strategies (dict): {strategy name: asset} of the loaded strategies
+        max_tickers (int): DIGEST_MAX_TICKERS
         notify (callable): Sends (kind, message, asset) like notifications.send
 
     Returns:
@@ -222,7 +259,7 @@ def send_summaries(conn, calendar: dict, now: datetime, sent: dict, ready: dict,
             return
         today = now.astimezone(NEW_YORK).date()
         messages = summary_messages(kind, _read_facts(conn, today, kind), due == LATE, asset_classes,
-                                    strategy_assets)
+                                    strategies, max_tickers)
         if messages:
             insert_bot_event(conn, DIGEST_SENT, summary_detail(kind, today, sorted(messages)))
             conn.commit()

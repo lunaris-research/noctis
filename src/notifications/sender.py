@@ -4,6 +4,7 @@ Send one message to its Discord channel with the bot token, saving what couldn't
 """
 
 #Standard Library
+from collections import Counter, defaultdict
 from datetime import datetime, timezone
 import threading
 import time
@@ -19,10 +20,10 @@ from logger import ChangeLog, health_log, redact, routine_log
 from notifications.discord import PostFailure, post_message, split_message
 from notifications.failed import REPORT, FailedLog
 from notifications.routing import resolve
+from notifications.wording import et_day, et_time, tags
 
 CRITICAL = "critical"
 FALLBACK = "health"
-MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
 OUTAGE = "outage"
 UNPOSTED = "unposted"
 REFUSED = "refused"
@@ -32,31 +33,34 @@ def _utc_now() -> datetime:
     return datetime.now(timezone.utc)
 
 def _delay_marker(failed_at: datetime) -> str:
-    """Return the prefix a resent part carries, e.g. "(delayed, first failed Nov 27 10:32 ET) " """
-    local = failed_at.astimezone(ZoneInfo(MARKET_TIME_ZONE))
-    return f"(delayed, first failed {MONTHS[local.month - 1]} {local.day} {local:%H:%M} ET) "
+    """Return the prefix a resent part carries, e.g. "(delayed, first failed Fri Nov 27 10:32 AM ET) " """
+    return f"(delayed, first failed {et_day(failed_at)} {et_time(failed_at)}) "
 
 def _refused_marker(status: int) -> str:
     """Return the prefix a critical part sent to FALLBACK carries, e.g. "[critical channel refused: status 403] " """
     return f"[critical channel refused: status {status}] "
 
-PART_LIMIT = (DISCORD_MAX_MESSAGE_CHARS - len(_delay_marker(datetime(2026, 12, 31, 23, 59, tzinfo=timezone.utc)))
+PART_LIMIT = (DISCORD_MAX_MESSAGE_CHARS - len(_delay_marker(datetime(2026, 12, 31, 3, 59, tzinfo=timezone.utc)))
               - len(_refused_marker(404)))
 
 class Notifier:
     """Holds one process's routing setup; no method raises
 
+    Every part of a message starts with its kind and label (the environment when no label is given).
+
     A message is posted by the bot to its kind's channel, when the channel and the token are set. Without them it's
-    logged, and a critical one is also saved to failed_log (when there is one, and the same text isn't already
-    waiting), so it goes out once a restart brings them. A part the bot couldn't post is saved to failed_log and
-    resent by retry_failed.
+    logged, and a critical one is also saved to failed_log (when there is one, and the same text and detail
+    aren't already waiting), so it goes out once a restart brings them. A part the bot couldn't post is saved to
+    failed_log and resent by retry_failed.
 
     A critical part its channel refuses on its own (403, 404, another 4xx: a lost permission or a wrong channel) goes
     once to the health channel, marked with why; one refused there too stays waiting. A critical is never dropped.
     """
     def __init__(self, environment: str | None = None, token: str | None = None, routes: dict | None = None,
-                 http_post=requests.post, sleep=time.sleep, failed_log: FailedLog | None = None, clock=_utc_now):
+                 http_post=requests.post, sleep=time.sleep, failed_log: FailedLog | None = None, clock=_utc_now,
+                 label: str | None = None):
         self.environment = environment
+        self.label = label or environment
         self.table = None if routes is None else routes.get(environment)
         self.token = token or None
         self.http_post = http_post
@@ -69,21 +73,24 @@ class Notifier:
         """Ids of saved critical parts both channels refused; skipped by the resend until a critical gets through"""
         self.posted = set()
         """Ids of resent parts whose sent mark couldn't be written; never posted again by this process"""
+        self.held = defaultdict(set)
+        """{critical part with no channel or token: the details it was sent with}, so two problems are both saved"""
         self.resend_lock = threading.Lock()
 
-    def send(self, kind: str, message: str, asset: str | None = None) -> bool:
+    def send(self, kind: str, message: str, asset: str | None = None, detail: str | None = None) -> bool:
         """Send one message to the channel for its kind (and asset)
 
         Parameters:
             kind (str): One of routing.BOT_KINDS or routing.ASSET_KINDS
             message (str): The text; secrets are masked before it leaves
             asset (str | None): One of routing.ASSETS for a per-asset kind (see routing.feed)
+            detail (str | None): What tells this problem from another with the same message (never sent)
 
         Returns:
             True when every part was posted, False when it was only logged or posting failed
         """
         try:
-            return self._send(kind, message, asset)
+            return self._send(kind, message, asset, detail)
         except Exception as error:
             health_log.error(f"Discord {kind}/{asset} not sent, unexpected {type(error).__name__}: {error}. "
                              f"Message: {message}")
@@ -124,20 +131,22 @@ class Notifier:
             health_log.error(f"Failed-message report stopped, unexpected {type(error).__name__}: {error}")
             return 0
 
-    def _send(self, kind, message, asset):
-        """Route, mark, split and post one message, saving what doesn't go out"""
+    def _send(self, kind, message, asset, detail):
+        """Tag, route, split and post one message, saving what doesn't go out"""
         text = redact(message)
         if kind == CRITICAL and DISCORD_MENTION not in text:
-            text = f"{text} {DISCORD_MENTION}"
-        kind, asset, text = self._reroute(kind, asset, text)
-        parts = split_message(text, PART_LIMIT)
+            text = f"{text} {DISCORD_MENTION}" if text else DISCORD_MENTION
+        kind, asset, prefix = self._reroute(kind, asset, tags(kind, self.label))
+        prefix = prefix[:PART_LIMIT // 2]
+        parts = [prefix + part for part in split_message(text, PART_LIMIT - len(prefix))]
+        text = prefix + text
         if not parts:
             health_log.warning(f"Empty Discord {kind} message not sent")
             return False
         url = self._url(kind, asset)
         if url is None:
             if kind == CRITICAL:
-                self._hold(asset, text, parts)
+                self._hold(asset, text, parts, detail)
             else:
                 routine_log.info(f"Discord {kind} has no channel or token; logged only: {text}")
             return False
@@ -151,20 +160,22 @@ class Notifier:
         routine_log.info(f"Discord {kind}: {text}")
         return True
 
-    def _hold(self, asset, text, parts):
-        """Log and save a critical message with no channel or token, leaving out parts already waiting (warn once)"""
+    def _hold(self, asset, text, parts, detail):
+        """Log and save a critical with no channel or token (warn once), unless each of its problems already waits"""
         self.problems.failed(UNPOSTED, f"Discord critical alerts have no channel or token in {self.environment!r}; "
                                        "each is logged here and saved for resending once a restart brings them")
         health_log.info(f"Discord critical not posted (no channel or token): {text}")
         if self.failed_log is None:
             return
+        for part in parts:
+            self.held[part].add(detail)
         try:
-            waiting = {message.message for message in self.failed_log.pending() if message.kind == CRITICAL}
+            waiting = Counter(message.message for message in self.failed_log.pending() if message.kind == CRITICAL)
         except OSError as error:
             health_log.warning(f"Couldn't check whether a critical is already waiting ({type(error).__name__}: "
                                f"{error}); saving it anyway")
-            waiting = set()
-        missing = [part for part in parts if part not in waiting]
+            waiting = Counter()
+        missing = [part for part in parts if waiting[part] < len(self.held[part])]
         if missing:
             self.failed_log.save(CRITICAL, asset, missing, self.clock())
 
@@ -272,7 +283,7 @@ class Notifier:
                          "they go out.")
         if not lines:
             return 0
-        text = f"{' '.join(lines)} {DISCORD_MENTION}"
+        text = f"{tags(CRITICAL, self.label)}{' '.join(lines)} {DISCORD_MENTION}"
         url = self._url(CRITICAL, None)
         failure = self._deliver(CRITICAL, url, text) if url else None
         if url is None or failure:

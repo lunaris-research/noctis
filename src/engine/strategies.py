@@ -22,6 +22,7 @@ from engine.errors import DataCheckWatch, ErrorWatch, with_held_note
 from engine.keys import SnapshotKey, TimeFrameKey
 from errors import UNREADABLE_ERRORS
 from logger import ChangeLog, db_log, signals_log
+from notifications import named
 from risk import RiskContext
 from storage.connections import is_connection_error, rollback_quietly
 from storage.health import insert_data_health
@@ -99,15 +100,14 @@ def _held(group: list, positions: dict) -> set:
     owners = {strategy_id for _, strategy_id in group}
     return {ticker for (owner, ticker), shares in positions.items() if owner in owners and shares}
 
-def _route(urgent: set, group, was_open: bool, messages: list, blocks_sell: bool, result: StrategyRun,
-           escalation: str):
-    """Send a group's messages to urgent once any stops a held position's sell, until it recovers; else to alert"""
+def _route(urgent: set, group, was_open: bool, messages: list, blocked, result: StrategyRun, escalation: str):
+    """Send a group's messages to urgent once any blocks a held ticker's sell, until it recovers; else to alert"""
     if not was_open:
         urgent.discard(group)
-    if blocks_sell and group not in urgent:
+    if blocked and group not in urgent:
         urgent.add(group)
         if was_open:
-            signals_log.warning(escalation)
+            signals_log.warning(f"{escalation} (held: {', '.join(sorted(blocked))})")
             result.urgent(escalation)
     send = result.channel(group in urgent)
     for message in messages:
@@ -115,13 +115,16 @@ def _route(urgent: set, group, was_open: bool, messages: list, blocks_sell: bool
 
 def _still_failing(message: str) -> str:
     """Return the escalation of a time frame's failure that's still open when a position is held"""
-    return f"Still failing, and a position is now held, so its sell signals stop: {message}"
+    return f"Still failing, and a position is now held: {message}"
 
-def _watch(watch: ChangeLog, key, ok: bool, message: str, blocks_sell: bool, result: StrategyRun) -> bool:
+def _watch(watch: ChangeLog, key, ok: bool, message: str, held: set, result: StrategyRun,
+           detail: str | None = None) -> bool:
     """Record one check of a time frame's key in the fetch watch and route its alert; True when this call logged"""
     was_open, messages = key in watch, []
-    logged = watch.update(key, ok, message, message, messages.append)
-    _route(watch.urgent, key, was_open, messages, blocks_sell and not ok, result, _still_failing(message))
+    if held:
+        detail = f"{detail or message} (held: {', '.join(sorted(held))})"
+    logged = watch.update(key, ok, message, message, messages.append, detail)
+    _route(watch.urgent, key, was_open, messages, () if ok else held, result, _still_failing(message))
     return logged
 
 def _market_candles(candles: dict, wanted: list, time_frame: str, result: StrategyRun) -> pd.DataFrame | None:
@@ -146,15 +149,13 @@ def report_gaps(run: StrategyRun, fetch_watch: ChangeLog, snapshot_watch: Change
     """
     for strategy, found in sorted(run.in_snapshot.items()):
         snapshot_watch.update(SnapshotKey(strategy), found,
-                              f"{strategy} isn't in the risk snapshot: its signals are saved without the bot features "
-                              "until it is.",
-                              f"{strategy} is in the risk snapshot again; its bot features are saved again.", alert)
+                              f"{strategy}'s risk numbers are missing, so its signals are saved without them.",
+                              f"{strategy}'s risk numbers are saved again.", alert)
     for time_frame, came in sorted(run.market.items()):
         fetch_watch.update(TimeFrameKey("market", time_frame), came,
-                           f"No {ml.MARKET_TICKER} candles came with the {time_frame} fetch: {time_frame} signals are "
-                           "saved without the market features until they're back.",
-                           f"{ml.MARKET_TICKER} {time_frame} candles are back; the market features are saved again.",
-                           alert)
+                           f"No {ml.MARKET_TICKER} {time_frame} candles came, so signals are saved without the "
+                           "market's numbers.",
+                           f"{ml.MARKET_TICKER} {time_frame} candles are back.", alert)
 
 def _bot_inputs(context: RiskContext | None, strategy_id: int, name: str, result: StrategyRun) -> ml.BotInputs | None:
     """Return one strategy's bot numbers from the snapshot, noting whether it's there; None without it"""
@@ -207,9 +208,8 @@ def _check_data(conn, candles: dict, time_frame: str, now: datetime, calendar: d
     was_open = any(key.time_frame == time_frame for key in check_watch.failing)
     messages = check_watch.update(time_frame, set(candles), broken, held)
     blocked = sorted(held & {key.ticker for key in check_watch.failing if key.time_frame == time_frame})
-    _route(check_watch.urgent, time_frame, was_open, messages, bool(blocked), result,
-           f"{time_frame} data checks still fail on {', '.join(blocked)}, which a {time_frame} strategy now holds: "
-           "no sell signal for it until they work.")
+    _route(check_watch.urgent, time_frame, was_open, messages, blocked, result,
+           f"{time_frame} price data checks still fail on {named(blocked)}, now held: no sell signal until they work.")
     if not rows:
         return empty, bad
 
@@ -230,13 +230,12 @@ def _check_data(conn, candles: dict, time_frame: str, now: datetime, calendar: d
             rollback_quietly(conn, "a data_health save")
     key = TimeFrameKey("data_health", time_frame)
     if problem is None:
-        watch.recovered(key, f"{time_frame} data_health rows are saved again.", result.alert)
+        watch.recovered(key, f"{time_frame} price data checks are saved again.", result.alert)
         return empty, bad
     result.errors += 1
     db_log.error(f"Couldn't save {len(rows)} data_health rows for {time_frame}; they're dropped: {problem}",
                  exc_info=problem)
-    watch.failed(key, f"Couldn't save {time_frame} data_health rows: {type(problem).__name__}: {problem}. They're "
-                 "dropped; the strategies still run.", result.alert)
+    watch.failed(key, f"Couldn't save the {time_frame} price data checks. The strategies still run.", result.alert)
     return empty, bad
 
 
@@ -291,13 +290,12 @@ def run_strategies(conn, data_client, due: list, *, watchlist: Watchlist, positi
             problem = error
         else:
             if ran:
-                _watch(fetch_watch, key, True, f"The {time_frame} strategies run again.", bool(held), result)
+                _watch(fetch_watch, key, True, f"The {time_frame} strategies run again.", held, result)
             continue
         rollback_quietly(conn, f"the {time_frame} strategies")
         result.errors += 1
-        message = with_held_note(f"Couldn't run the {time_frame} strategies ({names}): {type(problem).__name__}: "
-                                 f"{problem}. The other time frames still run.", held)
-        if _watch(fetch_watch, key, False, message, bool(held), result):
+        message = with_held_note(f"Couldn't run the {time_frame} strategies ({names}). The others still run.", held)
+        if _watch(fetch_watch, key, False, message, held, result):
             signals_log.error(f"The {time_frame} strategies failed", exc_info=problem)
     return result
 
@@ -318,13 +316,14 @@ def _run_time_frame(conn, data_client, time_frame: str, group: list, names: str,
         candles = get_candles(data_client, wanted, time_frame, lookback, profile, now, calendar, preferred=preferred)
     except FETCH_ERRORS as error:
         result.errors += 1
-        message = with_held_note(f"Couldn't fetch {time_frame} candles for {names}: {type(error).__name__}: {error}. "
-                                 "Those strategies skip until it works; exits still run.", held)
-        if _watch(fetch_watch, TimeFrameKey("fetch", time_frame), False, message, bool(held), result):
+        message = with_held_note(f"Couldn't get {time_frame} candles, so {names} can't run. Positions still close on "
+                                 "time.", held)
+        detail = f"Couldn't fetch {time_frame} candles for {names}: {type(error).__name__}: {error}"
+        if _watch(fetch_watch, TimeFrameKey("fetch", time_frame), False, message, held, result, detail):
             signals_log.warning(f"Couldn't fetch {time_frame} candles", exc_info=error)
         return False
     _watch(fetch_watch, TimeFrameKey("fetch", time_frame), True,
-           f"{time_frame} candles are back; {names} {'runs' if len(group) == 1 else 'run'} again.", bool(held), result)
+           f"{time_frame} candles are back. {names} {'runs' if len(group) == 1 else 'run'} again.", held, result)
     market = _market_candles(candles, wanted, time_frame, result)
     read = lookback_only({ticker: candles[ticker] for ticker in tickers if ticker in candles}, time_frame, lookback,
                          profile, now, calendar)
@@ -367,7 +366,6 @@ def _run_time_frame(conn, data_client, time_frame: str, group: list, names: str,
         holds = _held([(strategy, strategy_id)], positions)
         messages = error_watch.update(strategy.NAME, tickers_of[strategy_id], failed, clean, holds)
         blocked = sorted(holds & {key.ticker for key in error_watch.failing if key.strategy == strategy.NAME})
-        _route(error_watch.urgent, strategy.NAME, was_open, messages, bool(blocked), result,
-               f"{strategy.NAME} still fails on {', '.join(blocked)}, which it now holds: no sell signal for "
-               f"{'it' if len(blocked) == 1 else 'them'} until it recovers.")
+        _route(error_watch.urgent, strategy.NAME, was_open, messages, blocked, result,
+               f"{strategy.NAME} still fails on {named(blocked)}, now held: no sell signal until it works.")
     return True

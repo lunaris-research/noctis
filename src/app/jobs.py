@@ -10,7 +10,7 @@ import json
 import math
 
 #Local Imports
-from app.clock import NEW_YORK, calendar_range, daily_due, ny_date
+from app.clock import calendar_range, daily_due, ny_date
 from app.settings_check import unknown_priority_names
 from app.state import BotState, Services
 from audit import BATCH_STOPPING_CAUSES, CALENDAR_TRADING_DAYS, audit_time
@@ -26,6 +26,7 @@ from ml import feature_candles
 from logger import db_log, health_log, routine_log
 from monitoring import (DIGEST_KINDS, SUMMARY_KINDS, asset_of, beat, digest_window, digests_sent, record_modes, rollup,
                         saved_modes, send_digests, send_summaries, summaries_sent, summary_due)
+from notifications import counted, et_time, named
 from storage.connections import to_db_time
 from risk import budget_fit, limits_in_effect
 from storage.events import ENTRY_MODEL_LOADED, FILL_CATCH_UP, RISK_LIMITS, insert_bot_event
@@ -145,8 +146,10 @@ def _loaded(state: BotState, services: Services, now: datetime) -> bool:
     missing = with_connection(services, save)
     state.done["loaded"] = today
     if missing:
-        services.notify("health", f"strategy_loaded not saved for {', '.join(missing)}: it has no strategies row "
-                                  "(removed while the bot runs?).")
+        health_log.warning(f"strategy_loaded not saved for {', '.join(missing)}: no strategies row (removed while the "
+                           "bot runs?)")
+        services.notify("health", f"Not in the strategies table: {named(missing)}. The day's strategy versions aren't "
+                                  "saved for them.")
     return True
 
 def _data_budget(state: BotState, services: Services, now: datetime) -> bool:
@@ -182,8 +185,11 @@ def _fit_data_budget(state: BotState, services: Services, runnable: dict) -> int
                    f"{settings.data_max_calls}. The watchlist is capped at "
                    f"{fits} tickers until the settings change (MAX_TICKERS, CYCLE_SECONDS, the strategies' time "
                    "frames or MARKET_DATA_PLAN).")
+        health_log.warning(message)
         record_event(services, DATA_BUDGET_CAPPED, message)
-        services.notify("critical", message)
+        services.notify("critical", f"The watchlist is capped at {fits} tickers, not {MAX_TICKERS}: more would go over "
+                                    "the data plan's call limit. To fix it, change MAX_TICKERS, CYCLE_SECONDS or "
+                                    "MARKET_DATA_PLAN.")
     return fits
 
 def _calendar(state: BotState, services: Services, now: datetime) -> bool:
@@ -237,8 +243,8 @@ def _restore_today(state: BotState, services: Services, today, max_tickers: int)
     state.watchlist, state.watchlist_day = restored.watchlist, today
     state.screen_runs, state.screen_retry_at, state.watchlist_sent = restored.runs, None, None
 
-def _screen_and_save(state: BotState, services: Services, today, run: int, max_tickers: int) -> str:
-    """Screen for one run, save its hits with the list they leave, and return what it skipped, for the message"""
+def _screen_and_save(state: BotState, services: Services, today, run: int, max_tickers: int):
+    """Screen for one run, save its hits with the list they leave, and log what it skipped"""
     screened = services.screen()
     tradable = _tradable_or_none(state, services, today)
     skipped = ", ".join([f"{cause} {count}" for cause, count in sorted(screened.skipped.items())]
@@ -253,8 +259,9 @@ def _screen_and_save(state: BotState, services: Services, today, run: int, max_t
 
     state.watchlist = with_connection(services, build)
     state.screen_runs = state.screen_runs | {run}
+    if skipped:
+        routine_log.info(f"Screener run {run} skipped {skipped}")
     _watch_screen_quality(state, services, run, screened)
-    return skipped
 
 def _watch_screen_quality(state: BotState, services: Services, run: int, screened):
     """Alert health once when a saved run had too many failed, no-ratio or late candidates, once when one is clean"""
@@ -266,18 +273,24 @@ def _watch_screen_quality(state: BotState, services: Services, run: int, screene
         return
     clean = bad <= judged * SCREEN_FAILED_SHARE_ALERT and not screened.late
     state.watch.update("screen_quality", clean,
-                       f"Screener run {run}: of {screened.checked} candidates checked, {screened.failed} failed and "
-                       f"{no_ratio} had no relative volume, and {screened.late} ran out of time; the run counts as "
-                       "done, so its list may miss hits",
-                       "Screener runs are clean again: the last run checked its candidates",
-                       lambda message: services.notify("health", message))
+                       f"Screener: {bad + screened.late} of {screened.checked + screened.late} stocks couldn't be "
+                       "checked, so the watchlist may miss some.",
+                       "Screener: the last run checked its stocks without trouble.",
+                       lambda message: services.notify("health", message),
+                       detail=f"Screener run {run}: of {screened.checked} candidates checked, {screened.failed} failed "
+                              f"and {no_ratio} had no relative volume, and {screened.late} ran out of time; the run "
+                              "counts as done, so its list may miss hits")
 
 def _announce(state: BotState, services: Services, heading: str):
-    """Send the list to routine when it isn't the one last announced today"""
+    """Send the list to routine when it isn't the one last announced today, saying what the screener added to it"""
     tickers = state.watchlist.tickers
     if tickers == state.watchlist_sent:
         return
-    services.notify("routine", f"{heading}: {len(tickers)} tickers: {', '.join(tickers) or 'none'}")
+    before = state.watchlist_sent or ()
+    found = len([ticker for ticker in state.watchlist.hits() if ticker not in before])
+    source = f" ({found} {'new ' if before else ''}from the screener)" if found else ""
+    services.notify("routine", f"{heading}: {counted(len(tickers), 'ticker')}{source}: {', '.join(tickers)}" if tickers
+                    else f"{heading}: no tickers")
     state.watchlist_sent = tickers
 
 def _trim(state: BotState, max_tickers: int) -> bool:
@@ -295,71 +308,70 @@ def _watchlist(state: BotState, services: Services, now: datetime) -> bool:
     settings = state.settings
     max_tickers = MAX_TICKERS if state.max_tickers is None else state.max_tickers
     did = False
-    heading = f"Watchlist for {today}"
+    heading = "Watchlist"
     if state.watchlist_day != today:
         _restore_today(state, services, today, max_tickers)
         did = True
         if state.screen_runs:
-            heading = f"Watchlist restored after a restart ({today})"
+            heading = "Watchlist after the restart"
     if _trim(state, max_tickers):
         did = True
-        heading = f"Watchlist for {today} cut to {max_tickers} tickers by the data API budget"
+        heading = "Watchlist shortened to fit the data limit"
     opened, _ = session_times(state.calendar, now)
     run = due_run(settings.screen_run_minutes, state.screen_runs, opened, now,
                   stop_at=_last_screen_time(state, now), retry_at=state.screen_retry_at)
     if run is not None:
         first = not state.screen_runs
         try:
-            skipped = _screen_and_save(state, services, today, run, max_tickers)
+            _screen_and_save(state, services, today, run, max_tickers)
         except Exception:
             state.screen_retry_at, state.screen_failed = now + timedelta(minutes=settings.screen_retry_minutes), True
             try:
                 _announce(state, services, heading if state.screen_runs
-                          else f"Watchlist for {today}, popular fill only until the screener works")
+                          else "Watchlist without the screener, which failed")
             except Exception as error:
                 health_log.error(f"Couldn't announce the watchlist: {type(error).__name__}: {error}")
             raise
         state.screen_retry_at, state.screen_failed = None, False
         did = True
-        heading = f"Watchlist for {today}" if first else f"Watchlist for {today} updated by the {run}-minute screen"
-        if skipped:
-            heading += f" (skipped {skipped})"
+        heading = "Watchlist" if first else "Watchlist updated"
     _announce(state, services, heading)
     return did and state.screen_retry_at is None and not state.screen_failed
 
 def _open_status(state: BotState, services: Services, now: datetime) -> bool:
-    """Send the market-open message once, on the day's first open tick"""
+    """Send the market-open message once, on the day's first open tick, naming the live and shadow strategies"""
     today = ny_date(now)
     if state.done.get("open_status") == today or not is_market_open(state.calendar, now):
         return False
     _, close = session_times(state.calendar, now)
-    names = sorted(state.runnable or {})
-    services.notify("routine", f"Market open: closes {close.astimezone(NEW_YORK):%H:%M} ET. {len(names)} "
-                               f"strategies can run ({', '.join(names) or 'none'}); watchlist "
-                               f"{len(_today_watchlist(state, now).tickers)} tickers.")
+    names = {"live": [], "shadow": []}
+    for row in with_connection(services, get_strategy_rows):
+        if row["strategy"] in (state.runnable or {}) and row["mode"] in names:
+            names[row["mode"]].append(row["strategy"])
+    running = " ".join(f"{mode.capitalize()}: {', '.join(sorted(listed))}." for mode, listed in names.items() if listed)
+    services.notify("routine", f"Market open until {et_time(close)}. "
+                               f"{running or 'No strategy is live or in shadow.'}")
     state.done["open_status"] = today
     return True
 
-RESTART_KEEPS = "A restart doesn't lift this: the orders and any close in progress are read from the database."
-RESTART_FORGETS = ("Check Alpaca before restarting: the start of a close couldn't be saved, so a restart forgets that "
-                   "close.")
-ORDERS_MISMATCH = (f"Buys blocked: the saved orders may not match Alpaca (`{ANSWER_WRITE}`); exits still run. The bot "
-                   "copies them from Alpaca every cycle, and buys stay blocked until they match, or until the position "
-                   "closes when Alpaca has no stop or target for it. ")
-ORDERS_MATCH = f"No saved order is in doubt any more (`{ANSWER_WRITE}`); they no longer block buys."
+RESTART_FORGETS = " Check Alpaca before restarting: a restart would forget a sale in progress."
+ORDERS_MISMATCH = "Buying stopped: saved orders may not match Alpaca. Sells still work."
 
 def _alert_failed_writes(state: BotState, services: Services):
     """Alert each save that started failing since the last cycle, and each that works again"""
     alert = lambda message: services.notify("critical", message)
     failing = set(state.cycle_state.failed_writes)
     forgets = state.cycle_state.exit_watch.unsaved_starts.failing
-    mismatch = ORDERS_MISMATCH + (RESTART_FORGETS if forgets else RESTART_KEEPS)
+    mismatch = ORDERS_MISMATCH + (RESTART_FORGETS if forgets else "")
     for name in sorted(failing):
         state.write_watch.failed(name, mismatch if name == ANSWER_WRITE else
-                                 f"Buys blocked: `{name}` saves are failing; exits still run.", alert)
+                                 f"Buying stopped: the bot can't save {name.replace('_', ' ')}. Sells still work.",
+                                 alert, detail=f"Buys blocked by failed writes: {name}")
     for name in sorted(state.write_watch.failing - failing):
-        state.write_watch.recovered(name, ORDERS_MATCH if name == ANSWER_WRITE else
-                                    f"`{name}` saves work again; they no longer block buys.", alert)
+        works = ("Saved orders match Alpaca again" if name == ANSWER_WRITE
+                 else f"The bot can save {name.replace('_', ' ')} again")
+        state.write_watch.recovered(name, f"{works}. That no longer stops buys.", alert,
+                                    detail=f"Failed writes over: {name}")
 
 def _cycle(state: BotState, services: Services, now: datetime) -> bool:
     """Run one trading cycle while the market is open, then alert the saves that started or stopped failing, always"""
@@ -387,8 +399,7 @@ def _close_status(state: BotState, services: Services, now: datetime) -> bool:
     _, close = session_times(state.calendar, now)
     if close is None or now < close:
         return False
-    services.notify("routine", f"Market closed at {close.astimezone(NEW_YORK):%H:%M} ET; trading cycles stop until "
-                               "the next open.")
+    services.notify("routine", "Market closed. Trading stops until the next open.")
     state.done["close_status"] = today
     return True
 
@@ -429,7 +440,7 @@ def catch_up_fills(state: BotState, services: Services, now: datetime):
     result = with_connection(services, lambda conn: services.catch_up(conn, services.broker, to_db_time(now),
                                                                       watch=state.catch_up_watch,
                                                                       alert=_critical(services),
-                                                                      send=lambda found: services.notify(*found)))
+                                                                      send=lambda found: found.post(services.notify)))
     if result.found_anything:
         record_event(services, FILL_CATCH_UP, result.summary, process="bot")
 
@@ -496,7 +507,8 @@ def _digests(state: BotState, services: Services, now: datetime) -> bool:
     def send(conn):
         conn.timeout = state.settings.health_query_seconds
         sent = digests_sent(conn) if before is None else before
-        return send_digests(conn, state.calendar, now, sent, minutes, _asset_classes(state), services.notify)
+        return send_digests(conn, state.calendar, now, sent, minutes, state.settings.digest_max_tickers,
+                            _asset_classes(state), services.notify)
 
     try:
         state.digests_sent = with_connection(services, send)
@@ -522,14 +534,14 @@ def _summaries(state: BotState, services: Services, now: datetime) -> bool:
                                   for kind in SUMMARY_KINDS):
         return False
     classes = _asset_classes(state)
-    strategy_assets = {asset_of(classes, name, strategy.DEFAULT_HOLDING_TYPE)
-                       for name, strategy in state.runnable.items()}
+    strategies = {name: asset_of(classes, name, strategy.DEFAULT_HOLDING_TYPE)
+                  for name, strategy in state.runnable.items()}
 
     def send(conn):
         conn.timeout = state.settings.health_query_seconds
         sent = summaries_sent(conn) if before is None else before
-        return send_summaries(conn, state.calendar, now, sent, ready, latest, classes, strategy_assets,
-                              services.notify)
+        return send_summaries(conn, state.calendar, now, sent, ready, latest, classes, strategies,
+                              state.settings.digest_max_tickers, services.notify)
 
     try:
         state.summaries_sent = with_connection(services, send)
@@ -567,14 +579,15 @@ def _budget_fit(state: BotState, services: Services, now: datetime) -> bool:
     fit = budget_fit(rows, float(services.broker.get_account().equity), services.trading_mode)
     over = fit.scale < 1.0
     if over:
-        services.notify("critical", f"Live budgets now add up to ${fit.live:,.2f}, more than the ${fit.allowed:,.2f} "
-                                    f"the account allows; risk will scale every live budget to "
-                                    f"{math.floor(fit.scale * 100)}% until they fit. Lower a budget to stop it.")
+        health_log.warning(f"Live budgets add up to ${fit.live:,.2f}, more than the ${fit.allowed:,.2f} the account "
+                           "allows")
+        services.notify("critical", "The live budgets add up to more than the account allows, so each is scaled down "
+                                    f"to {math.floor(fit.scale * 100)}%. Lower a budget to stop it.")
     elif state.budgets_over and not live:
-        services.notify("critical", "Live budgets: none live now; no scale-down.")
+        services.notify("critical", "No strategy is live now, so no budget is scaled down.")
     elif state.budgets_over:
-        services.notify("critical", f"Live budgets (${fit.live:,.2f}) fit the account (${fit.allowed:,.2f}) again; "
-                                    "no scale-down.")
+        health_log.info(f"Live budgets add up to ${fit.live:,.2f}, within the ${fit.allowed:,.2f} the account allows")
+        services.notify("critical", "The live budgets fit the account again and are back to full size.")
     state.live_budgets, state.budgets_over = live, over
     return True
 
@@ -600,10 +613,11 @@ def _alert_database_full(state: BotState, services: Services, reading):
     percent = used_mb / max_mb * 100
     level = settings.db_full_clear_pct if DATABASE_FULL in state.watch else settings.db_full_alert_pct
     alert = lambda message: services.notify("health", message)
+    size = f"The database is {percent:.0f}% full ({used_mb} of {max_mb} MB)"
     state.watch.update(DATABASE_FULL, percent < level,
-                       f"Database {percent:.0f}% full ({used_mb} of {max_mb} MB); the alert is at "
-                       f"{settings.db_full_alert_pct:g}%.",
-                       f"Database back under {settings.db_full_clear_pct:g}% full ({used_mb} of {max_mb} MB).", alert)
+                       f"The database is {percent:.0f}% full.",
+                       f"The database is back under {settings.db_full_clear_pct:g}% full.", alert,
+                       detail=size, back_detail=size)
 
 def _heartbeat(state: BotState, services: Services, now: datetime) -> bool:
     """Save this tick's heartbeat: the health readings and the cycle that ran since the last saved one"""
@@ -636,56 +650,55 @@ def _rollup(state: BotState, services: Services, now: datetime) -> bool:
     return True
 
 STRATEGIES = Job("strategies", _load_strategies, "Couldn't load the strategies",
-                 "Exits still run; no strategy runs until they load (tried again each tick).",
-                 "Strategies loaded: they run again.")
-LOADED = Job("loaded", _loaded, "Couldn't save the day's loaded strategies, entry model and risk limits",
-             "Strategies still run; tried again each tick.",
-             "The day's loaded strategies, entry model and risk limits are saved again.", channel="health")
-CALENDAR = Job("calendar", _calendar, "Couldn't fetch the trading calendar",
-               "With no calendar at all no cycle runs (exits included); tried again each tick.",
-               "The trading calendar is back: cycles run on it.")
-DATA_BUDGET = Job("data_budget", _data_budget, "Couldn't work out the data API budget",
-                  "Strategies run; the watchlist isn't capped below MAX_TICKERS and the rate limiter still guards "
-                  "(tried again each tick).", "The data API budget is worked out: the watchlist cap applies.",
+                 "None runs until they load; positions still close on time. The bot retries every minute.",
+                 "The strategies are loaded and run again.")
+LOADED = Job("loaded", _loaded, "Couldn't save which strategies and limits are used today",
+             "Strategies still run. The bot retries every minute.",
+             "Which strategies and limits are used today is saved again.", channel="health")
+CALENDAR = Job("calendar", _calendar, "Couldn't get the market's calendar",
+               "Without one the bot can't buy or sell. It retries every minute.",
+               "The market's calendar is back.")
+DATA_BUDGET = Job("data_budget", _data_budget, "Couldn't work out how many tickers the data plan allows",
+                  "Strategies still run. The bot retries every minute.",
+                  "How many tickers the data plan allows is worked out again.",
                   channel="health")
-TRADABLE = Job("tradable", _tradable, "Couldn't sync the tradable tickers with Alpaca",
-               "Yesterday's list stays; tried again each tick.", "Tradable tickers are synced again.")
+TRADABLE = Job("tradable", _tradable, "Couldn't get the tradable tickers from Alpaca",
+               "The last list stays. The bot retries every minute.", "The tradable tickers are up to date again.")
 WATCHLIST = Job("watchlist", _watchlist, "Couldn't build the watchlist",
-                "Strategies see the popular fill (once it could be read) and the tickers they hold; a failed screen "
-                "is tried again after SCREEN_RETRY_MINUTES, until the last buy time.",
-                "The watchlist is built: strategies see their full list again.", channel="health")
-OPEN_STATUS = Job("open_status", _open_status, "Couldn't send the market-open message", "Tried again each tick.",
+                "Strategies use the popular tickers and what they hold until it works.",
+                "The watchlist is built again.", channel="health")
+OPEN_STATUS = Job("open_status", _open_status, "Couldn't send the market-open message", "The bot retries every minute.",
                   "The market-open message went out.")
-CYCLE = Job("cycle", _cycle, "The trading cycle failed", "Tried again on the next tick.",
+CYCLE = Job("cycle", _cycle, "The trading cycle failed", "The bot retries every minute.",
             "The trading cycle runs again.")
 CLOSE_STATUS = Job("close_status", _close_status, "Couldn't send the market-closed message",
-                   "Tried again each tick.", "The market-closed message went out.")
-AUDIT = Job("audit", _audit, "The end-of-day audit job failed",
-            "Stuck orders are settled and missed fills caught up before every audit; all three are tried again next "
-            "tick.", "The end-of-day audit job runs again.")
-LABELS = Job("labels", _labels, "The shadow labeler failed",
-             f"Shadow buys wait for their labels; tried again in {AUDIT_RETRY_MINUTES} minutes.",
-             "The shadow labeler runs again.", channel="health")
+                   "The bot retries every minute.", "The market-closed message went out.")
+AUDIT = Job("audit", _audit, "The end-of-day audit couldn't start", "The bot retries every minute.",
+            "The end-of-day audit runs again.")
+LABELS = Job("labels", _labels, "Couldn't work out how the shadow buys did",
+             f"The bot tries again in {AUDIT_RETRY_MINUTES} minutes.",
+             "How the shadow buys did is worked out again.", channel="health")
 DIGESTS = Job("digests", _digests, "Couldn't send the hourly digests",
-              "Tried again each tick; a digest already saved isn't sent twice.", "The hourly digests go out again.",
+              "The bot retries every minute.", "The hourly digests go out again.",
               channel="health")
 SUMMARIES = Job("summaries", _summaries, "Couldn't send the daily summaries",
-                "Tried again each tick; a summary already saved isn't sent twice.", "The daily summaries go out again.",
+                "The bot retries every minute.", "The daily summaries go out again.",
                 channel="health")
-MODES = Job("modes", _modes, "Couldn't check the strategy modes", "Tried again each tick.",
+MODES = Job("modes", _modes, "Couldn't check the strategy modes", "The bot retries every minute.",
             "Strategy mode changes are recorded again.", channel="health")
 BUDGET_FIT = Job("budget_fit", _budget_fit, "Couldn't check whether the live budgets fit the account",
-                 "Tried again each tick.", "The live budgets are checked against the account again.",
+                 "The bot retries every minute.", "The live budgets are checked against the account again.",
                  channel="health")
-AUDIT_REMINDERS = Job("audit_reminders", _audit_reminders, "Couldn't check the audit reminders", "Tried again each tick.",
+AUDIT_REMINDERS = Job("audit_reminders", _audit_reminders, "Couldn't check the audit reminders",
+                      "The bot retries every minute.",
                       "Audit reminders are checked again.")
-RESEND = Job("resend", _resend, "Couldn't resend the failed Discord messages", "Tried again each tick.",
+RESEND = Job("resend", _resend, "Couldn't resend the failed Discord messages", "The bot retries every minute.",
              "Failed Discord messages are resent again.")
 FAILED_REPORT = Job("failed_report", _failed_report, "Couldn't report the failed Discord messages",
-                    "Tried again each tick.", "The failed-message report went out.")
-ROLLUP = Job("rollup", _rollup, "Couldn't archive the heartbeats", "Tried again each tick.",
+                    "The bot retries every minute.", "The failed-message report went out.")
+ROLLUP = Job("rollup", _rollup, "Couldn't archive the heartbeats", "The bot retries every minute.",
              "The heartbeats were archived.")
-HEARTBEAT = Job("heartbeat", _heartbeat, "Couldn't save the heartbeat", "Tried again each tick.",
+HEARTBEAT = Job("heartbeat", _heartbeat, "Couldn't save the heartbeat", "The bot retries every minute.",
                 "Heartbeats are saved again.")
 
 def run_job(state: BotState, services: Services, job: Job, now: datetime) -> bool:
@@ -705,7 +718,7 @@ def run_job(state: BotState, services: Services, job: Job, now: datetime) -> boo
         ran = job.run(state, services, now)
     except Exception as error:
         message = f"{job.broken}: {type(error).__name__}: {error}. {job.next_step}"
-        if state.watch.failed(job.key, message, alert):
+        if state.watch.failed(job.key, f"{job.broken}. {job.next_step}", alert, detail=message):
             health_log.error(f"Job {job.key} failed", exc_info=error)
             record_event(services, JOB_FAILED, f"{job.key}: {message}")
         return False

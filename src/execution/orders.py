@@ -204,11 +204,14 @@ def _submit_with_retries(submit, broker, client_order_id: str, waits: list, slee
             trades_log.warning(f"Send {attempt} of {client_order_id} got no answer: {error}")
     return None
 
+def _named(request: OrderRequest) -> str:
+    """Return an order as its alerts name it, e.g. "momentum buy 5 AAPL" """
+    return f"{request.strategy} {request.side} {request.quantity} {request.ticker}"
+
 def _kept(request: OrderRequest, order_id: int, client_order_id: str) -> OrderResult:
     """Alert that the fill stream saved the order meanwhile, so it is at Alpaca; its shares count as out"""
     trades_log.warning(f"{client_order_id} is at Alpaca after all: the fill stream saved it")
-    send("critical", f"{client_order_id} ({request.side} {request.quantity} {request.ticker}): Alpaca has it after "
-                     "all. The fill stream saved it, so its row is kept.")
+    send("critical", f"Alpaca has the order after all: {_named(request)}. The bot keeps tracking it.")
     return OrderResult(status="unknown", order_id=order_id, client_order_id=client_order_id)
 
 def _utc_now() -> datetime:
@@ -279,8 +282,7 @@ def place_order(request: OrderRequest, conn, broker, now: datetime | None = None
                 conn.commit()
         finally:
             if rejected:
-                send("critical", f"Order rejected: {request.strategy} {request.side} {request.quantity} "
-                                 f"{request.ticker}. Alpaca said: {error}")
+                send("critical", f"Order rejected: {_named(request)}. Reason: {str(error).rstrip('.')}.")
         if not rejected:
             return _kept(request, order_id, client_order_id)
         return OrderResult(status="rejected", order_id=order_id, client_order_id=client_order_id,
@@ -288,8 +290,8 @@ def place_order(request: OrderRequest, conn, broker, now: datetime | None = None
 
     if answer is None:
         trades_log.error(f"No answer for {client_order_id} after {len(waits) + 1} tries; status unknown")
-        send("critical", f"Order status unknown: {request.strategy} {request.side} {request.quantity} {request.ticker} "
-                      f"({client_order_id}). Alpaca didn't answer; the bot will look it up next cycle.")
+        send("critical", f"Alpaca didn't answer about an order: {_named(request)}. The bot looks it up in a "
+                         "minute.")
         with saving_the_answer():
             unknown = mark_unknown(conn, order_id)
             conn.commit()
@@ -304,7 +306,8 @@ def place_order(request: OrderRequest, conn, broker, now: datetime | None = None
                            answer.filled_price)
         booked = save_legs(conn, answer, order_id, request.strategy_id, request.ticker_id, request.signal_id, now)
         conn.commit()
-    for message in booked:
+    for message, detail in booked:
+        trades_log.warning(detail)
         send("critical", message)
     return OrderResult(status=answer.status, order_id=order_id, client_order_id=client_order_id,
                        alpaca_order_id=answer.alpaca_order_id, legs_missing=request.side == "buy" and not answer.legs)

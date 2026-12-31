@@ -178,7 +178,7 @@ Real example (`test_cash_explained_by_fills_and_a_fee_passes`): start 1000, buy 
 - **The starting point moves:** it's the newest run whose cash check passed (the first run to check cash passes by definition). So rounding differences within the tolerance never add up over weeks of fills (`test_cash_check_starts_from_the_newest_passing_run`), and while a cash failure stays open the start stays at the last good run, so an activity that posts a day late explains the difference as soon as it's loaded.
 - **Activities count by when they were loaded**, not their date: Alpaca's cash moves when an activity posts, and a later pull is when the bot first sees it. The comparison runs in SQL at the column's full precision (Python's datetime drops the last of the 7 digits, which counted an activity saved in the same tick as the starting run twice).
 - **Adjustments count by when you entered them** (`created_at` after the starting run), not their date: one entered before the starting run is already in the cash that run read, or its cash check wouldn't have passed (`test_adjustment_entered_before_the_starting_run_is_not_counted_again`). Use them only for money Alpaca doesn't list as an activity, or it's counted twice.
-- **Unexplained** (`test_unexplained_cash_fails_without_blocking_buys`): Alpaca 1007.00 vs expected 1002.00 → a `cash` failure; the alert lists both numbers, the difference and that day's non-fill activities. Nothing is blocked.
+- **Unexplained** (`test_unexplained_cash_fails_without_blocking_buys`): Alpaca 1007.00 vs expected 1002.00 → a `cash` failure; the log lists both numbers, the difference and that day's non-fill activities; Discord says "The cash doesn't match Alpaca". Nothing is blocked.
 - **Explaining it yourself:** add a `cash_adjustments` row as admin (the bot can only read it); the next run passes and resolves the failure:
 
 ```sql
@@ -300,43 +300,49 @@ Never a crash: `run_audit`, `catch_up_audits` and `audit_reminders` never raise,
 
 Two channels (following `docs/guides/discord.md`): **`*-critical`** when you need to act now (it @mentions you), **`*-audit`** for the details. `run_audit`, `catch_up_audits` and `audit_reminders` take `alert` (critical) and `notify` (`notifications.send`; the audit's messages go out as kind `audit`).
 
-**Every run posts one line in `*-audit`** (`audit/messages.py`, `result_line`): a ✅ / ❌ per check, problems named in brackets, counts only (Power BI has the numbers):
+**Every run posts one message in `*-audit`** (`audit/messages.py`, `result_line`): passed in one line, or failed with its problems in plain words, at most 3 (`MAX_PROBLEMS`), then how many more are in the log:
 
 ```
-Audit of 2026-11-02 ✅ stocks: 2 of 2 fills matched, orders ✅, shares ✅, cash ✅, end-of-day positions closed ✅
-Audit of 2026-11-02 ❌ stocks: 0 of 1 fills matched (price_mismatch on AAPL), orders ✅, shares ✅, cash ✅, end-of-day positions closed ❌ (AAPL). Buys of AAPL blocked; sells still go out.
-Audit of 2026-11-02 ✅ stocks: 2 of 2 fills matched (1 recorded by the audit), orders ✅, shares ✅, cash ✅, end-of-day positions closed ✅
-Audit of 2026-10-30 ✅ stocks: 1 of 1 fills matched, orders ✅ (shares, cash and positions left to the 2026-11-02 run)
-Audit of 2026-11-02 ✅ stocks: no fills, shares ✅, cash not checked, end-of-day positions closed ✅
-Audit of 2026-11-02 not run: Alpaca didn't answer: down. The next catch-up audits the day again.
+Mon Nov 2 passed: all 2 fills match
+Mon Nov 2 failed: 2 problems
+- AAPL: a fill's price doesn't match Alpaca
+- AAPL: still open after the close
+Buys of AAPL are stopped until this is fixed.
+Fri Oct 30 passed: the 1 fill matches. Shares, cash and positions are checked with the Mon Nov 2 audit.
+Mon Nov 2 passed: no fills. Cash wasn't checked.
+The Mon Nov 2 audit couldn't run: Alpaca didn't answer. The bot tries again on its own.
+The Mon Nov 2 audit couldn't run: Alpaca's answer couldn't be read. The bot tries again on its own.
 ```
 
-"x of y fills matched" counts Alpaca's fills that match a trades row. Late fills show in the brackets (`recorded by the fill stream's catch-up`, `recorded by the audit`). A day that isn't the last of its batch says which run the now checks are left to (if the batch stops early, that run's own line or the reminder shows it didn't happen), or that they weren't checked; problems carried from an earlier run show as `still open from earlier runs: ...`. `cash not checked` means Alpaca sent no cash. "stocks" is the only part until options are supported.
+"all x fills match" counts Alpaca's fills. A day that isn't the last of its batch says which audit the now checks are left to (if the batch stops early, that run's own message or the reminder shows it didn't happen), or that they weren't checked. Problems carried from an earlier run are listed with the others. "Cash wasn't checked" means Alpaca sent no cash.
 
-**New problems** (not already open) also get a list in `*-audit` and a pointer in `*-critical`:
+**New problems** (not already open) also get a pointer in `*-critical`:
+
+```
+The Mon Nov 2 audit found 2 problems. Buys of AAPL are stopped until they're fixed. Details are in the audit channel.
+```
+
+**The numbers are in the log** (`problem_list`, written to `audit.log` with each run's new problems):
 
 ```
 Audit of 2026-11-02 problems:
-• price_mismatch on AAPL fill exec-buy: Alpaca 5.01, database 5.00
-• eod_position_open on AAPL: day position 812, 10 shares, opened 09:31 ET, still open after the close
-```
-```
-Audit of 2026-11-02 failed: 2 problem(s), buys of AAPL blocked. Details in the audit channel.
+- price_mismatch on AAPL fill exec-buy: Alpaca 5.01, database 5.00
+- eod_position_open on AAPL: day position 812, 10 shares, opened 09:31 ET, still open after the close
 ```
 
 | When | Channel | Message |
 |---|---|---|
-| every run | audit | the line above |
-| new problems | critical, then audit | the pointer first, then the list (`... no buys blocked.` when nothing is blocked). Each message is built and sent on its own: one that fails is logged and replaced by a plain note (`... the list couldn't be built (KeyError). They're in audit_failures.`), and a problem whose numbers can't be read shows `(its numbers couldn't be read)` |
-| a re-audit finds the **same** open problems (a share, cash or open-position problem from any day) | audit | its line only |
-| a failure resolved | audit | `Audit failure of 2026-11-02 resolved (price_mismatch).` |
-| some problems of a replaced run gone | audit | `Audit problems of 2026-11-02 resolved: price_mismatch on AAPL fill exec-buy.` |
-| reminder | audit | at the first check after the open, then every `AUDIT_REPEAT_MINUTES` = 60 while the market is open, while a failure is open, or a day within the cap has a `not_run` newest run or no run at all since the first saved activity: `1 audit failure(s) still open (days 2026-11-02). Buys of AAPL stay blocked. ...` / `1 day(s) couldn't be audited yet (2026-11-02); ...` |
+| every run | audit | the message above |
+| new problems | critical, then audit | the pointer first (no "Buys of" part when nothing is blocked), then the result. Each message is built and sent on its own: one that can't be built is logged and replaced by a plain one (`Mon Nov 2 failed. Check the log for the details.`). In the log's list, a problem whose numbers can't be read shows `(its numbers couldn't be read)` |
+| a re-audit finds the **same** open problems (a share, cash or open-position problem from any day) | audit | its result only |
+| a failure resolved | audit | `The Mon Nov 2 audit's problems are fixed.` |
+| some problems of a replaced run gone | audit | `Fixed from the Mon Nov 2 audit:` + the problems, as in the result |
+| reminder | audit | at the first check after the open, then every `AUDIT_REPEAT_MINUTES` = 60 while the market is open, while a failure is open, or a day within the cap has a `not_run` newest run or no run at all since the first saved activity: `Audit problems from Mon Nov 2 are still open. Buys of AAPL are stopped until they're fixed.` / `Not audited yet: Mon Nov 2. The bot tries again on its own.` |
 | days older than the cap | audit | once per process |
-| the audit recorded fills the stream missed | critical | `End-of-day audit of 2026-11-02 recorded 1 fill(s) the fill stream missed (AAPL). Check that the fill stream is running.` |
-| a fill the audit couldn't save | critical | `End-of-day audit couldn't record fill exec-a (AAPL): ProgrammingError: ... It stays a missing_in_db failure until fixed.` Once: a re-audit that still can't record it logs it instead (`test_fill_that_stays_unrecorded_alerts_once_across_re_audits`) |
-| Alpaca down, database down, something unexpected | critical | once per outage **and cause** (a new cause during an outage alerts again). Alpaca or the connection: `The end-of-day audit is running again.` after the next run that works. A day that failed on its data or a bug: no repeat while it keeps failing, and `Every day that couldn't be audited before audits again.` once a catch-up has no failed day (`test_day_failing_on_its_data_alerts_once_across_catch_ups`) |
-| the reminder can't read the database | critical | once (`The audit reminder couldn't check open audit failures ...`), and once more when it can again |
+| the audit recorded fills the stream missed | critical | `The audit recorded 1 fill the fill stream missed (AAPL). Check that the fill stream is running.` |
+| a fill the audit couldn't save | critical | `The audit couldn't record a fill of AAPL. Fix it by hand.` (the fill ID and the error are in the log). Once: a re-audit that still can't record it logs it instead (`test_fill_that_stays_unrecorded_alerts_once_across_re_audits`) |
+| Alpaca down, database down, something unexpected | critical | once per outage **and cause** (a new cause during an outage alerts again). Alpaca or the connection: `The end-of-day audit runs again.` after the next run that works. A day that failed on its data or a bug: no repeat while it keeps failing, and `Every day the audit missed is audited now.` once a catch-up has no failed day (`test_day_failing_on_its_data_alerts_once_across_catch_ups`) |
+| the reminder can't read the database | critical | once (`Couldn't check for open audit problems. ...`), and once more when it can again |
 
 Reminders only run in market hours: the audit itself runs at 16:15, and an hourly reminder all night would mean ~16 messages while nothing is blocked. After a restart the reminder goes out on the first check (`AuditWatch` lives in memory; the failures are read back from `audit_log`).
 

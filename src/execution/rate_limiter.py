@@ -114,7 +114,7 @@ class RateLimitedSession(requests.Session):
         self.last_remaining, self.last_remaining_at = remaining, now
         if (remaining < RATE_LIMIT_ALERT_THRESHOLD
                 and (self.last_alert is None or now - self.last_alert > RATE_LIMIT_ALERT_COOLDOWN_SECONDS)):
-            send("critical", f"Alpaca rate limit low: {remaining} calls left.")
+            send("critical", f"Alpaca's call limit is nearly used up: {remaining} calls left.")
             self.last_alert = now
         return response
 

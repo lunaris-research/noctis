@@ -61,7 +61,8 @@ def test_heartbeat_that_cant_be_saved_is_alerted_once_and_its_recovery_once(bot_
         run(at(minute))
 
     assert [message.rstrip(".").split(":")[0] for message in criticals(notes)] == [
-        "The fill stream couldn't save its heartbeat", "The fill stream's heartbeat is saved again"]
+        "The fill stream couldn't save its heartbeat. It retries every minute",
+        "The fill stream's heartbeat is saved again"]
     assert len(retries) == 3
 
 def test_heartbeat_queries_wait_at_most_health_query_seconds(bot_conn):

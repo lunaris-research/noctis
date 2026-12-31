@@ -16,6 +16,7 @@ from storage.health import last_heartbeats
 
 NEW_YORK = ZoneInfo(MARKET_TIME_ZONE)
 SHORT_COMMIT = 12
+NO_STOP_RECORD = "unknown: no stop record (killed, power loss or sleep)"
 COMMIT_FORMAT = re.compile(r"[0-9a-f]{40}")
 
 @dataclass(frozen=True)
@@ -23,6 +24,15 @@ class RestartReason:
     """What kind of restart this is (first_start, deploy, clean_stop, crash or unknown) and a readable line"""
     kind: str
     text: str
+
+    @property
+    def alert(self) -> str:
+        """Return how a restart that needs a look ends its alert, e.g. "after a crash" """
+        if self.kind == "crash":
+            return "after a crash"
+        if self.text.startswith(NO_STOP_RECORD):
+            return "without a clean stop (killed, power loss or sleep)"
+        return "for a reason the bot couldn't read"
 
 def restart_reason(events: dict | None, git_commit: str, last_heartbeat) -> RestartReason:
     """Return why the process is starting: the first rule that fits
@@ -60,7 +70,7 @@ def _reason(events: dict, git_commit: str, last_heartbeat) -> RestartReason:
         return RestartReason("clean_stop", f"clean stop ({events[ending].details or 'no reason given'})")
     if ending is not None:
         return RestartReason("crash", f"crash: {events[ending].details or 'no details'}")
-    return RestartReason("unknown", f"unknown: no stop record (killed, power loss or sleep), "
+    return RestartReason("unknown", f"{NO_STOP_RECORD}, "
                                     f"{_heartbeat_text(last_heartbeat)}")
 
 def _heartbeat_text(last_heartbeat) -> str:

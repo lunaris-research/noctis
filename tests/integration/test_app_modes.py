@@ -5,17 +5,10 @@ Integration tests for the mode-change job
 
 #Local Imports
 from app.jobs import tick
-from app_samples import at, bot_state, criticals, events, routines, services
-from conftest import TEST_BOT_USER
+from app_samples import at, bot_state, criticals, events, routines, services, switch
 from cycle_samples import Notes
 from digest_samples import SpyConnector, recorded
 from storage.events import insert_bot_event
-
-def switch(conn, strategy: str, mode: str):
-    """Change a strategy's mode the way the owner does: as the admin (the bot's role may not), then back to the bot"""
-    conn.execute("REVERT;")
-    conn.execute("UPDATE strategies SET mode = ? WHERE strategy = ?", (mode, strategy))
-    conn.execute(f"EXECUTE AS USER = '{TEST_BOT_USER}';")
 
 def mode_messages(notes: Notes) -> list:
     """Every routine message about a mode change"""
@@ -41,7 +34,7 @@ def test_mode_change_is_saved_and_said_once(bot_conn):
         tick(state, run, at(minute))
 
     assert events(bot_conn, "mode_changed")[-1] == "buyer: shadow -> live"
-    assert mode_messages(notes) == ["Strategy buyer switched from shadow to live."]
+    assert mode_messages(notes) == ["buyer switched from shadow to live"]
 
 def test_restart_doesnt_repeat_a_saved_change(bot_conn):
     """Send nothing after a restart when every mode matches its last saved row"""
@@ -52,7 +45,7 @@ def test_restart_doesnt_repeat_a_saved_change(bot_conn):
 
     tick(bot_state(), services(bot_conn, notes=notes), at("09:02"))
 
-    assert mode_messages(notes) == ["Strategy buyer switched from shadow to live."]
+    assert mode_messages(notes) == ["buyer switched from shadow to live"]
 
 def test_switch_back_is_said_each_time(bot_conn):
     """Save and say each switch: shadow to live and back to shadow"""
@@ -64,8 +57,8 @@ def test_switch_back_is_said_each_time(bot_conn):
         switch(bot_conn, "buyer", mode)
         tick(state, run, at(minute))
 
-    assert mode_messages(notes) == ["Strategy buyer switched from shadow to live.",
-                                    "Strategy buyer switched from live to shadow."]
+    assert mode_messages(notes) == ["buyer switched from shadow to live",
+                                    "buyer switched from live to shadow"]
 
 def test_failed_save_says_nothing_and_the_next_tick_says_it_once(bot_conn):
     """Send no mode message when its row can't be saved, and send it once the save works"""
@@ -78,7 +71,7 @@ def test_failed_save_says_nothing_and_the_next_tick_says_it_once(bot_conn):
     for minute in ("09:02", "09:03"):
         tick(state, services(bot_conn, notes=notes), at(minute))
 
-    assert (first, mode_messages(notes)) == ([], ["Strategy buyer switched from shadow to live."])
+    assert (first, mode_messages(notes)) == ([], ["buyer switched from shadow to live"])
 
 def test_unreadable_saved_mode_is_said_as_unknown_once(bot_conn):
     """Announce a strategy whose last saved row can't be read as switched from unknown, and save a readable row"""
@@ -91,7 +84,7 @@ def test_unreadable_saved_mode_is_said_as_unknown_once(bot_conn):
     for minute in ("09:01", "09:02"):
         tick(bot_state(), services(bot_conn, notes=notes), at(minute))
 
-    assert mode_messages(notes) == ["Strategy buyer switched from unknown to live."]
+    assert mode_messages(notes) == ["buyer switched from unknown to live"]
     assert events(bot_conn, "mode_changed")[-1] == "buyer: unknown -> live"
 
 def test_modes_queries_wait_at_most_health_query_seconds(bot_conn):

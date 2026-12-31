@@ -77,8 +77,7 @@ def test_crash_outside_the_loop_is_alerted_with_its_error(caplog):
 
     report_crash("bot", RuntimeError("bad key"), notify=sent.append, connect=database_down, entered=lambda: True)
 
-    assert sent == ["Noctis bot stopped on an error outside the loop: RuntimeError: bad key. It isn't running; "
-                    "check the log and start it again."]
+    assert sent == ["The bot crashed and isn't running. Check the log and start it again."]
     assert "bad key" in caplog.text
 
 def database_down():

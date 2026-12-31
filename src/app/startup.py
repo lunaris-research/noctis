@@ -36,6 +36,8 @@ STARTUP_STEP_FAILED = "startup_step_failed"
 ROW_VERSIONING_OFF = ("The database reads without row versioning (READ_COMMITTED_SNAPSHOT is off): reads wait on other "
                       "connections' writes, and a lock held longer than DB_LOCK_WAIT_SECONDS fails them. Run migration "
                       "027 with the bot, the fill stream and the watchdog stopped.")
+ROW_VERSIONING_ALERT = ("A database setting is off, so the bot may wait on locks. Run migration 027 with the bot, the "
+                        "fill stream and the watchdog stopped.")
 REPO_DIR = Path(__file__).resolve().parent.parent.parent
 COMMIT_PATTERN = re.compile(r"[0-9a-f]{40}")
 UNKNOWN_COMMIT = "unknown"
@@ -86,6 +88,10 @@ def build_strategies(classes: list) -> tuple:
                             f"({type(error).__name__}: {error}); it's skipped")
     return instances, problems
 
+def _title(process: str) -> str:
+    """Return a process's name as a message starts with it, e.g. "Fill stream" """
+    return process.replace("_", " ").capitalize()
+
 def start_process(process: str, env: Environment, *, token: str | None, git_commit: str, connect=get_connection,
                   notify=send, raw: dict | None = None, extra_problems=(), configure=configure_notifications,
                   start_monitor=start_health_reader, routes: dict = DISCORD_ROUTES, lock_wait=set_lock_wait) -> tuple:
@@ -115,7 +121,7 @@ def start_process(process: str, env: Environment, *, token: str | None, git_comm
     lock_wait(settings.db_lock_wait_seconds)
     problems = list(extra_problems) + problems
     try:
-        routing = configure(env.discord, token, routes, process=process)
+        routing = configure(env.discord, token, routes, process=process, label=env.tag)
     except Exception as error:
         health_log.error("Configuring notifications failed", exc_info=error)
         routing = [f"notifications.configure failed: {type(error).__name__}: {error}"]
@@ -123,21 +129,22 @@ def start_process(process: str, env: Environment, *, token: str | None, git_comm
         health_log.warning(f"Startup setting problem: {problem}")
     listed = problems + [f"Discord routing: {problem}" for problem in routing]
     if listed:
-        notify("critical", "Startup found problems; bad settings use safe values and bad Discord routes are "
-                           "skipped:\n- " + "\n- ".join(listed))
+        notify("critical", "Some settings need fixing. Until then, each is skipped or uses a safe value:\n- "
+               + "\n- ".join(listed))
     reason = _record_start(process, env.label, git_commit, problems, routing, connect, notify)
     _check_row_versioning(connect, notify)
-    notify("routine", f"Noctis {process} started: {env.trading_mode.upper()} · {env.name} · data plan "
-                      f"{settings.market_data_plan} · commit {git_commit[:12]} · restart: {reason.text}.")
+    health_log.info(f"{process} started on {env.label}: {settings.market_data_plan} data, commit {git_commit[:12]}, "
+                    f"restart: {reason.text}")
+    notify("routine", f"{_title(process)} started: {env.trading_mode} account, {settings.market_data_plan} data")
     if reason.kind in NEEDS_A_LOOK:
-        notify("health", f"Noctis {process} restart: {reason.text}.")
+        notify("health", f"{_title(process)} restarted {reason.alert}.")
     try:
         reader = start_monitor(process)
     except Exception as error:
         health_log.error(f"The {process} health reader couldn't start: {type(error).__name__}: {error}",
                          exc_info=error)
-        notify("health", f"The {process} health reader couldn't start ({type(error).__name__}: {error}); heartbeats "
-                         "are saved without readings until it restarts.")
+        notify("health", f"The {process.replace('_', ' ')}'s health readings couldn't start. Its heartbeats are saved "
+                         "without them until a restart.")
         reader = EmptyReader(process)
     return settings, reader
 
@@ -155,8 +162,7 @@ def report_crash(process: str, error: Exception, notify=partial(send, "critical"
         entered (callable): Returns True once enter_environment approved this process's environment
     """
     health_log.critical(f"{process} stopped on an error outside the loop", exc_info=error)
-    notify(f"Noctis {process} stopped on an error outside the loop: {type(error).__name__}: {error}. It isn't "
-           "running; check the log and start it again.")
+    notify(f"The {process.replace('_', ' ')} crashed and isn't running. Check the log and start it again.")
     if not entered():
         health_log.warning(f"The {process} crash not saved in bot_events: the environment wasn't entered yet")
         return
@@ -182,8 +188,7 @@ def _record_start(process, label, git_commit, problems, routing, connect, notify
             conn.close()
     except Exception as error:
         health_log.error(f"Couldn't record the {process} startup in bot_events", exc_info=error)
-        notify("critical", f"Couldn't record the {process} startup in bot_events: {type(error).__name__}: {error}. "
-                           "It keeps going; the next steps try the database again.")
+        notify("critical", f"Couldn't save that the {process.replace('_', ' ')} started. It keeps running.")
     return reason
 
 def _check_row_versioning(connect, notify):
@@ -201,7 +206,8 @@ def _check_row_versioning(connect, notify):
     if on is None:
         health_log.warning(f"Couldn't tell whether the database reads with row versioning: {problem}")
     elif not on:
-        notify("health", ROW_VERSIONING_OFF)
+        health_log.warning(ROW_VERSIONING_OFF)
+        notify("health", ROW_VERSIONING_ALERT)
 
 def _startup_step(services: Services, key: str, broken: str, next_step: str, action):
     """Run one startup step once; a failure is logged, alerted and saved in bot_events, and startup goes on"""
@@ -210,7 +216,7 @@ def _startup_step(services: Services, key: str, broken: str, next_step: str, act
     except Exception as error:
         message = f"{broken}: {type(error).__name__}: {error}. {next_step}"
         health_log.error(f"Startup step {key} failed", exc_info=error)
-        services.notify("critical", message)
+        services.notify("critical", f"{broken}. {next_step}")
         record_event(services, STARTUP_STEP_FAILED, f"{key}: {message}")
         return None
 
@@ -222,11 +228,11 @@ def run_startup(state: BotState, services: Services, now):
         services (Services): Clients and functions
         now (datetime): The time now, timezone-aware
     """
-    _startup_step(services, "settle", "Couldn't settle stuck orders at startup", "The first cycle tries again.",
+    _startup_step(services, "settle", "Couldn't check open orders at startup", "The bot tries again in a minute.",
                   lambda: with_connection(services, lambda conn: services.settle(
                       conn, services.broker, now, watch=state.cycle_state.settle_watch)))
-    _startup_step(services, "catch_up", "Couldn't catch up on missed fills at startup",
-                  "The fill stream catches up every minute.", lambda: catch_up_fills(state, services, now))
+    _startup_step(services, "catch_up", "Couldn't check for missed fills at startup",
+                  "The fill stream checks again every minute.", lambda: catch_up_fills(state, services, now))
 
 def stop_process(services: Services | Reporter, process: str, reason: str | None):
     """Record a clean stop in bot_events and say so in the routine channel
@@ -237,7 +243,7 @@ def stop_process(services: Services | Reporter, process: str, reason: str | None
         reason (str | None): What asked for the stop, e.g. "SIGINT"
     """
     record_event(services, BOT_STOPPED, reason, process=process)
-    services.notify("routine", f"Noctis {process} stopped ({reason}).")
+    services.notify("routine", f"{_title(process)} stopped.")
     health_log.info(f"{process} stopped ({reason})")
 
 def run_bot(services: Services, settings: AppSettings, *, health_reader=None, stop: StopFlag | None = None,

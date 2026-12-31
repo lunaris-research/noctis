@@ -44,8 +44,9 @@ def test_window_with_fills_and_shadow_signals_sends_both_digests_and_saves_them(
 
     tick(state, services(bot_conn, notes=notes), at("10:00"))
 
-    assert digests(notes) == [("trades", "Trades 09:30-10:00 ET\nbuyer: 1 buy, 0 sells, 1 open", "day"),
-                              ("shadowing", "Shadow signals 09:30-10:00 ET\nbuyer: 1 buy, 0 sells", "day")]
+    assert digests(notes) == [("trades", "Trades from 9:30 AM to 10:00 AM ET\n"
+                                         "buyer: 1 buy, 0 sells; 1 position open now", "day"),
+                              ("shadowing", "Shadow signals from 9:30 AM to 10:00 AM ET\nbuyer: 1 buy, 0 sells", "day")]
     assert events(bot_conn, "digest_sent") == ["trades 2026-11-25 09:30-10:00 ET: day",
                                                "shadowing 2026-11-25 09:30-10:00 ET: day"]
 
@@ -92,7 +93,8 @@ def test_restart_catches_up_missed_hours_in_one_message(bot_conn):
 
     tick(bot_state(), services(bot_conn, notes=notes), at("13:05"))
 
-    assert digests(notes) == [("trades", "Trades 10:00-13:00 ET\nbuyer: 2 buys, 0 sells, 2 open", "day")]
+    assert digests(notes) == [("trades", "Trades from 10:00 AM to 1:00 PM ET\n"
+                                         "buyer: 2 buys, 0 sells; 2 positions open now", "day")]
 
 def test_digest_from_an_earlier_day_is_not_caught_up(bot_conn):
     """Start at today's open when the last digest saved is yesterday's"""
@@ -103,7 +105,7 @@ def test_digest_from_an_earlier_day_is_not_caught_up(bot_conn):
 
     tick(bot_state(), services(bot_conn, notes=notes), at("10:00"))
 
-    assert [message.split("\n")[0] for _, message, _ in digests(notes)] == ["Trades 09:30-10:00 ET"]
+    assert [message.split("\n")[0] for _, message, _ in digests(notes)] == ["Trades from 9:30 AM to 10:00 AM ET"]
 
 def test_failed_save_sends_nothing_and_the_next_tick_sends_it(bot_conn):
     """Send no digest whose row can't be saved (alerted as a failed job), and send it once the save works"""
@@ -128,7 +130,8 @@ def test_rejected_signal_alone_sends_a_trades_digest(bot_conn):
 
     tick(state, services(bot_conn, notes=notes), at("10:00"))
 
-    assert digests(notes) == [("trades", "Trades 09:30-10:00 ET\nNot taken: buyer: 1 max_positions", "day")]
+    assert digests(notes) == [("trades", "Trades from 9:30 AM to 10:00 AM ET\nNot bought:\n"
+                                         "- buyer: AAPL (Account holds the maximum positions)", "day")]
 
 class RaisingOn(Notes):
     """A sender that raises for one asset's message, as a broken sender might"""
@@ -161,7 +164,7 @@ def test_bug_in_one_kind_still_sends_the_other_and_is_retried_alone(bot_conn, mo
     add_fill(bot_conn, buyer_id(bot_conn), "buy", TEN - timedelta(minutes=10))
     add_skipped_signal(bot_conn, buyer_id(bot_conn), "shadow", TEN - timedelta(minutes=5))
     with monkeypatch.context() as patch:
-        patch.setattr(monitoring.digests, "fill_counts", lambda *args: 1 / 0)
+        patch.setattr(monitoring.digests, "order_counts", lambda *args: 1 / 0)
         tick(state, services(bot_conn, notes=notes), at("10:00"))
     first = ([kind for kind, _, _ in digests(notes)], [message[:31] for message in warnings(notes)
                                                        if message.startswith("Couldn't send the hourly")])
@@ -232,6 +235,18 @@ def test_digests_queries_wait_at_most_health_query_seconds(bot_conn):
 
     assert [conn.timeout for conn in spy.reading("trades")] == [7]
 
+def test_digest_names_at_most_the_tickers_set(bot_conn):
+    """Follow DIGEST_MAX_TICKERS: with 1, name one skipped ticker and count the other"""
+    notes, state = Notes(), bot_state(DIGEST_MAX_TICKERS=1)
+    run = services(bot_conn, notes=notes)
+    tick(state, run, at("09:00"))
+    for ticker in ("AAPL", "MSFT"):
+        add_skipped_signal(bot_conn, buyer_id(bot_conn), "max_positions", TEN - timedelta(minutes=5), ticker=ticker)
+
+    tick(state, run, at("10:00"))
+
+    assert digests(notes)[0][1].endswith("- buyer: AAPL, +1 more (Account holds the maximum positions)")
+
 class OptionBuyer(Buyer):
     """Test-only strategy: Buyer trading options"""
     NAME = "option_buyer"
@@ -250,4 +265,5 @@ def test_loaded_option_strategys_digest_goes_to_the_options_channel(bot_conn, mo
     tick(state, run, at("10:00"))
 
     trades = [(asset, message.split("\n")[1]) for kind, message, asset in digests(notes) if kind == "trades"]
-    assert trades == [("day", "buyer: 1 buy, 0 sells, 1 open"), ("options", "option_buyer: 1 buy, 0 sells, 1 open")]
+    assert trades == [("day", "buyer: 1 buy, 0 sells; 1 position open now"),
+                      ("options", "option_buyer: 1 buy, 0 sells; 1 position open now")]

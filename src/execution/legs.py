@@ -4,6 +4,7 @@ Save a bracket buy's stop and target legs, linked to the buy and to its position
 """
 
 #Standard Library
+import re
 from datetime import datetime
 from decimal import Decimal
 
@@ -14,6 +15,20 @@ from storage.orders import adopt_leg, insert_order, link_to_buy
 LEG_EXIT_REASONS = {"stop": "stop_loss", "limit": "take_profit"}
 LEG_NAMES = {"stop": "stop", "limit": "target"}
 MANUAL = "manual"
+BOT_ORDER_ID = re.compile(r"(?P<strategy>.+)-(?P<ticker>[^-]+)-(?P<side>buy|sell)-\d{8}T\d{6}Z-[0-9a-f]{4}")
+"""The bot's own order IDs, as make_client_order_id builds them"""
+
+def order_name(client_order_id: str) -> str:
+    """Return an order as messages name it
+
+    Parameters:
+        client_order_id (str): The order's ID
+
+    Returns:
+        e.g. "momentum buy AAPL"; an ID the bot didn't build comes back as it is
+    """
+    match = BOT_ORDER_ID.fullmatch(client_order_id)
+    return client_order_id if match is None else f"{match['strategy']} {match['side']} {match['ticker']}"
 
 def save_legs(conn, answer, order_id: int, strategy_id: int, ticker_id: int, signal_id: int | None,
               now: datetime) -> list:
@@ -34,7 +49,8 @@ def save_legs(conn, answer, order_id: int, strategy_id: int, ticker_id: int, sig
         now (datetime): The UTC time to save the legs with
 
     Returns:
-        A critical message per leg already booked as a manual sell, for the caller to send once it committed
+        A critical (message, detail for the log) per leg already booked as a manual sell, for the caller to send
+        once it committed
     """
     position_id = get_order_position(conn, order_id)
     booked = []
@@ -68,13 +84,14 @@ def _leg_price(leg) -> Decimal | None:
     """Return a leg's stop price, or a target's limit price"""
     return leg.stop_price if leg.stop_price is not None else leg.limit_price
 
-def _booked_message(leg, saved: dict, buy_id: str, position_id: int | None) -> str:
-    """Return the alert for a leg whose fill is already a manual trade"""
+def _booked_message(leg, saved: dict, buy_id: str, position_id: int | None) -> tuple:
+    """Return the (alert, detail for the log) of a leg whose fill is already a manual trade"""
     if saved["position_id"] == position_id:
         where = "which is its own; only its exit reason says manual"
     else:
         where = "it belongs to " + ("its buy's position, not open yet" if position_id is None
                                     else f"position {position_id}")
-    return (f"Order {saved['client_order_id']}, the {LEG_NAMES.get(leg.order_type, leg.order_type)} of buy {buy_id}, "
-            f"was already booked as a manual sell to position {saved['position_id']}; {where}. The trade is left as it "
-            "is; check both by hand.")
+    short = f"A stop or target fill of {order_name(buy_id)} was recorded as a manual sell. Check that trade by hand."
+    return short, (f"Order {saved['client_order_id']}, the {LEG_NAMES.get(leg.order_type, leg.order_type)} of buy "
+                   f"{buy_id}, was already booked as a manual sell to position {saved['position_id']}; {where}. The "
+                   "trade is left as it is; check both by hand.")

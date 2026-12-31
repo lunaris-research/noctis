@@ -328,8 +328,7 @@ def test_skip_alert_names_working_buys():
     """Warn about a skipped strategy's working buys: if one fills, its sells won't run"""
     message = skip_alert([{"name": "rsi_test", "reason": "bad settings", "open_positions": 0, "working_buys": 2}])
 
-    assert ("- rsi_test: bad settings. It has 2 buy order(s) still working: if one fills, its sells won't run until "
-            "this is fixed.") in message
+    assert "- rsi_test: bad settings. It has 2 buys still working that it couldn't sell until this is fixed." in message
 
 def test_skip_alert_lists_every_skip_and_open_positions():
     """Build one message naming every skipped strategy and warning about open positions"""
@@ -339,9 +338,9 @@ def test_skip_alert_lists_every_skip_and_open_positions():
 
     message = skip_alert(skipped)
 
-    assert message.startswith("2 strategy(s) skipped at startup. The others are running.")
+    assert message.startswith("2 strategies skipped at startup. The others run.")
     assert "- rsi_test: TIME_FRAME is '15Min'" in message
-    assert "It holds 2 open position(s): its sells won't run until this is fixed." in message
+    assert "It holds 2 positions it can't sell until this is fixed." in message
     assert "- broken_test: bad settings\n" in message
 
 def test_skip_alert_is_none_when_nothing_skipped():

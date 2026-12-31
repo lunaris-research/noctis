@@ -116,7 +116,7 @@ def test_failing_entry_model_passes_the_buy_and_alerts_once_until_it_works(bot_c
 
     assert len(first.buys()) == 1
     assert model_columns(bot_conn)[0] == ("buy", "AAPL", None, None)
-    assert len(failing) == 1 and "model file missing" in failing[0]
+    assert len(failing) == 1 and "The entry model failed" in failing[0]
     assert len(entry_alerts(notes)) == 2 and "works again" in entry_alerts(notes)[1]
 
 def test_cycle_that_scores_no_buy_never_says_the_entry_model_works_again(bot_conn):

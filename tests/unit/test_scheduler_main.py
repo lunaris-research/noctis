@@ -147,7 +147,7 @@ def test_main_sets_up_discord_for_dev_saving_what_fails(tmp_path):
 
     args, kwargs = started.configured[0]
     assert args[:2] == ("dev", "fake-discord")
-    assert kwargs == {"process": "scheduler"}
+    assert kwargs == {"process": "scheduler", "label": "dev"}
 
 def test_main_exits_2_and_alerts_on_a_bad_jobs_file(tmp_path):
     """Exit 2 with one alert listing the problems, and run nothing, when the jobs file can't be used"""
@@ -185,7 +185,7 @@ def test_main_alerts_and_runs_nothing_when_the_calendar_cant_be_read(tmp_path, e
     code = started.main()
 
     assert (code, started.ran) == (1, [])
-    assert started.alerts[0].startswith("Scheduler can't read Alpaca's market calendar")
+    assert started.alerts[0].startswith("Scheduler can't read the market's calendar")
     assert "nothing runs today" in started.alerts[-1]
     assert started.now - NOW >= timedelta(minutes=CALENDAR_WAIT_MINUTES)
 
@@ -254,7 +254,7 @@ def test_main_alerts_when_the_day_crashes(tmp_path):
     code = started.main()
 
     assert code == 1
-    assert started.alerts[-1].startswith("Scheduler crashed (RuntimeError: boom)")
+    assert started.alerts[-1].startswith("Scheduler crashed.")
 
 def test_main_runs_nothing_while_another_scheduler_runs(tmp_path):
     """Exit 0 without running the day when another scheduler holds the lock, so no job runs twice at once"""
@@ -293,7 +293,7 @@ def test_main_waits_for_the_network_after_a_restart(tmp_path):
     assert (code, len(started.ran), started.calendar_reads) == (0, 1, 4)
     about_calendar = [alert for alert in started.alerts if "calendar" in alert]
     assert len(about_calendar) == 2
-    assert "reads Alpaca's market calendar again" in about_calendar[1]
+    assert "reads the market's calendar again" in about_calendar[1]
 
 def test_main_stays_quiet_about_one_failed_calendar_read(tmp_path):
     """Send no alert about the calendar when it answers at the second try"""
@@ -331,7 +331,7 @@ def test_main_alerts_when_starting_fails_unexpectedly(tmp_path):
     code = started.main()
 
     assert code == 1
-    assert started.alerts[-1].startswith("Scheduler crashed (RuntimeError: surprise)")
+    assert started.alerts[-1].startswith("Scheduler crashed.")
 
 def test_main_alerts_once_on_settings_problems(tmp_path):
     """Alert bad Discord routes and settings problems once, not again at the next start"""

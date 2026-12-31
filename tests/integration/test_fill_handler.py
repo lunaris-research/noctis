@@ -155,9 +155,9 @@ def test_late_buy_fill_reopens_the_position_its_shares_belong_to(bot_conn, strat
     position, = positions(bot_conn)
     assert (position.status, position.closed_at, position.exit_reason, position.realized_pnl, position.entry_quantity) \
            == ("open", None, None, None, 10)
-    (kind, message, _), = result.alerts
+    (kind, message, *_), = result.alerts
     assert kind == "critical" and "open again with 6 shares" in message
-    assert "sells them when it next closes the position" in message
+    assert "They may have no stop. Check Alpaca now." in message
 
 def test_reopened_position_with_a_started_close_says_the_bot_sells_it_next(bot_conn, strategy_id):
     """Start the saved close's clock again when its position reopens, and say the next cycle sells the rest"""
@@ -172,7 +172,7 @@ def test_reopened_position_with_a_started_close_says_the_bot_sells_it_next(bot_c
 
     position, = positions(bot_conn)
     assert (position.status, position.closing_started_at, position.closing_reason) == ("open", NOW, "signal")
-    assert "sells them in its next cycle while the market is open" in result.alerts[0].message
+    assert "sells them while the market is open" in result.alerts[0].message
 
 def test_position_is_locked_before_its_sell_is_saved(bot_conn, strategy_id):
     """Lock the position row before the sell's trade, so a buy fill handled at the same moment is counted too"""
@@ -235,7 +235,7 @@ def test_fractional_fill_records_its_whole_shares_and_alerts(bot_conn):
     result = process_update(CommitCounter(bot_conn), update, NOW)
 
     assert (result.outcome, trades(bot_conn)[0].quantity) == ("handled", 1)
-    assert [a.kind for a in result.alerts if "A buy fill of 1.5 AAPL is recorded as 1 " in a.message] == ["critical"]
+    assert [a.kind for a in result.alerts if "A buy of 1.5 AAPL is recorded as 1:" in a.message] == ["critical"]
 
 @pytest.mark.parametrize("side", ["buy", "sell"])
 def test_part_shares_of_one_order_add_up_to_whole_ones(bot_conn, strategy_id, side):
@@ -251,7 +251,7 @@ def test_part_shares_of_one_order_add_up_to_whole_ones(bot_conn, strategy_id, si
 
     (saved,) = trades(conn)[before:]
     assert ([result.outcome for result in results], saved.quantity, saved.side) == (["untracked", "handled"], 1, side)
-    assert [a for a in results[1].alerts if f"A {side} fill of 0.75 AAPL is recorded as 1 " in a.message]
+    assert [a for a in results[1].alerts if f"A {side} of 0.75 AAPL is recorded as 1:" in a.message]
 
 def test_fill_below_one_share_is_kept_raw_only_and_alerted_once(bot_conn):
     """Keep half a share raw, with its ticker, instead of failing on it every minute"""
@@ -314,7 +314,7 @@ def test_old_unknown_fill_is_recorded_as_a_manual_trade(bot_conn):
     assert (result.outcome, manual_order.strategy, manual_order.status, manual_order.position_id) == \
            ("handled", "manual", "filled", position.position_id)
     assert (position.entry_quantity, position.holding_type, position.time_frame) == (3, "swing", "none")
-    assert result.alerts == [("trades", "Manual trade recorded: buy 3 AAPL @ 5.01 (alpaca-dashboard-1)", "swing")]
+    assert result.alerts == [("trades", "Manual trade recorded: buy 3 AAPL @ 5.01 (alpaca-dashboard-1)", "swing", None)]
 
 def test_manual_sell_closes_the_oldest_bot_position_as_manual(bot_conn, strategy_id):
     """Take a dashboard 'Close position' from the bot's oldest open position, with exit_reason manual"""
@@ -347,9 +347,8 @@ def test_manual_sell_spanning_two_positions_is_not_recorded(bot_conn, strategy_i
 
     assert result.outcome == "unresolved"
     assert [t.side for t in trades(bot_conn)] == ["buy"]
-    assert any(channel == "critical" and text.endswith("spans positions. Not recorded as a trade; fix by hand. Buys "
-                                                       "stay blocked until the share counts match.")
-               for channel, text, _ in result.alerts)
+    assert any(alert.kind == "critical" and "isn't recorded" in alert.message and "spans positions" in alert.detail
+               for alert in result.alerts)
 
 def test_bot_sell_without_an_exit_reason_is_not_recorded(bot_conn, strategy_id):
     """Alert instead of closing a position with no reason (a sell saved before migration 007)"""
@@ -360,7 +359,7 @@ def test_bot_sell_without_an_exit_reason_is_not_recorded(bot_conn, strategy_id):
     result = handle_update(bot_conn, fill("alpaca-sell-1", 10, Decimal("5.05"), "exec-sell-1", side="sell"), NOW)
 
     assert (result.outcome, positions(bot_conn)[0].status) == ("unresolved", "open")
-    assert "no exit_reason" in result.alerts[0][1]
+    assert "doesn't say why it sold" in result.alerts[0][1]
 
 def test_final_status_is_never_moved_back(bot_conn, strategy_id):
     """Keep a filled order filled when an older 'new' event arrives late"""
@@ -385,7 +384,7 @@ def test_leg_expiring_on_an_open_position_alerts(bot_conn, strategy_id):
 
     result = handle_update(bot_conn, status_event("expired", "alpaca-stop-1"), NOW)
 
-    assert result.alerts[0][0] == "critical" and "no stop" in result.alerts[0][1]
+    assert result.alerts[0][0] == "critical" and "its stop expired" in result.alerts[0][1]
 
 def test_target_leg_expiring_on_an_open_position_says_the_target_is_gone(bot_conn, strategy_id):
     """Say the target is gone, not the stop, when the expired leg is the target"""
@@ -393,7 +392,7 @@ def test_target_leg_expiring_on_an_open_position_says_the_target_is_gone(bot_con
 
     result = handle_update(bot_conn, status_event("expired", "alpaca-limit-1", order_type="limit"), NOW)
 
-    assert result.alerts[0][1].endswith("expired while the position is still open: it has no target at Alpaca now.")
+    assert result.alerts[0][1].endswith("is still open but its target expired. Check Alpaca.")
 
 def test_stop_limit_leg_expiring_on_an_open_position_says_the_stop_is_gone(bot_conn, strategy_id):
     """Say the stop is gone for any leg that isn't the limit target, such as a stop-limit"""
@@ -402,7 +401,7 @@ def test_stop_limit_leg_expiring_on_an_open_position_says_the_stop_is_gone(bot_c
 
     result = handle_update(bot_conn, status_event("expired", "alpaca-stop-1", order_type="stop_limit"), NOW)
 
-    assert result.alerts[0][1].endswith("expired while the position is still open: it has no stop at Alpaca now.")
+    assert result.alerts[0][1].endswith("is still open but its stop expired. Check Alpaca.")
 
 def test_late_rejection_saves_a_reason_and_alerts(bot_conn, strategy_id):
     """Mark an accepted order rejected with a reason and alert"""
@@ -528,7 +527,7 @@ def test_failed_handling_rolls_back_alerts_and_keeps_the_raw_event(bot_conn, str
     result = process_update(conn, fill("alpaca-buy-1", 10, Decimal("5.01"), "exec-buy-1"), NOW)
 
     assert (result.outcome, conn.commits, conn.rollbacks) == ("failed", 1, 1)
-    assert "database hiccup" in result.alerts[0][1]
+    assert "database hiccup" in result.alerts[0].detail
     assert bot_conn.execute("SELECT COUNT(*) FROM broker_events WHERE execution_id = 'exec-buy-1'").fetchone()[0] == 1
 
 OPTION = "AAPL261120C00150000"
@@ -551,18 +550,18 @@ def test_option_fill_is_saved_raw_as_untracked_and_alerted_once(bot_conn):
     assert result.outcome == "untracked"
     assert (raw_events(conn), conn.commits) == ([("untracked_fill", None, "alpaca-opt-1")], 1)
     assert (trades(conn), positions(conn)) == ([], [])
-    (kind, message, asset), = result.alerts
+    (kind, message, asset, detail), = result.alerts
     assert (kind, asset) == ("critical", None)
-    assert all(part in message for part in (OPTION, "alpaca-opt-1", "exec-opt"))
+    assert OPTION in message and all(part in detail for part in (OPTION, "alpaca-opt-1", "exec-opt"))
 
-def test_two_fills_of_the_same_option_alert_with_different_text(bot_conn):
-    """Give each option fill its own alert text, so the stream's once-per-text guard can't swallow a later fill"""
+def test_two_fills_of_the_same_option_alert_with_different_details(bot_conn):
+    """Give each option fill its own detail, so the stream's once-per-detail guard can't swallow a later fill"""
     conn = CommitCounter(bot_conn)
 
     first = process_update(conn, option_fill("exec-opt-1"), NOW)
     second = process_update(conn, option_fill("exec-opt-2", "alpaca-opt-2"), NOW)
 
-    assert first.alerts[0][1] != second.alerts[0][1]
+    assert first.alerts[0].detail != second.alerts[0].detail
 
 def test_option_fill_seen_again_is_kept_raw_without_a_second_alert(bot_conn):
     """Save a redelivered option fill raw again but don't alert it twice"""

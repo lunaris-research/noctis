@@ -126,7 +126,7 @@ def test_recorded_mismatch_alerts_after_the_commit(conn, alerts, start):
 
     assert len(alerts.sent) == 1
     message, commits = alerts.sent[0]
-    assert "ABC: Alpaca 70, database 100" in message and commits == 1
+    assert "Alpaca has 70, the bot has 100" in message and commits == 1
 
 def test_recorded_mismatch_is_not_saved_again(conn, alerts, start):
     """Keep one row and one alert while the mismatch stays inside the hour"""
@@ -146,7 +146,7 @@ def test_recorded_mismatch_alert_repeats_every_hour(conn, alerts, start):
 
     assert report.repeated == ("ABC",)
     assert (len(events(conn, MISMATCH)), len(alerts.sent)) == (1, 2)
-    assert alerts.messages[1].startswith("Still a share mismatch on ABC")
+    assert alerts.messages[1].startswith("ABC shares still don't match since")
 
 def test_matching_counts_resolve_a_recorded_mismatch(conn, alerts, start):
     """Save a resolved row with the matching counts and send one alert when the counts agree again"""
@@ -158,7 +158,8 @@ def test_matching_counts_resolve_a_recorded_mismatch(conn, alerts, start):
 
     assert report.resolved == ("ABC",)
     assert json.loads(events(conn, RESOLVED)[0].details) == {"ticker": "ABC", "alpaca": 100, "database": 100}
-    assert "ABC resolved" in alerts.messages[-1]
+    assert alerts.messages[-1].startswith("ABC shares match again: ")
+    assert alerts.messages[-1].endswith(". That no longer stops ABC buys.")
 
 def test_resolved_mismatch_is_left_alone_afterwards(conn, alerts, start):
     """Do nothing more once a mismatch is resolved"""
@@ -199,7 +200,7 @@ def test_short_at_alpaca_is_recorded_and_named(conn, alerts, start):
 
     reconcile(conn, cycle(seconds(start, 300), {"ABC": -3}), watch, alerts)
 
-    assert "Alpaca shows a short" in alerts.messages[0]
+    assert "(a short)" in alerts.messages[0]
 
 def test_one_tickers_mismatch_leaves_others_unblocked(conn, alerts, start):
     """Block only the mismatched ticker; a matching ticker is left out"""
@@ -216,7 +217,7 @@ def test_third_failed_check_alerts_once(alerts):
     results = [reconcile_failed(watch, RuntimeError("snapshot failed"), alerts) for _ in range(4)]
 
     assert results == [False, False, True, False]
-    assert "couldn't run 3 times in a row" in alerts.messages[0]
+    assert "Couldn't compare shares with Alpaca 3 times in a row" in alerts.messages[0]
 
 def test_check_after_failures_says_it_is_running_again(conn, alerts, start):
     """Send one recovery alert on the first check that runs after the failure alert"""
@@ -226,7 +227,7 @@ def test_check_after_failures_says_it_is_running_again(conn, alerts, start):
 
     reconcile(conn, cycle(start, **MATCHED), watch, alerts)
 
-    assert alerts.messages[-1] == "Share reconciliation is running again."
+    assert alerts.messages[-1] == "Comparing shares with Alpaca works again."
 
 def test_database_error_counts_as_a_failed_check(alerts, start):
     """Report "failed", keep the block, and count the check when the database doesn't answer"""

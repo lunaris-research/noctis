@@ -8,9 +8,7 @@ from engine.candidates import Candidate
 from engine.errors import StrategyFailures
 from engine.keys import FeatureKey
 from logger import signals_log
-
-FEATURES_LISTED = 10
-"""How many features one alert names"""
+from notifications import counted, named
 
 class FeatureWatch(StrategyFailures):
     """The features failing now, per strategy and ticker"""
@@ -42,11 +40,11 @@ class FeatureWatch(StrategyFailures):
             signals_log.error(f"Feature {_label(key)} failed", exc_info=errors[key])
         messages = []
         if new:
-            count = "1 feature problem" if len(new) == 1 else f"{len(new)} feature problems"
-            listed = _listed([f"{_label(key)}: {_text(errors[key])}" for key in new])
-            messages.append(f"{count}: {listed}. Each is left out of its signal's features.")
+            messages.append(f"{counted(len(new), 'feature')} failed: {named([_label(key) for key in new])}. Signals "
+                            f"are saved without {'it' if len(new) == 1 else 'them'}.")
         if recovered:
-            messages.append(f"Features work again: {_listed([_label(key) for key in recovered])}.")
+            signals_log.info(f"Features work again: {', '.join(_label(key) for key in recovered)}")
+            messages.append(f"Features work again: {named([_label(key) for key in recovered])}.")
         return messages
 
     def _keep_features(self, candidate: Candidate):
@@ -57,16 +55,3 @@ class FeatureWatch(StrategyFailures):
 def _label(key: FeatureKey) -> str:
     """Return "gap on AAPL (momentum)" for a feature's key"""
     return f"{key.name} on {key.ticker} ({key.strategy})"
-
-def _text(error: Exception) -> str:
-    """Return "ErrorType: text" cut to 150 characters, or just the type when the error's own text can't be read"""
-    kind = type(error).__name__
-    try:
-        return f"{kind}: {str(error)[:150]}"
-    except Exception:
-        return kind
-
-def _listed(items: list) -> str:
-    """Return the first FEATURES_LISTED items and how many more there are"""
-    more = len(items) - FEATURES_LISTED
-    return "; ".join(items[:FEATURES_LISTED] + ([f"and {more} more in signals.log"] if more > 0 else []))

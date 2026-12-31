@@ -67,7 +67,7 @@ def test_message_goes_to_its_kinds_channel_with_the_bot_token():
 
     assert sent is True
     assert discord.calls == [{"url": f"https://discord.com/api/v10/channels/{ROUTINE}/messages",
-                              "content": "Market is open", "headers": {"Authorization": "Bot bot-token"}}]
+                              "content": "[routine] [paper] Market is open", "headers": {"Authorization": "Bot bot-token"}}]
 
 def test_asset_message_goes_to_that_assets_channel():
     """Post a day trade to the day trades channel"""
@@ -85,8 +85,8 @@ def test_critical_mentions_the_owner_once():
     sender.send("critical", "Kill switch on")
     sender.send("critical", f"Bot crashed {DISCORD_MENTION}")
 
-    assert [call["content"] for call in discord.calls] == [f"Kill switch on {DISCORD_MENTION}",
-                                                           f"Bot crashed {DISCORD_MENTION}"]
+    assert [call["content"] for call in discord.calls] == [f"[critical] [paper] Kill switch on {DISCORD_MENTION}",
+                                                           f"[critical] [paper] Bot crashed {DISCORD_MENTION}"]
 
 def test_other_kinds_get_no_mention():
     """Leave the mention off anything that isn't critical"""
@@ -104,17 +104,39 @@ def test_secret_in_a_message_is_redacted(use_secrets):
 
     notifier(discord).send("routine", "login failed with hunter2-secret")
 
-    assert discord.calls[0]["content"] == "login failed with ********"
+    assert discord.calls[0]["content"] == "[routine] [paper] login failed with ********"
 
 def test_long_message_is_posted_in_parts():
-    """Post a message over Discord's limit as several parts, in order"""
+    """Post a message over Discord's limit as several parts, in order, each with its tags"""
     discord = FakeDiscord()
     text = "\n".join(["x" * 1500, "y" * 1500])
 
     sent = notifier(discord).send("routine", text)
 
     assert sent is True
-    assert [call["content"] for call in discord.calls] == ["x" * 1500, "y" * 1500]
+    assert [call["content"] for call in discord.calls] == ["[routine] [paper] " + "x" * 1500,
+                                                             "[routine] [paper] " + "y" * 1500]
+
+def test_every_part_of_a_long_line_is_tagged_and_fits():
+    """Cut a line over the limit into tagged parts that leave room for the resend markers and lose no text"""
+    discord = FakeDiscord()
+    text = "".join(str(number % 10) for number in range(PART_LIMIT * 2))
+
+    notifier(discord).send("routine", text)
+
+    contents = [call["content"] for call in discord.calls]
+    assert all(content.startswith("[routine] [paper] ") and len(content) <= PART_LIMIT for content in contents)
+    assert "".join(content.removeprefix("[routine] [paper] ") for content in contents) == text
+
+def test_kind_longer_than_a_part_still_goes_out():
+    """Post to health, within Discord's limit, a message whose kind and text were swapped by the caller"""
+    discord = FakeDiscord()
+
+    sent = notifier(discord).send("w" * (PART_LIMIT + 100), "routine")
+
+    assert sent is True
+    assert all(len(call["content"]) <= DISCORD_MAX_MESSAGE_CHARS for call in discord.calls)
+    assert discord.calls[-1]["content"].endswith("routine")
 
 def test_failed_part_stops_the_rest():
     """Stop posting a message's remaining parts once one part fails"""
@@ -134,8 +156,8 @@ def test_without_token_critical_is_saved_for_resending(tmp_path):
     sent = notifier(discord, token=None, failed_log=failed).send("critical", "Kill switch on")
 
     assert (sent, discord.calls) == (False, [])
-    assert [(entry.kind, entry.message) for entry in failed.pending()] == [("critical",
-                                                                             f"Kill switch on {DISCORD_MENTION}")]
+    assert [(entry.kind, entry.message) for entry in failed.pending()] == [
+        ("critical", f"[critical] [paper] Kill switch on {DISCORD_MENTION}")]
 
 def test_without_token_other_kinds_are_not_saved(tmp_path):
     """Save only critical alerts while the bot token is missing; the rest are only logged"""
@@ -201,7 +223,7 @@ def test_unknown_kind_goes_to_health_with_a_prefix():
     notifier(discord).send("critcal", "Kill switch on")
 
     assert discord.channels() == [HEALTH]
-    assert discord.calls[0]["content"] == "[no route: critcal/None] Kill switch on"
+    assert discord.calls[0]["content"] == "[no route: critcal/None] [critcal] [paper] Kill switch on"
 
 def test_unknown_route_is_logged_once(caplog):
     """Warn once per missing route, not on every message"""
@@ -244,6 +266,14 @@ def test_empty_message_is_not_posted():
 
     assert (sent, discord.calls) == (False, [])
 
+def test_empty_critical_is_posted_with_its_tags():
+    """Post an empty critical with its tags and the mention, so it still says where it came from"""
+    discord = FakeDiscord()
+
+    notifier(discord).send("critical", "")
+
+    assert [call["content"] for call in discord.calls] == [f"[critical] [paper] {DISCORD_MENTION}"]
+
 @pytest.mark.parametrize("helper", ["send_critical", "send_routine", "send_trades"])
 def test_old_send_helpers_are_gone(helper):
     """Offer only send(kind, message, asset): the old server's helpers are retired"""
@@ -260,6 +290,17 @@ def test_configure_routes_later_sends(monkeypatch, tmp_path):
 
     assert problems == []
     assert discord.channels() == [HEALTH]
+
+def test_configured_label_tags_later_sends(monkeypatch, tmp_path):
+    """Tag messages with the label given, so test's messages differ from dev's in the channels they share"""
+    monkeypatch.setattr(notifications, "_notifier", notifications._notifier)
+    discord = FakeDiscord()
+    notifications.configure("paper", "bot-token", ROUTES, process="bot", label="test", log_dir=tmp_path,
+                            http_post=discord, sleep=lambda s: None)
+
+    notifications.send("health", "Cycle overran")
+
+    assert discord.calls[0]["content"] == "[health] [test] Cycle overran"
 
 def test_configure_returns_bad_entries_without_alerting_them(monkeypatch, tmp_path):
     """Return each skipped entry for the caller to alert and record, and route the rest"""
@@ -331,7 +372,8 @@ def test_critical_refused_by_its_channel_goes_to_health_marked():
 
     assert sent is True
     assert [channel for channel, _ in calls] == [CRITICAL, HEALTH]
-    assert calls[1][1] == f"[critical channel refused: status 403] Kill switch on {DISCORD_MENTION}"
+    assert calls[1][1] == (f"[critical channel refused: status 403] [critical] [paper] Kill switch on "
+                           f"{DISCORD_MENTION}")
 
 def test_critical_channel_refusal_is_warned_once_and_its_recovery_once(caplog):
     """Warn once when the critical channel starts refusing and once when it takes critical alerts again"""
@@ -412,7 +454,7 @@ def test_long_critical_with_only_its_second_part_refused_posts_each_part_once():
 
     assert sent is True
     assert [channel for channel, _ in calls] == [CRITICAL, CRITICAL, HEALTH]
-    assert calls[0][1].startswith("first") and "second" in calls[2][1]
+    assert calls[0][1].startswith("[critical] [paper] first") and "second" in calls[2][1]
 
 def test_refused_critical_waits_when_health_is_down_too(tmp_path):
     """Save a critical its channel refuses when posting it to health hits an outage (503)"""

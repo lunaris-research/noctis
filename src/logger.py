@@ -229,45 +229,48 @@ class ChangeLog:
     def __contains__(self, key) -> bool:
         return key in self.failing
 
-    def failed(self, key, message: str, notify=None) -> bool:
-        """Log message as a warning if key wasn't failing yet, and hand it to notify then
+    def failed(self, key, message: str, notify=None, detail: str | None = None) -> bool:
+        """Log a warning if key wasn't failing yet, and hand message to notify then
 
         Parameters:
             key (Hashable): What failed
             message (str): The message
             notify (callable | None): Sends the message on; it must never raise, since key is already marked failing
+            detail (str | None): What the log says instead, in full; None logs the message
 
         Returns:
             True when this call logged
         """
         if key in self.failing:
             return False
-        self.log.warning(message)
+        self.log.warning(detail or message)
         self.failing.add(key)
         if notify is not None:
             notify(message)
         return True
 
-    def recovered(self, key, message: str, notify=None) -> bool:
-        """Log message as info if key was failing, and hand it to notify then
+    def recovered(self, key, message: str, notify=None, detail: str | None = None) -> bool:
+        """Log an info line if key was failing, and hand message to notify then
 
         Parameters:
             key (Hashable): What recovered
             message (str): The message
             notify (callable | None): Sends the message on; it must never raise
+            detail (str | None): What the log says instead, in full; None logs the message
 
         Returns:
             True when this call logged
         """
         if key not in self.failing:
             return False
-        self.log.info(message)
+        self.log.info(detail or message)
         self.failing.discard(key)
         if notify is not None:
             notify(message)
         return True
 
-    def update(self, key, ok: bool, broken: str, back: str, notify=None) -> bool:
+    def update(self, key, ok: bool, broken: str, back: str, notify=None, detail: str | None = None,
+               back_detail: str | None = None) -> bool:
         """Record one check of key: failed with the broken message when not ok, recovered with the back one when ok
 
         Parameters:
@@ -276,11 +279,13 @@ class ChangeLog:
             broken (str): The message when it starts failing
             back (str): The message when it works again
             notify (callable | None): Sends the message on; it must never raise
+            detail (str | None): What the log says instead of the broken message, in full
+            back_detail (str | None): What the log says instead of the back message, in full
 
         Returns:
             True when this call logged
         """
-        return self.recovered(key, back, notify) if ok else self.failed(key, broken, notify)
+        return self.recovered(key, back, notify, back_detail) if ok else self.failed(key, broken, notify, detail)
 
     def clear(self):
         """Forget every failure, so each is logged again the next time"""

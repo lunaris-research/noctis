@@ -21,7 +21,8 @@ GOOD = {"BUY_ORDER": "strategy_priority", "STRATEGY_PRIORITY": ["momentum", "ict
         "OVERRUN_ALERT_COUNT": 2, "CALENDAR_MARGIN_DAYS": 5, "ENTRY_MODEL": "pass_all", "HEALTH_ROLLUP_TIME": "02:30",
         "HEALTH_RAW_DAYS": 7, "DB_FULL_ALERT_PCT": 90, "DB_FULL_CLEAR_PCT": 85, "HEALTH_QUERY_SECONDS": 20,
         "DB_LOCK_WAIT_SECONDS": 20,
-        "ORDERS_PROBE_SECONDS": 3, "DIGEST_MINUTES": 30, "SUMMARY_LATEST_TIME": "18:30",
+        "ORDERS_PROBE_SECONDS": 3, "DIGEST_MINUTES": 30, "DIGEST_MAX_TICKERS": 5,
+        "SUMMARY_LATEST_TIME": "18:30",
         "SCREEN_RUN_MINUTES": [0, 20], "SCREEN_RETRY_MINUTES": 10, "SCREENER_MAX_SECONDS": 20,
         "SCREENER_FLOAT_WORKERS": 3, "SCREENER_VERSION": "1.2.0", "LABEL_TIME_FRAME": "5Min", "LABEL_COST_PER_SHARE": 0.02, "LABEL_RETRY_DAYS": 5,
         "TRADING_ACCOUNT_MAX_CALLS": {"paper": 200, "live": 1000}, "TRADING_CALL_SHARES": {"bot": 0.6, "fill_stream": 0.3},
@@ -148,11 +149,21 @@ def test_orders_probe_seconds_outside_one_to_fifteen_falls_back():
     assert all(len(problems) == 1 and problems[0].startswith("ORDERS_PROBE_SECONDS ") for _, problems in results)
 
 def test_digest_settings_are_kept_when_good():
-    """Keep DIGEST_MINUTES and SUMMARY_LATEST_TIME as set"""
+    """Keep DIGEST_MINUTES, DIGEST_MAX_TICKERS and SUMMARY_LATEST_TIME as set"""
 
     settings, problems = check_app_settings(GOOD, environment="prod")
 
-    assert (settings.digest_minutes, settings.summary_latest_time, problems) == (30, time(18, 30), [])
+    assert (settings.digest_minutes, settings.digest_max_tickers, settings.summary_latest_time, problems) == (
+        30, 5, time(18, 30), [])
+
+def test_digest_max_tickers_that_isnt_a_count_falls_back():
+    """Use the default for a DIGEST_MAX_TICKERS under 1, a bool, text or a fraction, and say why"""
+
+    results = [check_app_settings(with_value("DIGEST_MAX_TICKERS", value),
+                                  environment="prod") for value in (0, -1, True, "3", 2.5)]
+
+    assert [settings.digest_max_tickers for settings, _ in results] == [FALLBACKS["DIGEST_MAX_TICKERS"]] * 5
+    assert all(len(problems) == 1 and problems[0].startswith("DIGEST_MAX_TICKERS ") for _, problems in results)
 
 def test_digest_minutes_that_split_a_day_evenly_are_kept():
     """Keep a DIGEST_MINUTES of 5 (the least), 15, 120 and 1440, each splitting a day into whole windows"""

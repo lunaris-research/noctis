@@ -11,25 +11,27 @@ from typing import NamedTuple
 #Local Imports
 from storage.connections import to_db_time
 
-class FillCount(NamedTuple):
-    """How many fills one strategy had on one side, for one holding type"""
+class OrderCount(NamedTuple):
+    """How many of one strategy's orders filled (fully or partly) on one side, for one holding type"""
     strategy: str
     holding_type: str
     side: str
-    fills: int
+    orders: int
 
 class SignalCount(NamedTuple):
-    """How many signals one strategy didn't take on one side, by their first skip reason"""
+    """How many of a ticker's signals one strategy didn't take on one side, by their first skip reason"""
     strategy: str
     holding_type: str
     side: str
     skip_reason: str
+    description: str
+    ticker: str
     signals: int
 
-def fill_counts(conn, start: datetime, end: datetime) -> list:
-    """Return the fills from start up to (not at) end, counted per strategy, holding type and side
+def order_counts(conn, start: datetime, end: datetime) -> list:
+    """Return the orders with a fill from start up to (not at) end, counted per strategy, holding type and side
 
-    A corrected fill counts once.
+    An order counts once however many fills it has; one that fills across a window's edge counts in both windows.
 
     Parameters:
         conn (Connection): An open database connection
@@ -37,10 +39,10 @@ def fill_counts(conn, start: datetime, end: datetime) -> list:
         end (datetime): The window's end, timezone-aware
 
     Returns:
-        A list of FillCount
+        A list of OrderCount
     """
     rows = conn.cursor().execute(
-        "SELECT s.strategy, p.holding_type, t.side, COUNT(*) AS fills "
+        "SELECT s.strategy, p.holding_type, t.side, COUNT(DISTINCT t.order_id) AS orders "
         "FROM v_trades_current t "
         "JOIN positions p ON p.position_id = t.position_id "
         "JOIN strategies s ON s.strategy_id = p.strategy_id "
@@ -48,10 +50,10 @@ def fill_counts(conn, start: datetime, end: datetime) -> list:
         "GROUP BY s.strategy, p.holding_type, t.side",
         (to_db_time(start), to_db_time(end)),
     ).fetchall()
-    return [FillCount(row.strategy, row.holding_type, row.side, row.fills) for row in rows]
+    return [OrderCount(row.strategy, row.holding_type, row.side, row.orders) for row in rows]
 
 def signal_counts(conn, start: datetime, end: datetime) -> list:
-    """Return the untaken signals from start up to (not at) end, per strategy, holding type, side and skip reason
+    """Return the untaken signals from start up to (not at) end, per strategy, holding type, side, ticker and skip reason
 
     The skip reason is the first one; a shadow strategy's is "shadow".
 
@@ -64,15 +66,17 @@ def signal_counts(conn, start: datetime, end: datetime) -> list:
         A list of SignalCount
     """
     rows = conn.cursor().execute(
-        "SELECT s.strategy, g.holding_type, g.side, r.code, COUNT(*) AS signals "
+        "SELECT s.strategy, g.holding_type, g.side, r.code, r.[description], k.ticker, COUNT(*) AS signals "
         "FROM signals g "
         "JOIN strategies s ON s.strategy_id = g.strategy_id "
         "JOIN skip_reasons r ON r.skip_reason_id = g.primary_skip_reason_id "
+        "JOIN tickers k ON k.ticker_id = g.ticker_id "
         "WHERE g.taken = 0 AND g.generated_at >= ? AND g.generated_at < ? "
-        "GROUP BY s.strategy, g.holding_type, g.side, r.code",
+        "GROUP BY s.strategy, g.holding_type, g.side, r.code, r.[description], k.ticker",
         (to_db_time(start), to_db_time(end)),
     ).fetchall()
-    return [SignalCount(row.strategy, row.holding_type, row.side, row.code, row.signals) for row in rows]
+    return [SignalCount(row.strategy, row.holding_type, row.side, row.code, row.description, row.ticker, row.signals)
+            for row in rows]
 
 def open_position_counts(conn) -> dict:
     """Return how many positions are open now per strategy and holding type
@@ -99,7 +103,7 @@ class DayResult(NamedTuple):
 class ShadowResult(NamedTuple):
     """One strategy's shadow buys in a window and their simulated outcomes
 
-    A label of 0 is a loss, as in v_signal_labels. A label from LABEL_VERSION 1.0.0 has no exit.
+    A label of 0 is a loss, as in v_signal_labels.
     """
     strategy: str
     holding_type: str
@@ -108,9 +112,14 @@ class ShadowResult(NamedTuple):
     losses: int
     waiting: int
     off_list: int
-    take_profit: int
-    stop_loss: int
-    end_of_day: int
+
+class DayEvent(NamedTuple):
+    """One bot_events row; occurred_at is naive UTC, process and strategy are None when the row has none"""
+    event_type: str
+    details: str | None
+    process: str | None
+    strategy: str | None
+    occurred_at: datetime
 
 def day_results(conn, day: date) -> list:
     """Return each strategy's positions closed on one New York date: how many, how many won and the P/L
@@ -140,36 +149,19 @@ def day_events(conn, start: datetime, end: datetime, event_types: tuple) -> list
         event_types (tuple): The event types to return
 
     Returns:
-        A list of (event_type, details)
+        A list of DayEvent
     """
     rows = conn.cursor().execute(
-        "SELECT event_type, details FROM bot_events "
-        f"WHERE occurred_at >= ? AND occurred_at < ? AND event_type IN ({', '.join('?' * len(event_types))}) "
-        "ORDER BY bot_event_id",
+        "SELECT e.event_type, e.details, e.process, s.strategy, e.occurred_at FROM bot_events e "
+        "LEFT JOIN strategies s ON s.strategy_id = e.strategy_id "
+        f"WHERE e.occurred_at >= ? AND e.occurred_at < ? AND e.event_type IN ({', '.join('?' * len(event_types))}) "
+        "ORDER BY e.bot_event_id",
         (to_db_time(start), to_db_time(end), *event_types),
     ).fetchall()
-    return [(row.event_type, row.details) for row in rows]
+    return [DayEvent(row.event_type, row.details, row.process, row.strategy, row.occurred_at) for row in rows]
 
-def rate_limit_low(conn, start: datetime, end: datetime) -> tuple:
-    """Return the bot's lowest Alpaca calls left and its most calls in a minute from start up to (not at) end
-
-    Parameters:
-        conn (Connection): An open database connection
-        start (datetime): The window's start, timezone-aware
-        end (datetime): The window's end, timezone-aware
-
-    Returns:
-        (least rate_limit_remaining, most api_calls); each None when no heartbeat read it
-    """
-    row = conn.cursor().execute(
-        "SELECT MIN(rate_limit_remaining) AS least_left, MAX(api_calls) AS most_calls FROM health_status "
-        "WHERE process = 'bot' AND recorded_at >= ? AND recorded_at < ?",
-        (to_db_time(start), to_db_time(end)),
-    ).fetchone()
-    return row.least_left, row.most_calls
-
-def data_health_counts(conn, start: datetime, end: datetime) -> dict:
-    """Return the data checks saved from start up to (not at) end, counted by status
+def data_warning_counts(conn, start: datetime, end: datetime) -> dict:
+    """Return the data checks from start up to (not at) end that weren't ok, counted by ticker
 
     Parameters:
         conn (Connection): An open database connection
@@ -177,14 +169,14 @@ def data_health_counts(conn, start: datetime, end: datetime) -> dict:
         end (datetime): The window's end, timezone-aware
 
     Returns:
-        {status: checks}
+        {ticker: checks}
     """
     rows = conn.cursor().execute(
-        "SELECT [status], COUNT(*) AS checks FROM data_health WHERE checked_at >= ? AND checked_at < ? "
-        "GROUP BY [status]",
+        "SELECT k.ticker, COUNT(*) AS checks FROM data_health d JOIN tickers k ON k.ticker_id = d.ticker_id "
+        "WHERE d.[status] <> 'ok' AND d.checked_at >= ? AND d.checked_at < ? GROUP BY k.ticker",
         (to_db_time(start), to_db_time(end)),
     ).fetchall()
-    return {row.status: row.checks for row in rows}
+    return {row.ticker: row.checks for row in rows}
 
 def shadow_results(conn, start: datetime, end: datetime) -> list:
     """Return the shadow buys from start up to (not at) end and their outcomes, per strategy and holding type
@@ -202,10 +194,7 @@ def shadow_results(conn, start: datetime, end: datetime) -> list:
         "  SUM(CASE WHEN g.label_pnl > 0 THEN 1 ELSE 0 END) AS wins, "
         "  SUM(CASE WHEN g.label_pnl <= 0 THEN 1 ELSE 0 END) AS losses, "
         "  SUM(CASE WHEN g.label_pnl IS NULL AND g.label_status IS NULL THEN 1 ELSE 0 END) AS waiting, "
-        "  SUM(CASE WHEN g.label_status IS NOT NULL THEN 1 ELSE 0 END) AS off_list, "
-        "  SUM(CASE WHEN g.label_exit = 'take_profit' THEN 1 ELSE 0 END) AS take_profit, "
-        "  SUM(CASE WHEN g.label_exit = 'stop_loss' THEN 1 ELSE 0 END) AS stop_loss, "
-        "  SUM(CASE WHEN g.label_exit = 'end_of_day' THEN 1 ELSE 0 END) AS end_of_day "
+        "  SUM(CASE WHEN g.label_status IS NOT NULL THEN 1 ELSE 0 END) AS off_list "
         "FROM signals g "
         "JOIN strategies s ON s.strategy_id = g.strategy_id "
         "JOIN skip_reasons r ON r.skip_reason_id = g.primary_skip_reason_id "
@@ -213,5 +202,5 @@ def shadow_results(conn, start: datetime, end: datetime) -> list:
         "GROUP BY s.strategy, g.holding_type",
         (to_db_time(start), to_db_time(end)),
     ).fetchall()
-    return [ShadowResult(row.strategy, row.holding_type, row.buys, row.wins, row.losses, row.waiting, row.off_list,
-                         row.take_profit, row.stop_loss, row.end_of_day) for row in rows]
+    return [ShadowResult(row.strategy, row.holding_type, row.buys, row.wins, row.losses, row.waiting, row.off_list)
+            for row in rows]

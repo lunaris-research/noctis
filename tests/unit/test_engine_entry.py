@@ -58,7 +58,7 @@ def test_watch_alerts_once_while_failing_and_once_when_it_scores_again():
     again = watch.update(scored(Broken(), 2), "broken")
     back = watch.update(scored(PassAll()), "pass_all")
 
-    assert len(first) == 1 and "broken" in first[0] and "models/broken.pkl" in first[0]
+    assert len(first) == 1 and "broken" in first[0]
     assert (again, len(back)) == ([], 1)
     assert "works again" in back[0]
 

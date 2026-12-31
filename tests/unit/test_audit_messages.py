@@ -23,8 +23,9 @@ def test_numbers_drop_trailing_zeros_and_keep_cents():
 
     text = problem_list(DAY, failures)
 
-    assert text == ("Audit of 2026-11-02 problems:\n• share_mismatch on AAPL: Alpaca 10.5 shares, database 0\n"
-                    "• price_mismatch on AAPL fill f1: Alpaca 5.00, database 5.123")
+    assert text == ("Audit of 2026-11-02 problems:\n"
+                    "- share_mismatch on AAPL: Alpaca 10.5 shares, database 0\n"
+                    "- price_mismatch on AAPL fill f1: Alpaca 5.00, database 5.123")
 
 def test_keys_name_an_activity_id_and_leave_out_a_missing_ticker():
     """Call an unreadable activity's ID an id, and name cash with no ticker"""
@@ -42,7 +43,7 @@ def test_bad_open_time_is_flagged_not_raised():
     failure = Failure("eod_position_open", "AAPL", None,
                       {"holding_type": "day", "position_id": 1, "quantity": "10", "opened_at": "yesterday"})
 
-    assert problem_list(DAY, [failure]).endswith("• eod_position_open on AAPL (its numbers couldn't be read)")
+    assert problem_list(DAY, [failure]).endswith("- eod_position_open on AAPL (its numbers couldn't be read)")
 
 def test_kind_with_no_message_format_is_a_bug_not_bad_data():
     """Raise for a failure kind the messages don't know, instead of blaming its details"""
@@ -57,6 +58,8 @@ def test_one_fill_with_two_problems_counts_once_and_every_blocked_ticker_is_name
 
     line = result_line(DAY, failures, COUNTS, shares_checked=True, cash_checked=True)
 
-    assert line == ("Audit of 2026-11-02 ❌ stocks: 1 of 2 fills matched (price_mismatch on AAPL, quantity_mismatch on "
-                    "AAPL), orders ✅, shares ✅, cash ✅, end-of-day positions closed ❌ (MSFT). Buys of AAPL, MSFT "
-                    "blocked; sells still go out.")
+    assert line == ("Mon Nov 2 failed: 3 problems\n"
+                    "- AAPL: a fill's price doesn't match Alpaca\n"
+                    "- AAPL: a fill's share count doesn't match Alpaca\n"
+                    "- MSFT: still open after the close\n"
+                    "Buys of AAPL and MSFT are stopped until this is fixed.")

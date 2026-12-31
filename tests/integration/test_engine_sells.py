@@ -88,8 +88,8 @@ def test_sell_without_a_snapshot_after_the_close_is_saved_skipped_and_not_sent(b
 
     assert saved_signals(bot_conn) == [("seller", "sell", "AAPL", False, 0, "market_closed", 0, 0)]
     assert broker.sells() == []
-    assert ("critical", "Sell of AAPL for seller skipped: the market is closed. If it's a day position it stays "
-                        "open overnight with only its bracket stop; check the account.") in notes.sent
+    assert ("critical", "seller couldn't sell AAPL: the market is closed. A day position stays open overnight with "
+                        "only its stop. Check Alpaca.") in notes.sent
 
 def test_signal_sell_of_two_positions_never_sells_more_than_alpaca_holds(bot_conn):
     """Sell 10 then only the 5 left when two 10-share positions meet 15 shares at Alpaca: never a short"""
@@ -134,7 +134,7 @@ def test_sell_goes_out_when_the_order_facts_cannot_be_read(bot_conn):
 
     assert broker.sells() == [("AAPL", 10)]
     assert saved_signals(bot_conn) == [("seller", "sell", "AAPL", True, 10, None, 0, 0)]
-    assert [message[:38] for _, message in notes.sent] == ["Order facts unavailable: Couldn't read"]
+    assert [message[:38] for _, message in notes.sent] == ["The checks before a buy can't run, so "]
 
 def test_sell_goes_out_when_its_signal_cannot_be_saved(bot_conn):
     """Still close the position (with no signal_id) when the sell's own signal save fails; record the failed write"""
@@ -273,7 +273,7 @@ def test_sell_goes_out_when_building_the_order_facts_hits_a_bug(bot_conn, monkey
                      notes=notes), seen_before())
 
     assert broker.sells() == [("AAPL", 10)]
-    assert [message[:44] for _, message in notes.sent] == ["Order facts unavailable: building them faile"]
+    assert [message[:44] for _, message in notes.sent] == ["The checks before a buy can't run, so buys a"]
 
 def test_sell_whose_answer_cannot_be_saved_spends_the_tickers_count(bot_conn):
     """Send no second sell of a ticker this cycle once a sent sell's answer couldn't be saved: it could go short"""
@@ -453,8 +453,7 @@ def test_sell_whose_review_hits_a_bug_still_goes_out(bot_conn, monkeypatch):
 
     assert (broker.sells(), saved_signals(bot_conn)) == ([("AAPL", 10)], [("seller", "sell", "AAPL", True, 10, None,
                                                                           0, 0)])
-    assert notes.sent == [("critical", "Couldn't review seller sell AAPL: RuntimeError: boom. The other signals still "
-                                       "go through; this sell goes out without the review.")]
+    assert notes.sent == [("critical", "A signal failed: seller sell AAPL. The sell goes out without its checks.")]
 
 def test_sell_whose_order_step_hits_a_bug_is_not_sent_twice(bot_conn, monkeypatch):
     """Send no second sell through the no-snapshot path when the bug came after the sell reached its order step"""
@@ -482,8 +481,8 @@ def test_sell_after_the_close_whose_signal_cannot_be_saved_still_alerts(bot_conn
     run_cycle(inputs(CycleConnection(bot_conn, "INSERT INTO signals", SIGNALS_DENIED), {"seller": Seller()},
                      data_client=priced("AAPL"), broker=broker, notes=notes, now=at("16:00:30")), seen_before())
 
-    assert ("critical", "Sell of AAPL for seller skipped: the market is closed. If it's a day position it stays "
-                        "open overnight with only its bracket stop; check the account.") in notes.sent
+    assert ("critical", "seller couldn't sell AAPL: the market is closed. A day position stays open overnight with "
+                        "only its stop. Check Alpaca.") in notes.sent
 
 def test_no_snapshot_sell_that_hits_a_bug_alerts_once_and_recovers_once(bot_conn, monkeypatch):
     """Alert a no-snapshot sell's bug once over two ticks, still send the other sell, and its recovery once"""
@@ -512,8 +511,9 @@ def test_no_snapshot_sell_that_hits_a_bug_alerts_once_and_recovers_once(bot_conn
     run_cycle(inputs(CycleConnection(bot_conn), strategies, data_client=priced("AAPL", "MSFT"), broker=broker,
                      notes=notes, watchlist=(), now=at("10:45:30")), state)
 
-    sells = [message[:31] for _, message in notes.sent if "sell seller AAPL" in message]
-    assert sells == ["Cycle step sell seller AAPL fai", "Cycle step sell seller AAPL wor"]
+    sells = [message for _, message in notes.sent if "selling AAPL" in message]
+    assert sells == ["Part of the bot's cycle failed: selling AAPL (seller). Everything else still runs.",
+                     "This works again: selling AAPL (seller)."]
     assert ("MSFT", 10) in broker.sells()
 
 def test_sweep_retry_of_a_rejected_signal_sell_keeps_its_signal(bot_conn):
@@ -715,8 +715,7 @@ def test_sell_whose_order_step_fails_blocks_this_cycles_buys_and_says_the_sweep_
               seen_before())
 
     assert broker.buys() == []
-    assert ("critical", "Couldn't review seller sell AAPL: RuntimeError: boom. The other signals still go through; "
-                        "the exit sweep retries it.") in notes.sent
+    assert ("critical", "A signal failed: seller sell AAPL. The bot retries the sale.") in notes.sent
 
 class DeniedOnce(CycleConnection):
     """CycleConnection whose first statement starting with sql fails with a data error (not a lost connection)"""
@@ -765,7 +764,7 @@ def test_no_snapshot_sell_failure_closes_once_the_reviewed_sell_works(bot_conn, 
     run_cycle(inputs(CycleConnection(bot_conn), {"seller": Seller()}, data_client=priced("AAPL"), broker=broker,
                      notes=notes, now=at("10:30:30")), state)
 
-    assert ("critical", "seller AAPL signals are reviewed again.") in notes.sent
+    assert ("critical", "seller's AAPL signals work again.") in notes.sent
 
 def test_exit_close_that_hits_a_bug_is_counted_in_the_report(bot_conn, monkeypatch):
     """Count a sweep close that hit a bug as one error in the cycle's report"""
@@ -808,12 +807,10 @@ def test_sweep_that_cannot_read_positions_counts_an_error_and_alerts_critical_on
     reports = [run_cycle(inputs(CycleConnection(bot_conn), {}, notes=notes, now=at(time)), state)
                for time in ("10:15:30", "10:16:30", "10:17:30")]
 
-    sweep = [(kind, message) for kind, message in notes.sent if "xit sweep" in message]
+    sweep = [(kind, message) for kind, message in notes.sent if "which positions to close" in message]
     assert [report.errors for report in reports] == [1, 1, 0]
-    assert sweep == [("critical", "The exit sweep can't read open positions: the database didn't answer. Positions "
-                                  "whose close started, and day positions at the close, wait; the bot retries every "
-                                  "cycle."),
-                     ("critical", "The exit sweep reads open positions again.")]
+    assert sweep == [("critical", "The bot couldn't read which positions to close. It retries every minute."),
+                     ("critical", "The bot can read which positions to close again.")]
 
 def test_selling_from_the_snapshots_count_alerts_health(bot_conn):
     """Alert health when a signal sell is counted from the risk snapshot's share count because Alpaca can't answer"""
@@ -823,7 +820,7 @@ def test_selling_from_the_snapshots_count_alerts_health(bot_conn):
     run_cycle(inputs(CycleConnection(bot_conn), {"seller": Seller()}, data_client=priced("AAPL"), notes=notes,
                      broker=OneShareRead(sample["orders"], positions={"AAPL": 10})), seen_before())
 
-    assert [kind for kind, message in notes.sent if message.startswith("Alpaca didn't give share counts")] == ["health"]
+    assert [kind for kind, message in notes.sent if message.startswith("Alpaca didn't send share counts")] == ["health"]
 
 def test_no_share_count_at_all_alerts_critical(bot_conn):
     """Alert critical when a sell finds no share count at all: no snapshot and Alpaca can't answer"""
@@ -837,7 +834,7 @@ def test_no_share_count_at_all_alerts_critical(bot_conn):
     run_cycle(inputs(CycleConnection(bot_conn), {"seller": Seller()}, data_client=priced("AAPL"), notes=notes,
                      broker=NoCounts(sample["orders"], positions={"AAPL": 10})), seen_before())
 
-    assert [kind for kind, message in notes.sent if message.startswith("No share counts")] == ["critical"]
+    assert [kind for kind, message in notes.sent if message.startswith("Alpaca sends no share counts")] == ["critical"]
 
 def test_snapshot_count_recovers_in_a_cycle_with_no_sell(bot_conn):
     """Check Alpaca's counts in a cycle with no sell while a count failure is open, so it can recover"""
@@ -850,10 +847,8 @@ def test_snapshot_count_recovers_in_a_cycle_with_no_sell(bot_conn):
                      broker=TradingBroker(sample["orders"], positions={"AAPL": 10})), state)
 
     counts = [(kind, message) for kind, message in notes.sent if "share counts" in message]
-    assert counts == [("health", "Alpaca didn't give share counts (BrokerUnavailable: No answer from Alpaca: read timed "
-                                 "out); sells are counted from the risk snapshot's, read earlier this cycle, until it "
-                                 "does."),
-                      ("health", "Alpaca's share counts are back; sells are counted from them again.")]
+    assert counts == [("health", "Alpaca didn't send share counts. Sells use the last ones, from moments earlier."),
+                      ("health", "Alpaca sends share counts again.")]
 
 def test_count_failure_still_going_is_not_alerted_again(bot_conn):
     """Send nothing more in a later cycle whose check still can't get Alpaca's counts"""
@@ -878,7 +873,7 @@ def test_lost_connection_reading_positions_gives_only_the_connection_alert(bot_c
 
     run_cycle(inputs(CycleConnection(bot_conn), {}, notes=notes), seen_before())
 
-    assert not [message for _, message in notes.sent if "xit sweep" in message]
+    assert not [message for _, message in notes.sent if "which positions to close" in message]
 
 def test_connection_lost_closing_a_position_counts_one_error(bot_conn, monkeypatch):
     """Count a connection lost while the sweep closes a position once, not again as the close's failure"""
@@ -895,8 +890,8 @@ def test_connection_lost_closing_a_position_counts_one_error(bot_conn, monkeypat
                               notes=notes), seen_before())
 
     assert report.errors == 1
-    assert [message[:38] for _, message in notes.sent if "connection" in message] == [
-        "Lost the database connection mid-cycle"]
+    assert [message[:38] for _, message in notes.sent if "database" in message] == [
+        "The bot can't reach the database, so i"]
 
 def test_close_failing_on_the_database_is_counted_in_the_report(bot_conn, monkeypatch):
     """Count a sweep close that failed on the database as one error in the cycle's report, as a bug is"""

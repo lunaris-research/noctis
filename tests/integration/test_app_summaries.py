@@ -8,10 +8,11 @@ from datetime import time, timedelta
 
 #Local Imports
 from app.jobs import tick
-from app_samples import CALENDAR, at, audit_recorder, bot_state, events, services
-from cycle_samples import Notes
-from digest_samples import TEN, RecordedNotes, SpyConnector, add_fill, committed_before_sent, recorded
-from monitoring import send_summaries, summaries_sent
+from app_samples import CALENDAR, at, audit_recorder, bot_state, events, services, switch
+from cycle_samples import CycleConnection, Notes
+from digest_samples import (TEN, RecordedNotes, SpyConnector, add_data_check, add_event, add_fill, committed_before_sent,
+                            recorded)
+from monitoring import ModeChange, mode_detail, send_summaries, summaries_sent
 from storage.events import insert_bot_event
 
 def buyer_id(conn) -> int:
@@ -39,9 +40,50 @@ def test_both_summaries_go_out_once_the_audit_and_labeler_finished(bot_conn):
 
     [(trades, trade_lines, trades_asset), shadow] = summaries(notes)
     assert (trades, trade_lines[:2], trades_asset) == (
-        "summary_trades", ["Daily summary 2026-11-25", "buyer: 1 buy, 0 sells; 0 closed, 0 won; P/L 0.00"], "day")
-    assert shadow == ("summary_shadow", ["Shadow summary 2026-11-25", "No shadow buys today."], "day")
+        "summary_trades", ["Wed Nov 25", "buyer: 1 buy, 0 sells; 0 closed, 0 won; P/L $0.00"], "day")
+    assert shadow == ("summary_shadow", ["Shadow trades, Wed Nov 25", "No shadow buys today."], "day")
     assert events(bot_conn, "digest_sent")[-2:] == ["summary_trades 2026-11-25: day", "summary_shadow 2026-11-25: day"]
+
+def test_trades_summary_says_the_days_saved_events_and_data_warnings(bot_conn):
+    """Turn the day's saved rows into the Today and Data warnings lines, naming at most DIGEST_MAX_TICKERS tickers"""
+    notes, state = Notes(), bot_state(DIGEST_MAX_TICKERS=1)
+    run = services(bot_conn, notes=notes)
+    tick(state, run, at("09:00"))
+    buyer = buyer_id(bot_conn)
+    first, change = ModeChange(buyer, "buyer", None, "shadow"), ModeChange(buyer, "buyer", "shadow", "live")
+    add_event(bot_conn, "mode_changed", mode_detail(first), TEN, buyer)
+    add_event(bot_conn, "mode_changed", mode_detail(change), TEN, buyer)
+    add_event(bot_conn, "restart_reason", "clean stop (SIGINT)", TEN, process="fill_stream")
+    add_event(bot_conn, "job_failed", "failed_report: Couldn't report: down", TEN)
+    add_event(bot_conn, "kill_switch", "Account down 5%", TEN)
+    add_event(bot_conn, "daily_halt_day", "buyer is down today", TEN, buyer)
+    for ticker, status in (("AAPL", "ok"), ("AAPL", "warn"), ("MSFT", "bad"), ("MSFT", "warn")):
+        add_data_check(bot_conn, TEN, status, ticker)
+
+    tick(state, run, at("16:15"))
+
+    [lines] = [lines for kind, lines, _ in summaries(notes) if kind == "summary_trades"]
+    assert lines[1:] == [
+        "buyer: no trades", "Data warnings: 3 (MSFT x2, +1 more)",
+        "Today: buyer switched from shadow to live at 10:00 AM ET, fill stream restarted at 10:00 AM ET, "
+        "failed report job failed at 10:00 AM ET, kill switch came on at 10:00 AM ET, "
+        "buyer hit its daily limit for day trades at 10:00 AM ET"]
+
+def test_strategy_thats_off_is_named_only_when_it_traded(bot_conn):
+    """Leave an off strategy out of the trades summary, unless it still had orders that day"""
+    notes, state = Notes(), bot_state()
+    run = services(bot_conn, notes=notes)
+    tick(state, run, at("09:00"))
+    switch(bot_conn, "buyer", "off")
+
+    tick(state, run, at("16:15"))
+    add_fill(bot_conn, buyer_id(bot_conn), "buy", TEN)
+    send_summaries(CycleConnection(bot_conn), CALENDAR, at("16:16"), {}, {"summary_trades": True}, time(18, 0), {},
+                   {"buyer": "day"}, 3, notes.send)
+
+    trades = [lines for kind, lines, _ in summaries(notes) if kind == "summary_trades"]
+    assert trades == [["Wed Nov 25", "No trades today."],
+                      ["Wed Nov 25", "buyer: 1 buy, 0 sells; 0 closed, 0 won; P/L $0.00"]]
 
 def test_no_summary_before_the_close(bot_conn):
     """Send no summary at 15:59"""
@@ -77,7 +119,7 @@ def test_trades_summary_waits_for_the_audit_then_goes_out_late(bot_conn):
 
     assert early == ["summary_shadow"]
     kind, lines, asset = summaries(notes)[-1]
-    assert (kind, lines[-1], asset) == ("summary_trades", "Audit not finished; numbers may change.", "day")
+    assert (kind, lines[-1], asset) == ("summary_trades", "The audit isn't finished; numbers may change.", "day")
 
 def test_summary_row_is_committed_before_its_message_goes_out(bot_conn):
     """Save and commit each summary's row before sending it"""
@@ -123,7 +165,7 @@ def test_day_with_no_strategy_and_nothing_to_say_saves_and_sends_nothing(bot_con
     notes = Notes()
 
     send_summaries(bot_conn, CALENDAR, at("16:15"), {}, {"summary_trades": True, "summary_shadow": True},
-                   time(18, 0), {}, set(), notes.send)
+                   time(18, 0), {}, {}, 3, notes.send)
 
     assert (summaries(notes), events(bot_conn, "digest_sent")) == ([], [])
 
@@ -155,7 +197,7 @@ def test_restart_after_the_close_sends_both_summaries_ready(bot_conn):
 
     sent = summaries(notes)
     assert [kind for kind, _, _ in sent] == ["summary_trades", "summary_shadow"]
-    assert [line for _, lines, _ in sent for line in lines if "not finished" in line] == []
+    assert [line for _, lines, _ in sent for line in lines if "finished" in line] == []
 
 def test_summary_after_utc_midnight_keeps_the_new_york_day(bot_conn):
     """Title a summary after UTC midnight by the New York date, count its evening fill, never resend after a restart"""
@@ -167,6 +209,6 @@ def test_summary_after_utc_midnight_keeps_the_new_york_day(bot_conn):
     tick(bot_state(), services(bot_conn, notes=notes), at("22:00"))
 
     [(kind, lines, _), shadow] = summaries(notes)
-    assert (kind, lines[:2]) == ("summary_trades", ["Daily summary 2026-11-25",
-                                                    "buyer: 1 buy, 0 sells; 0 closed, 0 won; P/L 0.00"])
-    assert shadow[1][0] == "Shadow summary 2026-11-25"
+    assert (kind, lines[:2]) == ("summary_trades", ["Wed Nov 25",
+                                                    "buyer: 1 buy, 0 sells; 0 closed, 0 won; P/L $0.00"])
+    assert shadow[1][0] == "Shadow trades, Wed Nov 25"

@@ -38,6 +38,9 @@ CYCLE_SECONDS = 15
 SETTLE_SECONDS = 330
 RESOLVE_SECONDS = 120
 NEEDS_SECONDS = 25 * 60
+MISMATCH = f"{TICKER} shares don't match: Alpaca has 1, the bot has 0"
+MATCH = f"{TICKER} shares match again"
+"""What reconciliation's alerts say (audit/reconciliation.py)"""
 
 def utc_now():
     return datetime.now(timezone.utc)
@@ -125,7 +128,7 @@ def real_part(conn, trading_client, broker, process, report):
     report.check("real", "one mismatch row with SPY's counts", len(saved) == 1,
                  saved[0].details if saved else "none")
     report.check("real", "one critical alert naming both counts",
-                 len(cycles.alerts) == 1 and f"{TICKER}: Alpaca 1, database 0" in cycles.alerts[0],
+                 len(cycles.alerts) == 1 and MISMATCH in cycles.alerts[0],
                  "; ".join(cycles.alerts))
 
     process.start("real")
@@ -135,7 +138,7 @@ def real_part(conn, trading_client, broker, process, report):
                  f"{round(history[-1][0])} s after the restart")
     report.check("real", "one resolved row and one resolved alert",
                  len(rows(conn, "reconciliation_resolved", started)) == 1
-                 and sum("resolved" in alert for alert in cycles.alerts) == 1, "; ".join(cycles.alerts[1:]))
+                 and sum(MATCH in alert for alert in cycles.alerts) == 1, "; ".join(cycles.alerts[1:]))
 
     cycles.alerts.clear()
     quiet_trade(conn, trading_client, cycles, OrderSide.SELL, report, "real")

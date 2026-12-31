@@ -149,9 +149,9 @@ def catch_up(conn, broker, now: datetime, wait_seconds: int = UNKNOWN_ORDER_WAIT
             unreadable.add(key)
             if key not in watch:
                 trades_log.warning(f"Catch-up skipped an activity it can't read: {activity!r}")
-            watch.failed(key, f"The catch-up can't read a fill from Alpaca ({key[1]}; {type(error).__name__}: "
-                         f"{error}). It isn't recorded; every catch-up tries it again for a day. Check it by hand.",
-                         alert)
+            watch.failed(key, "Couldn't read a fill from Alpaca, so it isn't recorded. Check it by hand.", alert,
+                         detail=f"The catch-up can't read a fill from Alpaca ({key[1]}; {type(error).__name__}: "
+                                f"{error}); every catch-up tries it again for a day")
             continue
         if fill_seen(conn, update.execution_id) or trade_exists(conn, update.execution_id):
             continue
@@ -168,9 +168,10 @@ def catch_up(conn, broker, now: datetime, wait_seconds: int = UNKNOWN_ORDER_WAIT
             found = broker.get_order(row["alpaca_order_id"])
         except UNREADABLE_ERRORS as error:
             unreadable.add(("order", row["alpaca_order_id"]))
-            watch.failed(("order", row["alpaca_order_id"]), f"The catch-up can't read order {row['alpaca_order_id']} "
-                         f"({row['ticker']}) from Alpaca ({type(error).__name__}: {error}). Its status isn't checked "
-                         "until it can; check it by hand.", alert)
+            watch.failed(("order", row["alpaca_order_id"]), f"Couldn't read an order for {row['ticker']} from Alpaca. "
+                         "Check it by hand.", alert,
+                         detail=f"The catch-up can't read order {row['alpaca_order_id']} ({row['ticker']}) from Alpaca "
+                                f"({type(error).__name__}: {error}); its status isn't checked until it can")
             continue
         if found is None or (found.status, found.filled_quantity) == (row["status"], row["filled_quantity"]):
             continue
@@ -187,7 +188,8 @@ def catch_up(conn, broker, now: datetime, wait_seconds: int = UNKNOWN_ORDER_WAIT
 
     for kind, name in sorted(watch.failing - unreadable):
         ended = ("it was read, or the end-of-day audit has it" if kind == "fill" else "it was read, or it's done")
-        watch.recovered((kind, name), f"The catch-up no longer has trouble reading {kind} {name}: {ended}.", alert)
+        watch.recovered((kind, name), f"The {kind} the bot couldn't read is cleared: {ended}.", alert,
+                        detail=f"The catch-up no longer has trouble reading {kind} {name}: {ended}.")
     result.complete_to = _complete_to(skipped, start, now)
     if result.found_anything:
         trades_log.info(f"Catch-up: {result.summary}")

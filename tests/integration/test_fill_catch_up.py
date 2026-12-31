@@ -161,7 +161,7 @@ def test_order_that_cannot_be_read_never_stops_the_catch_up(conn, strategy_id):
     run(conn, broker, NOW, sent=sent)
 
     assert order(conn, ids["stop"]).status == "canceled"
-    assert [a.kind for a in sent if "alpaca-buy-1" in a.message] == ["critical"]
+    assert [a.kind for a in sent if "Couldn't read an order" in a.message] == ["critical"]
 
 def test_missed_fill_is_saved_raw_and_handled_like_a_stream_fill(conn, strategy_id):
     """Record a fill the stream never sent: raw catch_up_fill row, trade and position"""
@@ -343,7 +343,7 @@ def test_unreadable_activity_is_alerted_once_and_its_recovery_once(conn, strateg
     for found in ([unreadable()], [unreadable()], [readable], [readable]):
         run(conn, FakeBroker(activities=found), NOW, watch=watch, alert=sent.append)
 
-    assert [("can't read a fill" in text, "no longer" in text) for text in sent] == [(True, False), (False, True)]
+    assert [("Couldn't read a fill" in text, "is cleared" in text) for text in sent] == [(True, False), (False, True)]
     assert len(trades(conn)) == 1
 
 def test_unreadable_order_is_alerted_once_and_its_recovery_once(conn, strategy_id):
@@ -362,7 +362,7 @@ def test_unreadable_order_is_alerted_once_and_its_recovery_once(conn, strategy_i
     for _ in range(4):
         run(conn, broker, NOW, watch=watch, alert=sent.append)
 
-    assert ["can't read order alpaca-buy-1" in text for text in sent] == [True, False, True]
+    assert ["Couldn't read an order for AAPL" in text for text in sent] == [True, False, True]
 
 def test_alerts_are_sent_as_they_are_found(conn):
     """Send a manual trade's alert as soon as it's recorded, so it's out when a later lookup gets no answer"""

@@ -142,12 +142,11 @@ A mismatch is **open** while its ticker's newest reconciliation row is a mismatc
 ### The alerts (Discord critical)
 
 ```
-Share mismatch on ABC: Alpaca 70, database 100, for 5 minutes. New buys of ABC are blocked until they match;
-sells still go out. Check the account and the fill stream.
+ABC shares don't match: Alpaca has 70, the bot has 100. ABC buys are stopped. Check Alpaca.
 
-Still a share mismatch on ABC: Alpaca 70, database 100 (recorded 2026-11-12 15:05 UTC). Buys of ABC stay blocked.
+ABC shares still don't match since Thu Nov 12, 10:05 AM ET: Alpaca has 70, the bot has 100. ABC buys are stopped.
 
-Share mismatch on ABC resolved: Alpaca and the database both hold 100. Buys of ABC are allowed again.
+ABC shares match again: 100. That no longer stops ABC buys.
 ```
 
 ### Resolving one

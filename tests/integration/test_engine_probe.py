@@ -16,7 +16,7 @@ from credentials import MissingSecret
 from cycle_samples import (NOW, PROBE_DENIED, Alpha, CycleConnection, Notes, Opener, held_by_seller, inputs, priced,
                            saved_signals, seen_before)
 from engine import run_cycle
-from engine.cycle import PROBE_OFF_MESSAGE
+from engine.cycle import PROBE_OFF_ALERT
 from engine.orders import probe_orders
 from engine.saving import FailedWrites
 from engine_samples import Buyer, FakeDataClient, Seller, TradingBroker
@@ -449,7 +449,7 @@ def test_cycle_probe_stops_with_one_alert_when_orders_fails_again_after_its_clea
     for number, opener in enumerate(openers, start=3):
         run_cycle(inputs(None, {}, now=NOW + timedelta(seconds=60 * number), connect=opener, notes=notes), state)
 
-    probe_alerts = [kind for kind, message in notes.sent if message == PROBE_OFF_MESSAGE]
+    probe_alerts = [kind for kind, message in notes.sent if message == PROBE_OFF_ALERT]
     assert ([len(opener.probes) for opener in openers], state.failed_writes, probe_alerts) == \
         ([0, 0], {"orders"}, ["critical"])
 
@@ -471,7 +471,7 @@ def test_cycle_probe_runs_again_after_a_real_order_and_alerts_again_when_it_stop
         state.failed_writes.add("orders")
         run_cycle(inputs(None, {}, now=NOW + timedelta(seconds=60 * number), connect=opener, notes=notes), state)
 
-    probe_alerts = [kind for kind, message in notes.sent if message == PROBE_OFF_MESSAGE]
+    probe_alerts = [kind for kind, message in notes.sent if message == PROBE_OFF_ALERT]
     assert ([len(opener.probes) for opener in openers], len(broker.sells()), probe_alerts) == \
         ([0, 0, 1, 0], 1, ["critical", "critical"])
 

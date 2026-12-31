@@ -17,11 +17,12 @@ from notifications.connection import check_connection
 from notifications.failed import FailedLog
 from notifications.routing import ASSET_KINDS, ASSETS, BOT_KINDS, check_routes, feed
 from notifications.sender import Notifier
+from notifications.wording import and_list, counted, et_day, et_range, et_time, named
 
 _notifier = Notifier()
 
-def configure(environment: str, token: str | None, routes: dict, *, process: str, save_failed: bool = True,
-              log_dir: Path = LOG_DIR, http_post=requests.post, sleep=time.sleep) -> list:
+def configure(environment: str, token: str | None, routes: dict, *, process: str, label: str | None = None,
+              save_failed: bool = True, log_dir: Path = LOG_DIR, http_post=requests.post, sleep=time.sleep) -> list:
     """Set up routing for this process
 
     Bad entries are left out and the rest still work; each problem is logged and returned for the caller to
@@ -33,6 +34,8 @@ def configure(environment: str, token: str | None, routes: dict, *, process: str
         token (str | None): The Discord bot token; None or empty logs every message and saves critical ones
         routes (dict): DISCORD_ROUTES
         process (str): One of MESSAGE_PROCESSES; an unknown one saves no failed messages
+        label (str | None): Where every message says it came from ("dev", "test", "paper" or "live"); None uses
+            environment
         save_failed (bool): False for a process that saves no failed messages; process isn't checked then
         log_dir (Path): Folder for the failed-message file
         http_post (callable): How to post, like requests.post
@@ -53,23 +56,24 @@ def configure(environment: str, token: str | None, routes: dict, *, process: str
         problems.append(f"Unknown process {process!r}. Expected one of {list(MESSAGE_PROCESSES)}; failed messages "
                         f"aren't saved for resending")
     _notifier = Notifier(environment=environment, token=token, routes=clean, http_post=http_post, sleep=sleep,
-                         failed_log=failed_log)
+                         failed_log=failed_log, label=label)
     for problem in problems:
         health_log.warning(f"Discord routing: {problem}")
     return problems
 
-def send(kind: str, message: str, asset: str | None = None) -> bool:
+def send(kind: str, message: str, asset: str | None = None, detail: str | None = None) -> bool:
     """Send one message to the channel for its kind (and asset); never raises
 
     Parameters:
         kind (str): One of BOT_KINDS or ASSET_KINDS
         message (str): The text; secrets are masked before it leaves
         asset (str | None): One of ASSETS for a per-asset kind
+        detail (str | None): What tells this problem from another with the same message (never sent)
 
     Returns:
         True when posted, False when only logged or posting failed
     """
-    return _notifier.send(kind, message, asset)
+    return _notifier.send(kind, message, asset, detail)
 
 def retry_failed() -> int:
     """Resend saved parts that couldn't be posted (call every minute); never raises

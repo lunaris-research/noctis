@@ -11,7 +11,8 @@ import pandas as pd
 
 #Local Imports
 from monitoring import digest_detail, digest_messages, digest_window, sent_until
-from storage.digests import FillCount, SignalCount
+from monitoring.digests import ticker_list
+from storage.digests import OrderCount, SignalCount
 
 def ny(text: str):
     """A New York wall-clock time as a UTC datetime"""
@@ -109,50 +110,76 @@ def test_window_on_a_daylight_saving_day_uses_new_york_hours():
 WINDOW = (ny("2026-11-25 10:00"), ny("2026-11-25 11:00"))
 ASSETS = {"momentum": "stock", "breakout": "stock", "spreads": "option"}
 
-def test_trades_digest_lists_each_strategys_fills_open_positions_and_rejections():
-    """Write one trades message per asset: fills and open positions per strategy, then rejections by reason"""
-    fills = [FillCount("momentum", "day", "buy", 3), FillCount("momentum", "day", "sell", 2),
-             FillCount("manual", "day", "sell", 1)]
-    signals = [SignalCount("momentum", "day", "buy", "cooldown", 2),
-               SignalCount("momentum", "day", "buy", "max_positions", 1)]
+COOLDOWN = ("cooldown", "Still waiting after the last exit")
+FULL = ("max_positions", "Account holds the maximum positions")
+SHADOW = ("shadow", "Strategy is in shadow mode")
 
-    messages = digest_messages("trades", WINDOW, fills, signals, {("momentum", "day"): 1}, ASSETS)
+def skipped(reason: tuple, ticker: str = "AAPL", signals: int = 1, side: str = "buy") -> SignalCount:
+    """One of momentum's untaken signals, with its reason's code and description"""
+    return SignalCount("momentum", "day", side, *reason, ticker, signals)
 
-    assert messages == {"day": "Trades 10:00-11:00 ET\n"
-                               "manual: 0 buys, 1 sell, 0 open\n"
-                               "momentum: 3 buys, 2 sells, 1 open\n"
-                               "Not taken: momentum: 2 cooldown, 1 max_positions"}
+def test_trades_digest_lists_each_strategys_orders_open_positions_and_skipped_buys():
+    """Write one trades message per asset: orders and open positions per strategy, then a line per skip reason"""
+    orders = [OrderCount("momentum", "day", "buy", 3), OrderCount("momentum", "day", "sell", 2),
+              OrderCount("manual", "day", "sell", 1)]
+    signals = [skipped(COOLDOWN, "GAP", 2), skipped(COOLDOWN, "AAPL"), skipped(FULL, "F")]
+
+    messages = digest_messages("trades", WINDOW, orders, signals, {("momentum", "day"): 1}, ASSETS, 3)
+
+    assert messages == {"day": "Trades from 10:00 AM to 11:00 AM ET\n"
+                               "manual: 0 buys, 1 sell; 0 positions open now\n"
+                               "momentum: 3 buys, 2 sells; 1 position open now\n"
+                               "Not bought:\n"
+                               "- momentum: F (Account holds the maximum positions)\n"
+                               "- momentum: GAP x2, AAPL (Still waiting after the last exit)"}
+
+def test_skipped_sells_have_their_own_list():
+    """List a skipped sell under Not sold, apart from the skipped buys"""
+    signals = [skipped(COOLDOWN, "GAP"), skipped(("open_order", "An order for this is already out"), side="sell")]
+
+    messages = digest_messages("trades", WINDOW, [], signals, {}, ASSETS, 3)
+
+    assert messages["day"].split("\n")[1:] == [
+        "Not bought:", "- momentum: GAP (Still waiting after the last exit)",
+        "Not sold:", "- momentum: AAPL (An order for this is already out)"]
+
+def test_ticker_list_names_the_most_repeated_then_counts_the_rest():
+    """Name at most the given tickers, most repeated first then by name, and count the others"""
+    counts = {"F": 1, "GAP": 3, "AAL": 1, "KSS": 2, "BAC": 1}
+
+    assert ticker_list(counts, 3) == "GAP x3, KSS x2, AAL, +2 more"
+    assert ticker_list(counts, 5) == "GAP x3, KSS x2, AAL, BAC, F"
 
 def test_shadowing_digest_counts_shadow_signals_only():
     """Write the shadowing message from shadow signals; fills and other skip reasons belong to the trades digest"""
-    signals = [SignalCount("momentum", "day", "buy", "shadow", 14), SignalCount("momentum", "day", "sell", "shadow", 9),
-               SignalCount("momentum", "day", "buy", "cooldown", 2)]
+    signals = [skipped(SHADOW, "AAPL", 10), skipped(SHADOW, "MSFT", 4), skipped(SHADOW, "AAPL", 9, side="sell"),
+               skipped(COOLDOWN, signals=2)]
 
-    messages = digest_messages("shadowing", WINDOW, [FillCount("momentum", "day", "buy", 1)], signals, {}, ASSETS)
+    messages = digest_messages("shadowing", WINDOW, [OrderCount("momentum", "day", "buy", 1)], signals, {}, ASSETS, 3)
 
-    assert messages == {"day": "Shadow signals 10:00-11:00 ET\nmomentum: 14 buys, 9 sells"}
+    assert messages == {"day": "Shadow signals from 10:00 AM to 11:00 AM ET\nmomentum: 14 buys, 9 sells"}
 
 def test_each_asset_gets_its_own_message():
     """Route a swing strategy's and an option strategy's rows to their own assets (feed)"""
-    fills = [FillCount("momentum", "day", "buy", 1), FillCount("breakout", "swing", "buy", 1),
-             FillCount("spreads", "day", "buy", 2)]
+    orders = [OrderCount("momentum", "day", "buy", 1), OrderCount("breakout", "swing", "buy", 1),
+              OrderCount("spreads", "day", "buy", 2)]
 
-    messages = digest_messages("trades", WINDOW, fills, [], {}, ASSETS)
+    messages = digest_messages("trades", WINDOW, orders, [], {}, ASSETS, 3)
 
     assert sorted(messages) == ["day", "options", "swing"]
-    assert messages["options"] == "Trades 10:00-11:00 ET\nspreads: 2 buys, 0 sells, 0 open"
+    assert messages["options"] == ("Trades from 10:00 AM to 11:00 AM ET\n"
+                                   "spreads: 2 buys, 0 sells; 0 positions open now")
 
 def test_quiet_window_has_no_message():
     """Write nothing when the window has no fills and no untaken signals, even with positions open"""
 
-    assert digest_messages("trades", WINDOW, [], [], {("momentum", "day"): 2}, ASSETS) == {}
-    assert digest_messages("shadowing", WINDOW, [], [SignalCount("momentum", "day", "buy", "cooldown", 1)], {},
-                           ASSETS) == {}
+    assert digest_messages("trades", WINDOW, [], [], {("momentum", "day"): 2}, ASSETS, 3) == {}
+    assert digest_messages("shadowing", WINDOW, [], [skipped(COOLDOWN)], {}, ASSETS, 3) == {}
 
 def test_strategy_not_loaded_is_treated_as_a_stock():
     """Route manual, unknown and retired strategies by holding type as stocks"""
 
-    messages = digest_messages("trades", WINDOW, [FillCount("unknown", "day", "buy", 1)], [], {}, {})
+    messages = digest_messages("trades", WINDOW, [OrderCount("unknown", "day", "buy", 1)], [], {}, {}, 3)
 
     assert list(messages) == ["day"]
 

@@ -18,7 +18,7 @@ from execution.broker import BrokerUnavailable, OrderRejected
 from exits.close import ExitResult, close_position
 from exits.shares import ShareBook
 from logger import trades_log
-from notifications import send
+from notifications import et_day, et_time, send
 from storage.connections import is_connection_error, rollback_quietly
 from storage.exits import (get_closing_positions, get_open_buys, get_open_position, get_position_orders,
                            get_positions_by_holding_type)
@@ -87,8 +87,10 @@ def _positions_to_close(conn, watch, due_types: list, session_open: datetime) ->
             position = get_open_position(conn, position_id)
             exit_reason = watch.reason(position_id)
             if position is None:
-                watch.unsaved_starts.recovered(position_id, f"The start of closing position {position_id} no longer "
-                                               "matters: the position is closed.", _critical)
+                name = watch.closing[position_id].name or f"Position {position_id}"
+                watch.unsaved_starts.recovered(position_id, f"{name} is closed, so the sale the bot couldn't save no "
+                                               "longer matters.", _critical, detail=f"The start of closing position "
+                                               f"{position_id} no longer matters: the position is closed.")
                 watch.forget(position_id)
             elif not _drop_if_stale(conn, watch, position, session_open):
                 add(position, exit_reason)
@@ -131,7 +133,8 @@ def _drop_stale_handoff(watch, position: dict):
                f"{since:%Y-%m-%d} couldn't go out that day and nothing was sent, so its stop and target still work. "
                f"It's dropped at today's open; {position['strategy']} sells it if it signals again.")
     trades_log.warning(message)
-    send("health", message)
+    send("health", f"{position['strategy']}'s sell of {position['ticker']} from {et_day(since)} never went out, so the "
+                   "bot dropped it. Its stop and target still work.")
     watch.forget(position_id)
 
 def _cancel_open_buys(broker, buys: list) -> list:
@@ -159,10 +162,11 @@ def _alert_if_stuck(watch, position: dict, exit_reason: str, result: ExitResult,
     """Send one critical alert when a close has run CLOSING_ALERT_MINUTES without its sell going out"""
     if result.status in DONE_TRYING or not watch.stuck(position["position_id"], now, CLOSING_ALERT_MINUTES):
         return
-    send("critical", f"Position {position['position_id']} ({position['strategy']} {position['ticker']}) is still open "
-                  f"{CLOSING_ALERT_MINUTES} minutes after the bot started closing it ({exit_reason}): "
-                  f"{result.status} {result.detail}. Its stop may already be cancelled; the bot keeps trying "
-                  "every minute.")
+    trades_log.warning(f"Position {position['position_id']} ({position['strategy']} {position['ticker']}) is still "
+                       f"open {CLOSING_ALERT_MINUTES} minutes after its close started ({exit_reason}): {result.status} "
+                       f"{result.detail}")
+    _critical(f"{position['ticker']} ({position['strategy']}) is still open after its close started "
+              f"{CLOSING_ALERT_MINUTES} minutes ago. Its stop may be cancelled. Check Alpaca.")
 
 def run_exits(conn, broker, calendar: dict, now: datetime, watch, book: ShareBook | None = None,
               prices: dict | None = None, sleep=time.sleep) -> ExitReport:
@@ -206,8 +210,8 @@ def run_exits(conn, broker, calendar: dict, now: datetime, watch, book: ShareBoo
     except pyodbc.Error as error:
         trades_log.error(f"Exits can't run: the database didn't answer: {error}")
         if due_types and watch.first_time(("database_down", stamp.date())):
-            send("critical", f"End-of-day close can't run: the database didn't answer ({error}). Open day positions "
-                          "may stay overnight; the bot retries every minute.")
+            _critical("The end-of-day close can't run: the database didn't answer. Day positions may stay open "
+                      "overnight. The bot retries every minute.")
         return ExitReport("database_down", lost_connection=is_connection_error(error))
 
     cancelled = tuple(_cancel_open_buys(broker, buys))
@@ -220,12 +224,13 @@ def run_exits(conn, broker, calendar: dict, now: datetime, watch, book: ShareBoo
     for position, exit_reason, leftover in plan:
         position_id, ticker = position["position_id"], position["ticker"]
         if leftover and watch.first_time(("leftover", position_id)):
-            send("critical", f"Day position {position_id} ({position['strategy']} {ticker}, "
-                          f"opened {position['opened_at']:%Y-%m-%d %H:%M} UTC) was still open at today's open. "
-                          "Closing it now.")
+            opened = position["opened_at"]
+            trades_log.warning(f"Day position {position_id} ({position['strategy']} {ticker}, opened {opened} UTC) was "
+                               "still open at today's open; closing it now")
+            _critical(f"{ticker} ({position['strategy']}) was left open from {et_day(opened)}, {et_time(opened)}. The "
+                      "bot is selling it now.")
         signal_id = (watch.signal_id(position_id) or position.get("last_signal_id")) if exit_reason == "signal" \
             else None
-        named = f"Closing position {position_id} ({position['strategy']} {ticker}, {exit_reason})"
         try:
             result = close_position(position, exit_reason, conn, broker, book=book,
                                     price=(prices or {}).get(ticker), now=stamp, watch=watch, sleep=sleep,
@@ -240,20 +245,22 @@ def run_exits(conn, broker, calendar: dict, now: datetime, watch, book: ShareBoo
             trades_log.error(f"Close of position {position_id} failed on the database: {error}; the other "
                              "positions still close")
             result = ExitResult(position_id, "database_down", detail=str(error))
-            problem = f"failed on the database: {error}"
+            failed = True
         except Exception as error:
             rollback_quietly(conn, f"the close of position {position_id}")
             trades_log.error(f"Close of position {position_id} hit a bug; the other positions still close",
                              exc_info=error)
             result = ExitResult(position_id, "error", detail=f"{type(error).__name__}: {error}")
-            problem = f"hit a bug: {type(error).__name__}: {error}"
+            failed = True
         else:
-            problem = None
+            failed = False
         results.append(result)
-        if problem is None:
+        if not failed:
             if result.status in WENT_THROUGH and watch.close_worked(position_id):
-                send("critical", f"{named} works again: {result.status}.")
+                trades_log.info(f"Closing position {position_id} works again: {result.status}")
+                _critical(f"Selling {ticker} ({position['strategy']}) works again.")
         elif watch.close_failed(position_id):
-            send("critical", f"{named} {problem}. The other positions still close; the bot retries it every minute.")
+            _critical(f"Couldn't sell {ticker} ({position['strategy']}). The bot retries every minute; other positions "
+                      "still close.")
         _alert_if_stuck(watch, position, exit_reason, result, stamp)
     return ExitReport("done", tuple(results), cancelled)

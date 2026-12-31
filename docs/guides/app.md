@@ -184,7 +184,7 @@ Python's default Ctrl+C raises an error at whatever line is running, which could
 - The current tick finishes; then the bot writes `bot_stopped` (process `bot`, details "SIGINT") and sends a routine message.
 - **A second Ctrl+C quits at once** (logged), for a step that hangs, but only `FORCE_STOP_AFTER_SECONDS` (30) after the first. A quicker second press is ignored and logged: a double press could cut a close between cancelling its stop and target and sending the sell.
 
-**Starts and crashes are announced.** `start_process` sends the startup line ("Noctis bot started: PAPER · dev · … · restart: …") to routine. An error that escapes `main()` (a client that can't be built, a bug) goes out as one critical alert through `report_crash` before the process exits with it; a `bot_crashed` row is saved too, but only once the environment was entered.
+**Starts and crashes are announced.** `start_process` sends the startup line ("Bot started: paper account, delayed data") to routine. An error that escapes `main()` (a client that can't be built, a bug) goes out as one critical alert through `report_crash` before the process exits with it; a `bot_crashed` row is saved too, but only once the environment was entered.
 
 **The fill stream stops the same way.** `fill_stream.py` installs the same stop handlers after boot; `FillStream.run` checks the flag every second between catch-ups, returns its reason, and `stop_process` writes `bot_stopped` (process `fill_stream`, "SIGINT"). When its listener stops on its own, it saves `bot_crashed` (process `fill_stream`, "the trade-updates listener stopped") and exits 1 so it's restarted.
 

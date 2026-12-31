@@ -25,7 +25,7 @@ def set_strategy(conn, mode: str, budget: float):
 
 def budget_messages(notes: Notes) -> list:
     """Every critical message about the live budgets"""
-    return [message for message in criticals(notes) if "Live budgets" in message]
+    return [message for message in criticals(notes) if "budget" in message]
 
 def first_tick(conn, notes: Notes, broker=None):
     """Load the buyer (registered in shadow) with a first tick, returning its state and services"""
@@ -43,8 +43,8 @@ def test_budget_raised_past_the_paper_cap_warns_once_with_the_scale(bot_conn):
         tick(state, run, at(minute))
 
     assert budget_messages(notes) == [
-        "Live budgets now add up to $1,250.00, more than the $1,000.00 the account allows; risk will scale every "
-        "live budget to 80% until they fit. Lower a budget to stop it."]
+        "The live budgets add up to more than the account allows, so each is scaled down to 80%. Lower a budget to "
+        "stop it."]
 
 def test_switch_to_live_that_overfills_the_account_warns(bot_conn):
     """Warn when a mode change, not a budget change, puts the live budgets over the account"""
@@ -58,7 +58,7 @@ def test_switch_to_live_that_overfills_the_account_warns(bot_conn):
 
     assert len(budget_messages(notes)) == 1 and "50%" in budget_messages(notes)[0]
 
-def test_lowered_budget_says_once_that_they_fit_again(bot_conn):
+def test_lowered_budget_says_once_that_they_fit_again(bot_conn, caplog):
     """Say once on critical that the budgets fit again when the owner lowers the budget under the account"""
     notes = Notes()
     state, run = first_tick(bot_conn, notes)
@@ -70,7 +70,8 @@ def test_lowered_budget_says_once_that_they_fit_again(bot_conn):
         tick(state, run, at(minute))
 
     assert budget_messages(notes)[1:] == [
-        "Live budgets ($750.00) fit the account ($1,000.00) again; no scale-down."]
+        "The live budgets fit the account again and are back to full size."]
+    assert "Live budgets add up to $750.00, within the $1,000.00 the account allows" in caplog.text
 
 def test_live_budgets_that_fit_say_nothing(bot_conn):
     """Send no budget message at startup or after a change while the live budgets fit"""
@@ -142,7 +143,7 @@ def test_scale_just_under_full_says_99_not_100(bot_conn):
 
     tick(state, run, at("09:01"))
 
-    assert "to 99% until" in budget_messages(notes)[0]
+    assert "down to 99%." in budget_messages(notes)[0]
 
 def test_last_live_strategy_switched_off_says_none_are_live(bot_conn):
     """Say there are no live budgets now, not that $0.00 fits, when the over strategy leaves live"""
@@ -154,7 +155,7 @@ def test_last_live_strategy_switched_off_says_none_are_live(bot_conn):
     set_strategy(bot_conn, "shadow", 1250)
     tick(state, run, at("09:02"))
 
-    assert budget_messages(notes)[1:] == ["Live budgets: none live now; no scale-down."]
+    assert budget_messages(notes)[1:] == ["No strategy is live now, so no budget is scaled down."]
 
 def test_budget_raised_while_already_over_warns_again_with_the_new_scale(bot_conn):
     """Warn again with the new scale when the owner changes a budget that's still over, so no message goes stale"""
@@ -167,7 +168,7 @@ def test_budget_raised_while_already_over_warns_again_with_the_new_scale(bot_con
     for minute in ("09:02", "09:03"):
         tick(state, run, at(minute))
 
-    assert [re.search(r"budget to (\d+)%", message).group(1) for message in budget_messages(notes)] == ["80", "66"]
+    assert [re.search(r"down to (\d+)%", message).group(1) for message in budget_messages(notes)] == ["80", "66"]
 
 def test_every_database_outage_alerts_and_recovers_with_unchanged_budgets(bot_conn):
     """Alert a failed check once and its recovery once in each outage, though the live budgets never changed"""
@@ -183,5 +184,5 @@ def test_every_database_outage_alerts_and_recovers_with_unchanged_budgets(bot_co
         tick(state, run, at(up))
 
     checks = [message.split(":")[0] for message in warnings(notes) if "live budgets" in message]
-    assert checks == ["Couldn't check whether the live budgets fit the account",
+    assert checks == ["Couldn't check whether the live budgets fit the account. The bot retries every minute.",
                       "The live budgets are checked against the account again."] * 2

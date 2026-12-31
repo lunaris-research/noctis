@@ -20,7 +20,7 @@ from app.startup import run_startup
 from audit import AuditReport
 from config.constants import DAILY_HALT_LIMITS, MAX_OPEN_POSITIONS
 from app_samples import (WEDNESDAY, AppBroker, CalendarSource, Connector, CycleRecorder, Recorder, at, audit_recorder,
-                         bot_state, criticals, events, reminder_recorder, routines, services, warnings)
+                         bot_state, criticals, events, reminder_recorder, routines, services, switch, warnings)
 from cycle_samples import CycleConnection, Notes
 from digest_samples import add_fill
 from engine_samples import CALENDAR, Buyer, ny
@@ -53,7 +53,7 @@ class HalfHourBuyer(Buyer):
 class RoutineDown(Notes):
     """Notes whose routine messages raise, as if Discord's routine channel broke mid-send"""
 
-    def send(self, kind, message, asset=None):
+    def send(self, kind, message, asset=None, detail=None):
         if kind == "routine":
             raise RuntimeError("routine channel down")
         return super().send(kind, message, asset)
@@ -93,7 +93,7 @@ def test_skipped_strategy_is_alerted_at_load(bot_conn):
     tick(state, services(bot_conn, notes=notes), at("08:00"))
 
     assert state.runnable == {}
-    assert any("strategy(s) skipped at startup" in message for message in warnings(notes))
+    assert any("1 strategy skipped at startup" in message for message in warnings(notes))
 
 class DevOnlyBuyer(Buyer):
     """Test-only strategy: a buyer limited to dev"""
@@ -121,7 +121,7 @@ def test_skipped_strategy_holding_positions_is_alerted_critical(bot_conn):
 
     tick(bot_state(), services(bot_conn, notes=notes), at("10:00"))
 
-    assert any("its sells won't run" in message for message in criticals(notes))
+    assert any("it can't sell until this is fixed" in message for message in criticals(notes))
     assert not any("skipped at startup" in message for message in warnings(notes))
 
 def test_skipped_strategy_with_a_working_buy_is_alerted_critical(bot_conn):
@@ -136,7 +136,7 @@ def test_skipped_strategy_with_a_working_buy_is_alerted_critical(bot_conn):
 
     tick(bot_state(), services(bot_conn, notes=notes), at("10:00"))
 
-    assert any("buy order(s) still working" in message for message in criticals(notes))
+    assert any("1 buy still working" in message for message in criticals(notes))
 
 def test_failed_strategy_load_is_retried_alerted_once_and_recovered(bot_conn):
     """Alert once while the strategies can't load, keep ticking with exits only, and alert when they load"""
@@ -150,7 +150,7 @@ def test_failed_strategy_load_is_retried_alerted_once_and_recovered(bot_conn):
 
     alerts = [message for message in criticals(notes) if "strateg" in message.lower()]
     assert len(alerts) == 2
-    assert alerts[0].startswith("Couldn't load the strategies") and alerts[1].startswith("Strategies loaded")
+    assert alerts[0].startswith("Couldn't load the strategies") and alerts[1].startswith("The strategies are loaded")
     assert [inputs.runnable for inputs in cycle.inputs][0] == {}
     assert sorted(cycle.inputs[-1].runnable) == ["buyer"]
 
@@ -205,7 +205,7 @@ def test_strategy_without_a_row_is_alerted_and_the_rest_saved(bot_conn):
 
     assert loaded_counts(bot_conn) == [0, 1, 1]
     assert [message for message in warnings(notes) if "ghost_test" in message] == [
-        "strategy_loaded not saved for ghost_test: it has no strategies row (removed while the bot runs?)."]
+        "Not in the strategies table: ghost_test. The day's strategy versions aren't saved for them."]
 
 def test_live_bot_saves_the_live_limits(bot_conn):
     """Save the limits of the mode the bot trades in"""
@@ -229,9 +229,9 @@ def test_failed_loaded_events_never_stop_the_strategies(bot_conn):
     tick(state, services(bot_conn, notes=notes), at("08:01"))
 
     assert (sorted(state.runnable), failed, loaded_counts(bot_conn)) == (["buyer"], [0, 0, 0], [1, 1, 1])
-    assert [message.split(":")[0] for message in warnings(notes) if "day's loaded" in message] == [
-        "Couldn't save the day's loaded strategies, entry model and risk limits",
-        "The day's loaded strategies, entry model and risk limits are saved again."]
+    assert [message.split(":")[0] for message in warnings(notes) if "used today" in message] == [
+        "Couldn't save which strategies and limits are used today. Strategies still run. The bot retries every minute.",
+        "Which strategies and limits are used today is saved again."]
 
 def test_risk_limits_row_reads_with_openjson(bot_conn):
     """Read a limit out of the saved risk_limits row in SQL, as Power BI does"""
@@ -284,8 +284,9 @@ def test_no_calendar_means_no_cycle_until_it_comes_back(bot_conn):
     tick(state, run, at("10:01"))
 
     assert (first, len(cycle.inputs)) == (0, 1)
-    assert [message.split(":")[0] for message in criticals(notes)] == ["Couldn't fetch the trading calendar",
-                                                                      "The trading calendar is back"]
+    assert [message.split(":")[0] for message in criticals(notes)] == [
+        "Couldn't get the market's calendar. Without one the bot can't buy or sell. It retries every minute.",
+        "The market's calendar is back."]
 
 def test_empty_calendar_counts_as_a_failure(bot_conn):
     """Treat an empty calendar answer as a failure, not as a market that never opens"""
@@ -384,7 +385,7 @@ def test_restart_reuses_the_watchlist_saved_today(bot_conn):
     tick(state, run, at("11:00"))
 
     assert (screens, state.watchlist.tickers) == ([], ("MSFT", "AAPL"))
-    assert any(message.startswith("Watchlist restored") for message in routines(notes))
+    assert "Watchlist after the restart: 2 tickers (2 from the screener): MSFT, AAPL" in routines(notes)
 
 def test_restart_screens_once_for_the_runs_it_missed(bot_conn):
     """Do one screen, saved as the latest run passed, after a restart that missed the 15-minute run"""
@@ -413,8 +414,9 @@ def test_second_screen_adds_its_new_hits_after_the_opens(bot_conn):
         tick(state, run, at(minute))
 
     assert (len(screens), cycle.inputs[-1].watchlist.tickers) == (2, ("MSFT", "TSLA"))
-    assert [message.split(":")[0] for message in routines(notes) if message.startswith("Watchlist")] == [
-        "Watchlist for 2026-11-25", "Watchlist for 2026-11-25 updated by the 15-minute screen"]
+    assert [message for message in routines(notes) if message.startswith("Watchlist")] == [
+        "Watchlist: 1 ticker (1 from the screener): MSFT",
+        "Watchlist updated: 2 tickers (1 new from the screener): MSFT, TSLA"]
 
 def test_second_screen_that_changes_nothing_sends_no_message(bot_conn):
     """Announce the list only when a later run changed it"""
@@ -457,7 +459,8 @@ def test_screen_failing_again_and_again_alerts_health_once_and_once_on_recovery(
         tick(state, run, at(minute))
 
     assert ([message.split(":")[0] for message in warnings(notes)], criticals(notes)) == (
-        ["Couldn't build the watchlist", "The watchlist is built"], [])
+        ["Couldn't build the watchlist. Strategies use the popular tickers and what they hold until it works.",
+         "The watchlist is built again."], [])
 
 def test_failed_second_screen_keeps_the_opens_list_and_retries(bot_conn):
     """Keep the open's list while the 15-minute run fails, announce nothing new, and add its hits on the retry"""
@@ -480,7 +483,7 @@ def test_failed_second_screen_keeps_the_opens_list_and_retries(bot_conn):
 
     assert (cycle.inputs[2].watchlist.tickers, runs_while_failing) == (("MSFT",), {0})
     assert (cycle.inputs[-1].watchlist.tickers, headings(notes)) == (
-        ("MSFT", "TSLA"), ["Watchlist for 2026-11-25", "Watchlist for 2026-11-25 updated by the 15-minute screen"])
+        ("MSFT", "TSLA"), ["Watchlist", "Watchlist updated"])
 
 def test_failed_save_commits_nothing_and_waits_to_retry(bot_conn):
     """Commit nothing but the heartbeat when the run's save fails (hits and run row stay together), and retry later"""
@@ -504,7 +507,7 @@ def test_new_day_screens_again_after_yesterdays_runs(bot_conn):
 
     tick(state, run, at("09:30"))
 
-    assert (len(screens), headings(notes)) == (1, ["Watchlist for 2026-11-25"])
+    assert (len(screens), headings(notes)) == (1, ["Watchlist"])
 
 def test_announce_that_fails_doesnt_hide_the_screens_error(bot_conn):
     """Alert the screen's own error when the popular-only announcement also fails to send"""
@@ -513,7 +516,7 @@ def test_announce_that_fails_doesnt_hide_the_screens_error(bot_conn):
 
     tick(state, run, at("09:30"))
 
-    assert [message.split(":")[1].strip() for message in warnings(notes)] == ["ScreenerUnavailable"]
+    assert [detail.split(":")[2].strip() for detail in events(bot_conn, "job_failed")][0] == "ScreenerUnavailable"
 
 def test_failed_screen_with_no_popular_fill_announces_an_empty_list(bot_conn):
     """Say the list is empty while the screen fails on a day with no popular tickers"""
@@ -523,7 +526,7 @@ def test_failed_screen_with_no_popular_fill_announces_an_empty_list(bot_conn):
     tick(state, run, at("09:30"))
 
     assert [message for message in routines(notes) if message.startswith("Watchlist")] == [
-        "Watchlist for 2026-11-25, popular fill only until the screener works: 0 tickers: none"]
+        "Watchlist without the screener, which failed: no tickers"]
 
 def test_mostly_failed_screen_alerts_health_once_and_recovers_on_a_clean_run(bot_conn):
     """Alert health once when more than half the candidates checked failed, and once when a run is clean again"""
@@ -534,7 +537,9 @@ def test_mostly_failed_screen_alerts_health_once_and_recovers_on_a_clean_run(bot
     for minute in ("09:30", "09:45"):
         tick(state, run, at(minute))
 
-    assert [message.split(":")[0] for message in warnings(notes)] == ["Screener run 0", "Screener runs are clean again"]
+    failed, back = warnings(notes)
+    assert failed.startswith("Screener: 3 of 4 stocks couldn't be ")
+    assert back == "Screener: the last run checked its stocks without trouble."
 
 def test_run_that_checked_nothing_doesnt_clear_the_screen_alert(bot_conn):
     """Keep the screen alert open after a run with no candidate to check: it didn't show yfinance works again"""
@@ -545,7 +550,7 @@ def test_run_that_checked_nothing_doesnt_clear_the_screen_alert(bot_conn):
     for minute in ("09:30", "09:45"):
         tick(state, run, at(minute))
 
-    assert [message.split(":")[0] for message in warnings(notes)] == ["Screener run 0"]
+    assert [message.split(":")[0] for message in warnings(notes)] == ["Screener"]
 
 def test_open_run_with_only_no_ratio_says_nothing(bot_conn):
     """Send no screen alert for the day's first run when no candidate had a relative volume yet (no pre-market volume)"""
@@ -567,9 +572,9 @@ def test_open_run_with_only_no_ratio_doesnt_clear_a_screen_alert(bot_conn):
     for text in ("2026-11-25 09:30", "2026-11-27 09:30"):
         tick(state, run, ny(text).to_pydatetime())
 
-    assert [message.split(":")[0] for message in warnings(notes)] == ["Screener run 0"]
+    assert [message.split(":")[0] for message in warnings(notes)] == ["Screener"]
 
-def test_later_run_with_mostly_no_ratio_alerts_health_once(bot_conn):
+def test_later_run_with_mostly_no_ratio_alerts_health_once(bot_conn, caplog):
     """Alert health once when a run after the first has no ratio for most candidates: yfinance's bars are stale"""
     answers = iter([Screened((), {"no_ratio": 3}, 3), Screened((), {"no_ratio": 3}, 3)])
     notes = Notes()
@@ -578,8 +583,8 @@ def test_later_run_with_mostly_no_ratio_alerts_health_once(bot_conn):
     for minute in ("09:30", "09:45", "09:46"):
         tick(state, run, at(minute))
 
-    assert [message.split(":")[0] for message in warnings(notes)] == ["Screener run 15"]
-    assert "3 had no relative volume" in warnings(notes)[0]
+    assert [message.split(":")[0] for message in warnings(notes)] == ["Screener"]
+    assert "3 of 3 stocks couldn't be checked" in warnings(notes)[0] and "3 had no relative volume" in caplog.text
 
 def test_next_days_restore_doesnt_clear_a_screen_failure(bot_conn):
     """Send no recovery when only the next day's restore worked: the screener hasn't worked since it failed"""
@@ -591,7 +596,8 @@ def test_next_days_restore_doesnt_clear_a_screen_failure(bot_conn):
     for text in ("2026-11-25 09:35", "2026-11-27 09:30"):
         tick(state, run, ny(text).to_pydatetime())
 
-    assert [message.split(":")[0] for message in warnings(notes)] == ["Couldn't build the watchlist"]
+    assert [message.split(":")[0] for message in warnings(notes)] == [
+        "Couldn't build the watchlist. Strategies use the popular tickers and what they hold until it works."]
 
 def test_screen_that_ran_out_of_time_alerts_health(bot_conn):
     """Alert health when a run left candidates unchecked at its time limit"""
@@ -600,7 +606,7 @@ def test_screen_that_ran_out_of_time_alerts_health(bot_conn):
 
     tick(bot_state(), run, at("09:30"))
 
-    assert [message.split(":")[0] for message in warnings(notes)] == ["Screener run 0"]
+    assert [message.split(":")[0] for message in warnings(notes)] == ["Screener"]
 
 def test_screen_without_the_tradable_list_says_so(bot_conn):
     """Name the skipped tradable filter in the run's row when Alpaca didn't answer for its list"""
@@ -649,7 +655,7 @@ def test_failed_screen_announces_the_popular_fill_once(bot_conn):
         tick(state, run, at(minute))
 
     assert [message for message in routines(notes) if message.startswith("Watchlist")] == [
-        "Watchlist for 2026-11-25, popular fill only until the screener works: 1 tickers: GME"]
+        "Watchlist without the screener, which failed: 1 ticker: GME"]
 
 def test_screen_retries_stop_at_the_last_buy_time(bot_conn):
     """Stop retrying a failing screen from the last buy time (30 minutes before the close for day trades)"""
@@ -693,14 +699,15 @@ def test_screens_stop_before_the_end_of_day_close(bot_conn, monkeypatch, minute,
 
     assert len(screens) == screened
 
-def test_skipped_candidates_are_shown_and_recorded(bot_conn):
-    """Name the candidates the screen skipped in the routine message and the run's watchlist_screened row"""
+def test_skipped_candidates_are_logged_and_recorded(bot_conn, caplog):
+    """Name the candidates the screen skipped in the log and the run's watchlist_screened row, not in the message"""
     notes = Notes()
     run = services(bot_conn, **watchlist_job(notes=notes, screen=lambda: Screened(("MSFT",), {"yfinance": 2})))
 
     tick(bot_state(), run, at("09:30"))
 
-    assert any("skipped yfinance 2" in message for message in routines(notes))
+    assert "skipped yfinance 2" in caplog.text
+    assert "Watchlist: 1 ticker (1 from the screener): MSFT" in routines(notes)
     assert events(bot_conn, "watchlist_screened") == ["2026-11-25 run 0: 1 hits, skipped yfinance 2, screener 2.0.0"]
 
 def test_a_run_saves_the_screens_candidates(bot_conn):
@@ -715,8 +722,8 @@ def test_a_run_saves_the_screens_candidates(bot_conn):
                             "ORDER BY wh.watchlist_history_id").fetchall()
     assert [tuple(row) for row in rows] == [("MSFT", 5_000_000, None), ("CHEAP", None, "price")]
 
-def test_no_ratio_is_shown_and_saved_as_its_own_rejection(bot_conn):
-    """Name no_ratio in the message and the run's row, and save the candidate as a no_ratio rejection with no ratio"""
+def test_no_ratio_is_logged_and_saved_as_its_own_rejection(bot_conn, caplog):
+    """Name no_ratio in the log and the run's row, and save the candidate as a no_ratio rejection with no ratio"""
     notes = Notes()
     candidates = (Candidate("NEW", 5.0, 20.0, rejected_by="no_ratio"),)
     run = services(bot_conn, **watchlist_job(notes=notes, screen=lambda: Screened((), {"no_ratio": 1}, 1, candidates)))
@@ -726,7 +733,7 @@ def test_no_ratio_is_shown_and_saved_as_its_own_rejection(bot_conn):
     rows = bot_conn.execute("SELECT t.ticker, wh.relative_volume, wh.rejected_by FROM watchlist_history wh JOIN tickers "
                             "t ON t.ticker_id = wh.ticker_id WHERE wh.[source] = 'rejected'").fetchall()
     assert [tuple(row) for row in rows] == [("NEW", None, "no_ratio")]
-    assert any("skipped no_ratio 1" in message for message in routines(notes))
+    assert "skipped no_ratio 1" in caplog.text and "Watchlist: no tickers" in routines(notes)
     assert events(bot_conn, "watchlist_screened") == ["2026-11-25 run 0: 0 hits, skipped no_ratio 1, screener 2.0.0"]
 
 def test_yesterdays_watchlist_is_not_used_today(bot_conn):
@@ -749,7 +756,7 @@ def test_data_budget_over_the_limit_caps_the_tickers_and_alerts(bot_conn):
     tick(state, run, at("09:30"))
 
     assert state.watchlist.tickers == ()
-    assert [message.split(":")[0] for message in criticals(notes)] == ["Data API budget"]
+    assert [message.split(":")[0] for message in criticals(notes)] == ["The watchlist is capped at 0 tickers, not 20"]
     assert len(events(bot_conn, "data_budget_capped")) == 1
 
 def test_data_budget_cap_is_alerted_again_after_a_restart(bot_conn):
@@ -760,7 +767,9 @@ def test_data_budget_cap_is_alerted_again_after_a_restart(bot_conn):
     for _ in range(2):
         tick(replace_limit(bot_state(), 1), run, at("09:00"))
 
-    assert [message.split(":")[0] for message in criticals(notes)] == ["Data API budget", "Data API budget"]
+    assert [message.split(":")[0] for message in criticals(notes)] == [
+        "The watchlist is capped at 0 tickers, not 20",
+        "The watchlist is capped at 0 tickers, not 20"]
 
 def replace_limit(state, limit):
     """The state with the plan's data_max_calls changed"""
@@ -834,10 +843,12 @@ def test_budget_step_that_fails_leaves_the_strategies_running_and_is_tried_again
     tick(state, run, at("09:01"))
 
     assert (loaded, uncapped, state.max_tickers) == (["buyer"], None, 0)
-    assert [message.split(":")[0] for message in warnings(notes)] == ["Couldn't work out the data API budget",
-                                                                     "The data API budget is worked out"]
-    assert ([message.split(":")[0] for message in criticals(notes)],
-            len(events(bot_conn, "data_budget_capped"))) == (["Data API budget"], 1)
+    assert [message.split(":")[0] for message in warnings(notes)] == [
+        "Couldn't work out how many tickers the data plan allows. Strategies still run. The bot retries every "
+        "minute.",
+        "How many tickers the data plan allows is worked out again."]
+    assert ([message.split(" at ")[0] for message in criticals(notes)],
+            len(events(bot_conn, "data_budget_capped"))) == (["The watchlist is capped"], 1)
 
 def test_late_cap_trims_todays_list_to_the_most_that_fit(bot_conn):
     """Cut today's list to the cap (1 at 7 calls) when the strategies load after it was built, and say so once"""
@@ -851,8 +862,7 @@ def test_late_cap_trims_todays_list_to_the_most_that_fit(bot_conn):
         tick(state, run, at(minute))
 
     assert (state.watchlist.tickers, state.watchlist.screened) == (("MSFT",), {"MSFT"})
-    assert headings(notes) == ["Watchlist for 2026-11-25",
-                               "Watchlist for 2026-11-25 cut to 1 tickers by the data API budget"]
+    assert headings(notes) == ["Watchlist", "Watchlist shortened to fit the data limit"]
 
 def test_trim_during_a_retry_wait_sends_no_recovery(bot_conn):
     """Keep the watchlist alert open while a failed screen waits to retry, even when a late cap cuts the list"""
@@ -866,7 +876,7 @@ def test_trim_during_a_retry_wait_sends_no_recovery(bot_conn):
         tick(state, run, at(minute))
 
     assert (state.watchlist.tickers, [message.split(":")[0] for message in warnings(notes)]) == (
-        (), ["Couldn't build the watchlist"])
+        (), ["Couldn't build the watchlist. Strategies use the popular tickers and what they hold until it works."])
 
 def test_data_budget_under_the_limit_keeps_every_ticker(bot_conn):
     """Keep MAX_TICKERS and send nothing when the busiest minute fits the plan's data calls"""
@@ -920,7 +930,43 @@ def test_open_status_goes_out_once_at_the_first_open_tick(bot_conn):
         tick(state, run, at(minute))
 
     opened = [message for message in routines(notes) if message.startswith("Market open")]
-    assert len(opened) == 1 and "closes 16:00 ET" in opened[0]
+    assert opened == ["Market open until 4:00 PM ET. Shadow: buyer."]
+
+class SecondBuyer(Buyer):
+    """Test-only strategy: Buyer under another name"""
+    NAME = "second"
+
+class ThirdBuyer(Buyer):
+    """Test-only strategy: Buyer under a third name"""
+    NAME = "third"
+
+@pytest.mark.parametrize("modes, said", [
+    (("live", "shadow", "off"), "Live: buyer. Shadow: second."),
+    (("live", "live", "shadow"), "Live: buyer, second. Shadow: third."),
+    (("live", "off", "off"), "Live: buyer."),
+    (("off", "off", "off"), "No strategy is live or in shadow."),
+])
+def test_open_message_names_the_live_and_shadow_strategies(bot_conn, modes, said):
+    """Name the live strategies, then the shadow ones, and leave out the ones that are off"""
+    notes, names = Notes(), ("buyer", "second", "third")
+    run = services(bot_conn, notes=notes, strategies=[Buyer(), SecondBuyer(), ThirdBuyer()])
+    state = bot_state()
+    tick(state, run, at("09:00"))
+    for name, mode in zip(names, modes):
+        switch(bot_conn, name, mode)
+
+    tick(state, run, at("09:30"))
+
+    assert [message for message in routines(notes) if message.startswith("Market open")] == [
+        f"Market open until 4:00 PM ET. {said}"]
+
+def test_open_message_with_no_strategy_loaded_says_so(bot_conn):
+    """Say that nothing trades when no strategy could be loaded"""
+    notes = Notes()
+
+    tick(bot_state(), services(bot_conn, notes=notes, strategies=[]), at("09:30"))
+
+    assert "Market open until 4:00 PM ET. No strategy is live or in shadow." in routines(notes)
 
 def test_close_status_goes_out_once_after_a_day_the_bot_saw_open(bot_conn):
     """Send one market-closed message after the close on a day the bot saw open"""
@@ -930,7 +976,8 @@ def test_close_status_goes_out_once_after_a_day_the_bot_saw_open(bot_conn):
     for minute in ("15:59", "16:00", "16:01"):
         tick(state, run, at(minute))
 
-    assert sum(message.startswith("Market closed") for message in routines(notes)) == 1
+    assert [message for message in routines(notes) if message.startswith("Market closed")] == [
+        "Market closed. Trading stops until the next open."]
 
 def test_no_close_status_after_a_restart_in_the_evening(bot_conn):
     """Send no market-closed message when the bot starts after the close (it didn't see that session)"""
@@ -1007,8 +1054,8 @@ def test_holiday_and_half_day_follow_the_calendar(bot_conn):
 
     assert [inputs.now for inputs in cycle.inputs] == [times[0], times[2], times[3]]
     assert len(screens) == 1
-    assert sum(message.startswith("Market open: closes 13:00 ET") for message in routines(notes)) == 1
-    assert sum(message.startswith("Market closed at 13:00 ET") for message in routines(notes)) == 1
+    assert sum(message.startswith("Market open until 1:00 PM ET") for message in routines(notes)) == 1
+    assert sum(message.startswith("Market closed.") for message in routines(notes)) == 1
 
 def test_half_day_screens_stop_30_minutes_before_its_close(bot_conn):
     """Stop retrying a failing screen at 12:30 on a day that closes at 13:00"""
@@ -1059,8 +1106,9 @@ def test_failed_calendar_refresh_keeps_the_old_calendar_and_the_cycle_runs(bot_c
 
     assert [inputs.now for inputs in cycle.inputs] == [at("09:30"), at("09:31")]
     assert state.calendar_day == WEDNESDAY
-    assert [message.split(":")[0] for message in criticals(notes)] == ["Couldn't fetch the trading calendar",
-                                                                      "The trading calendar is back"]
+    assert [message.split(":")[0] for message in criticals(notes)] == [
+        "Couldn't get the market's calendar. Without one the bot can't buy or sell. It retries every minute.",
+        "The market's calendar is back."]
 
 def test_job_that_fails_again_after_recovering_alerts_again(bot_conn):
     """Alert and record a second outage of the same job after it recovered (alert on change, not once ever)"""
@@ -1076,7 +1124,9 @@ def test_job_that_fails_again_after_recovering_alerts_again(bot_conn):
         tick(state, run, at(minute))
 
     assert [message.split(":")[0] for message in criticals(notes)] == [
-        "The trading cycle failed", "The trading cycle runs again.", "The trading cycle failed"]
+        "The trading cycle failed. The bot retries every minute.",
+        "The trading cycle runs again.",
+        "The trading cycle failed. The bot retries every minute."]
     assert (len(events(bot_conn, "job_failed")), len(events(bot_conn, "job_recovered"))) == (2, 1)
 
 def audit_times(audit: Recorder) -> list:
@@ -1134,7 +1184,7 @@ def test_audit_is_skipped_while_settling_fails_and_runs_once_it_works(bot_conn):
 
     assert (skipped, audit_times(audit)) == (0, [at("08:01")])
     assert [m for m in criticals(notes) if "audit" in m][0].startswith(
-        "The end-of-day audit job failed: RuntimeError: boom.")
+        "The end-of-day audit couldn't start.")
 
 def test_audit_is_skipped_when_the_fill_catch_up_fails(bot_conn):
     """Skip the audit and alert once while missed fills can't be caught up, and audit once a tick catches up"""
@@ -1152,7 +1202,7 @@ def test_audit_is_skipped_when_the_fill_catch_up_fails(bot_conn):
     tick(state, run, at("08:01"))
 
     assert (skipped, audit_times(audit)) == (0, [at("08:01")])
-    assert sum(message.startswith("The end-of-day audit job failed") for message in criticals(notes)) == 1
+    assert sum(message.startswith("The end-of-day audit couldn't start") for message in criticals(notes)) == 1
 
 def test_audit_passes_on_the_fill_catch_ups_alerts(bot_conn):
     """Send the alerts of what the fill catch-up recorded, also when it then stops partway"""
@@ -1202,7 +1252,7 @@ def test_catch_up_row_that_cant_be_saved_doesnt_stop_the_audit(bot_conn):
     tick(bot_state(), run, at("08:00"))
 
     assert (audit_times(audit), catch_up_events(bot_conn)) == ([at("08:00")], [])
-    assert not any("audit job failed" in message for message in criticals(notes))
+    assert not any("audit couldn't start" in message for message in criticals(notes))
 
 def test_audit_runs_after_the_cycle_and_reminders_after_the_audit(bot_conn):
     """Run the cycle (exits) first on an open tick, then the audit, then the reminders"""
@@ -1305,8 +1355,9 @@ def test_audit_waits_while_an_order_is_still_stuck_after_settling(bot_conn):
         tick(state, run, at(text))
 
     assert audit_times(audit) == [at("08:03")]
-    assert sum("momentum-AAPL-buy-1" in message for message in criticals(notes)) == 1
-    assert criticals(notes).count("The end-of-day audit job runs again.") == 1
+    assert sum("audit couldn't start" in message for message in criticals(notes)) == 1
+    assert "momentum-AAPL-buy-1" in events(bot_conn, "job_failed")[0]
+    assert criticals(notes).count("The end-of-day audit runs again.") == 1
 
 def test_restart_just_before_the_close_audits_after_it(bot_conn):
     """Hold the startup audit from AUDIT_QUIET_MINUTES_BEFORE_CLOSE before the close until the audit time"""
@@ -1401,8 +1452,8 @@ def test_audit_waits_for_missing_legs_but_not_once_alpaca_shows_there_are_none(b
     tick(state, run, at("16:16"))
 
     assert (held, audit_times(audit)) == (0, [at("16:16")])
-    assert any("exit-1-buy" in message for message in criticals(notes))
-    assert len(alerts) == 1 and alerts[0].startswith("Alpaca shows no stop or target for buy exit-1-buy")
+    assert any("exit-1-buy" in detail for detail in events(bot_conn, "job_failed"))
+    assert len(alerts) == 1 and alerts[0].startswith("exit-1-buy has no stop or target at Alpaca")
 
 def test_startup_cycle_and_audit_share_what_settling_already_alerted(bot_conn, capture_critical):
     """Alert a failing order once, not once each for startup, the cycle and the audit job"""

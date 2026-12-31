@@ -5,6 +5,7 @@ bot, cleaning up after a failed trade, selling from the right position and sayin
 """
 
 #Standard Library
+from datetime import date
 import importlib
 from pathlib import Path
 from types import SimpleNamespace
@@ -15,6 +16,10 @@ import pytest
 
 #Local Imports
 from app import check_app_settings, configured
+from audit.matching import Failure
+from audit.messages import result_line
+from audit.reconciliation import _mismatch_message, _resolved_message
+from audit.shares import ShareCounts
 
 ROOT = Path(__file__).resolve().parents[2]
 TOOLS = ROOT / "scripts" / "tools"
@@ -159,6 +164,28 @@ def test_audit_trades_never_sells_what_it_didnt_buy(load, monkeypatch):
 
     assert (account.orders, account.flattened) == (["buy"], 1)
     assert report.failures > 0
+
+@pytest.mark.parametrize("failures, passed", [([], True), ([Failure("cash", None, None, {})], False)])
+def test_audit_check_finds_the_days_result_message(load, failures, passed):
+    """Count only the day's own result, as the audit words it, and tell a pass from a failure"""
+    day, sent = date(2026, 12, 30), load("paper_audit_check").Collected()
+    result = result_line(day, failures, {"fills_at_alpaca": 2}, shares_checked=True, cash_checked=True)
+    sent.notify("audit", result_line(date(2026, 12, 29), [], {"fills_at_alpaca": 0}, shares_checked=True,
+                                     cash_checked=True))
+    sent.notify("audit", "Fixed from the Wed Dec 30 audit:\n- the cash doesn't match Alpaca")
+    sent.notify("audit", result)
+
+    assert (sent.results(day), sent.passed(day)) == ([result], passed)
+
+def test_reconcile_check_knows_the_alerts_it_waits_for(load):
+    """Match reconciliation's own alerts: a mismatch with both counts, then the shares matching again"""
+    check = load("paper_reconcile_check")
+
+    mismatch = _mismatch_message("SPY", ShareCounts(alpaca=1, database=0))
+    resolved = _resolved_message("SPY", ShareCounts(alpaca=1, database=1))
+
+    assert (check.MISMATCH in mismatch, check.MATCH in mismatch) == (True, False)
+    assert (check.MISMATCH in resolved, check.MATCH in resolved) == (False, True)
 
 def run_sell(load, monkeypatch, position_id):
     """Run the order check's sell with the buy's position as given; return (the orders sent, its report)"""

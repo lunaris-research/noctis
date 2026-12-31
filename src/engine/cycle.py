@@ -38,6 +38,21 @@ from storage.strategies import get_active_strategies
 from watchlist import Watchlist
 
 PROBE_OFF = "orders_probe_off"
+PROBE_OFF_ALERT = ("Buying stays stopped: saving an order keeps failing. It starts again when a sell saves, or after a "
+                   "restart. Check the log.")
+DATABASE_DOWN = ("The bot can't reach the database, so it can't buy or sell. Stops and targets at Alpaca still work. "
+                 "It retries every minute.")
+OTHER_STEPS_RUN = "Everything else still runs."
+STEP_WORDS = {"settle": "checking open orders", "order_answers": "comparing saved orders with Alpaca",
+              "strategies_due": "picking the strategies to run", "forget_retired": "clearing old problems",
+              "snapshot": "the risk check", "reconcile": "comparing shares with Alpaca",
+              "risk_events": "saving risk limits", "exits": "closing positions",
+              "exit_results": "checking the closed positions", "strategies": "running the strategies",
+              "signals": "handling signals", "remember": "remembering the last candle",
+              "features": "checking the signals' features", "entry_model_alerts": "checking the entry model",
+              "share_count_alerts": "checking share counts", "order_facts_check": "checking the order facts",
+              "orders_probe": "testing whether orders can be saved"}
+"""What each cycle step does, as its alerts say it; a step not listed (a sell) already has a plain name"""
 PROBE_OFF_MESSAGE = (f"The orders probe cleared `{ORDER_WRITE}`, but it failed again before a real order saved, so the "
                      "failure is likely tied to that order's own data. The probe stops: buys stay blocked until a real "
                      "order saves in full (a sell or an exit) or a restart; with no open positions, only a restart.")
@@ -129,14 +144,16 @@ def run_cycle(inputs: CycleInputs, state: CycleState) -> CycleReport:
         conn = inputs.connect()
     except pyodbc.Error as error:
         tally.errors += 1
-        state.connection_watch.failed("connection", f"Couldn't reach the database: {error}. Nothing runs this "
-                                      "cycle, exits included; the next tick retries.", alert)
+        state.connection_watch.failed("connection", DATABASE_DOWN, alert,
+                                      detail=f"Couldn't reach the database: {error}. Nothing runs this cycle, exits "
+                                             "included; the next tick retries.")
         return _finish(inputs, timer, tally)
     except Exception as error:
         tally.errors += 1
-        if state.connection_watch.failed("connection", f"Couldn't open the database connection: "
-                                         f"{type(error).__name__}: {error}. Nothing runs this cycle, exits "
-                                         "included; the next tick retries.", alert):
+        if state.connection_watch.failed("connection", DATABASE_DOWN, alert,
+                                         detail=f"Couldn't open the database connection: {type(error).__name__}: "
+                                                f"{error}. Nothing runs this cycle, exits included; the next tick "
+                                                "retries."):
             health_log.error("Opening the cycle's connection failed", exc_info=error)
         return _finish(inputs, timer, tally)
 
@@ -146,12 +163,13 @@ def run_cycle(inputs: CycleInputs, state: CycleState) -> CycleReport:
         if not is_connection_error(error):
             raise
         tally.errors += 1
-        state.connection_watch.failed("connection", f"Lost the database connection mid-cycle: {error}. The cycle "
-                                      "ended; the next tick retries.", alert)
+        state.connection_watch.failed("connection", DATABASE_DOWN, alert,
+                                      detail=f"Lost the database connection mid-cycle: {error}. The cycle ended; the "
+                                             "next tick retries.")
         return _finish(inputs, timer, tally)
     finally:
         _close(conn)
-    state.connection_watch.recovered("connection", "Database connection is back.", alert)
+    state.connection_watch.recovered("connection", "The bot reaches the database again.", alert)
     return _finish(inputs, timer, tally)
 
 def _close(conn):
@@ -197,7 +215,7 @@ class _Cycle:
     reviewed: ReviewRun | None = None
     answers_known: bool = False
 
-    def step(self, name: str, action, default=None, key=None, effect="The other steps still run."):
+    def step(self, name: str, action, default=None, key=None, effect=OTHER_STEPS_RUN):
         """Run one cycle step so its bug can't stop the steps after it
 
         A failure rolls back, is counted and alerted once until the step works again, and default is returned; a lost
@@ -214,6 +232,7 @@ class _Cycle:
             What action returned, or default
         """
         key = name if key is None else key
+        words = STEP_WORDS.get(name, name)
         try:
             result = action()
         except pyodbc.Error as error:
@@ -223,12 +242,14 @@ class _Cycle:
         except Exception as error:
             problem = error
         else:
-            self.state.step_watch.recovered(key, f"Cycle step {name} works again.", self.alert)
+            self.state.step_watch.recovered(key, f"This works again: {words}.", self.alert,
+                                            detail=f"Cycle step {name} works again.")
             return result
         rollback_quietly(self.conn, f"the {name} step")
         self.tally.errors += 1
-        message = f"Cycle step {name} failed: {type(problem).__name__}: {problem}. {effect}"
-        if self.state.step_watch.failed(key, message, self.alert):
+        if self.state.step_watch.failed(key, f"Part of the bot's cycle failed: {words}. {effect}", self.alert,
+                                        detail=f"Cycle step {name} failed: {type(problem).__name__}: {problem}. "
+                                               f"{effect}"):
             health_log.error(f"Cycle step {name} failed", exc_info=problem)
         return default
 
@@ -247,7 +268,7 @@ class _Cycle:
         """Run the orders probe, unless "orders" failed again after its last clear and before a real order saved"""
         inputs, state, writes = self.inputs, self.state, self.state.failed_writes
         if ORDER_WRITE in writes and writes.probe_cleared_orders:
-            state.step_watch.failed(PROBE_OFF, PROBE_OFF_MESSAGE, self.alert)
+            state.step_watch.failed(PROBE_OFF, PROBE_OFF_ALERT, self.alert, detail=PROBE_OFF_MESSAGE)
             return
         state.step_watch.forget(PROBE_OFF)
         if probe_orders(inputs.connect, writes, inputs.now, state.probe_watch, cycle_conn=self.conn,
@@ -259,7 +280,7 @@ class _Cycle:
         conn, inputs, state = self.conn, self.inputs, self.state
         self.step("settle", self._settle)
         self.answers_known = self.step("order_answers", self._check_order_answers, default=False,
-                                       effect="Buys are blocked this cycle; the other steps still run.")
+                                       effect="Buying stopped; sells still work.")
         self.plan = self.step("strategies_due", self._due, default=_Due())
         if self.plan.active is not None:
             self.step("forget_retired", lambda: _forget_retired(state, self.plan.active))
@@ -324,10 +345,12 @@ class _Cycle:
                                     failed_writes=self.state.failed_writes | unknown)
         except RiskStateUnavailable as error:
             self.tally.errors += 1
-            self.state.snapshot_watch.failed("snapshot", f"Risk snapshot unavailable: {error}. Buys are blocked; "
-                                             "exits and sells still run.", self.alert)
+            self.state.snapshot_watch.failed("snapshot", "The risk check can't run. Buying stopped; sells still work.",
+                                             self.alert, detail=f"Risk snapshot unavailable: {error}. Buys are "
+                                                                "blocked; exits and sells still run.")
             return None, error
-        self.state.snapshot_watch.recovered("snapshot", "Risk snapshot is back; buys can go out again.", self.alert)
+        self.state.snapshot_watch.recovered("snapshot", "The risk check works again. That no longer stops buys.",
+                                            self.alert)
         return context, None
 
     def _buys_blocked(self) -> RiskContext | None:
@@ -340,11 +363,11 @@ class _Cycle:
             return self._buys_blocked() if self.state.exit_watch.unsaved_cancels else self.context
         if exits.status == "database_down" and not exits.lost_connection:
             self.tally.errors += 1
-            self.state.step_watch.failed("exits_read", "The exit sweep can't read open positions: the database didn't "
-                                         "answer. Positions whose close started, and day positions at the close, wait; "
-                                         "the bot retries every cycle.", self.alert)
+            self.state.step_watch.failed("exits_read", "The bot couldn't read which positions to close. It retries "
+                                         "every minute.", self.alert)
         elif exits.status == "done":
-            self.state.step_watch.recovered("exits_read", "The exit sweep reads open positions again.", self.alert)
+            self.state.step_watch.recovered("exits_read", "The bot can read which positions to close again.",
+                                            self.alert)
         if any(result.order is not None and result.order.order_id is not None for result in exits.results):
             saved_in_full(self.state.failed_writes)
         counted = exits.results[:-1] if exits.lost_connection else exits.results
@@ -380,7 +403,7 @@ class _Cycle:
             self.tally.errors += 1
             rollback_quietly(self.conn, "the order facts check")
             return
-        self.state.step_watch.recovered("order_facts", "Order facts can be read again.", self.warn)
+        self.state.step_watch.recovered("order_facts", "The checks before a buy work again.", self.warn)
 
     def _report_share_count(self):
         """Alert a change in where the share count came from, after the sells; ask Alpaca once while a count fails"""
@@ -459,13 +482,15 @@ class _Cycle:
         except OrderFactsUnavailable as error:
             self.tally.errors += 1
             rollback_quietly(self.conn, "the order facts")
-            state.step_watch.failed("order_facts", f"Order facts unavailable: {error}. Buys are skipped this cycle; "
-                                    "sells go out without the pre-order review.", self.warn)
+            state.step_watch.failed("order_facts", "The checks before a buy can't run, so buys are skipped. Sells "
+                                    "still work.", self.warn,
+                                    detail=f"Order facts unavailable: {error}. Buys are skipped this cycle; sells go "
+                                           "out without the pre-order review.")
             self._without_snapshot(candidates, stamp)
             return True
         finally:
             self.tally.errors += reviewed.errors
-        state.step_watch.recovered("order_facts", "Order facts are back; buys are reviewed again.", self.warn)
+        state.step_watch.recovered("order_facts", "The checks before a buy work again.", self.warn)
         return True
 
     def _without_snapshot(self, candidates: list, stamp: SignalStamp) -> bool:
@@ -476,7 +501,8 @@ class _Cycle:
         failed = False
         for candidate in sells_in_order(candidates):
             key = SignalKey("sell", candidate.strategy, candidate.signal.ticker)
-            failed = self.step(f"sell {candidate.strategy} {candidate.signal.ticker}", lambda: sell_without_snapshot(
+            words = f"selling {candidate.signal.ticker} ({candidate.strategy})"
+            failed = self.step(words, lambda: sell_without_snapshot(
                 self.conn, candidate, mode=self.plan.modes.get(candidate.strategy_id), broker=self.inputs.broker,
                 book=self.book, now=self.inputs.now, calendar=self.inputs.calendar, stamp=stamp,
                 exit_watch=self.state.exit_watch, failed_writes=self.state.failed_writes, alert=self.alert),

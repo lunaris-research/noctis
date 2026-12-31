@@ -6,10 +6,7 @@ Remember what is failing on which ticker, so the cycle alerts once when it start
 #Local Imports
 from engine.keys import StrategyKey, TimeFrameKey
 from logger import signals_log, trades_log
-
-def _count(tickers: list) -> str:
-    """Return "1 ticker" or "N tickers" """
-    return f"{len(tickers)} ticker" if len(tickers) == 1 else f"{len(tickers)} tickers"
+from notifications import named
 
 def held_note(tickers) -> str:
     """Return what a failure on held tickers means for them, or "" when none is held
@@ -24,8 +21,7 @@ def held_note(tickers) -> str:
     if not held:
         return ""
     it, its = ("it", "its") if len(held) == 1 else ("them", "their")
-    return (f"Held: {', '.join(held)}. No sell signal for {it} until this works; {its} stop and target still work, "
-            "and day positions still close at the end of the day.")
+    return f"Held: {named(held)}. No sell signal for {it} until this works; {its} stop and target still work."
 
 def with_held_note(message: str, held) -> str:
     """Return message with the held tickers' note added, if any
@@ -39,6 +35,19 @@ def with_held_note(message: str, held) -> str:
     """
     note = held_note(held)
     return f"{message} {note}" if note else message
+
+def names_log(tickers, held=()) -> str:
+    """Return every ticker for the log, with the held ones, where an alert names only a few
+
+    Parameters:
+        tickers (Iterable): The tickers
+        held (Iterable): The held ones among them
+
+    Returns:
+        e.g. "AAPL, F (held: F)"
+    """
+    names = ", ".join(sorted(tickers))
+    return f"{names} (held: {', '.join(sorted(held))})" if held else names
 
 class Failures:
     """The keys failing now, empty after a restart; each watch adds its own messages"""
@@ -119,12 +128,13 @@ class ErrorWatch(StrategyFailures):
                                      [StrategyKey(strategy, ticker) for ticker in sorted(clean)])
         messages = []
         if new:
-            listed = ", ".join(f"{key.ticker} ({failed[key.ticker]})" for key in new)
-            message = f"{strategy} failed on {_count(new)}: {listed}. Its other tickers still run."
-            messages.append(with_held_note(message, held & {key.ticker for key in new}))
+            message = f"{strategy} failed on {named([key.ticker for key in new])}. Its other tickers still run."
+            failing = {key.ticker for key in new}
+            signals_log.warning(f"{strategy} failed on {names_log(failing, held & failing)}")
+            messages.append(with_held_note(message, held & failing))
         if recovered:
-            messages.append(f"{strategy} recovered on {_count(recovered)}: "
-                            f"{', '.join(key.ticker for key in recovered)}.")
+            signals_log.info(f"{strategy} works again on {names_log(key.ticker for key in recovered)}")
+            messages.append(f"{strategy} works again on {named([key.ticker for key in recovered])}.")
         return messages
 
 class DataCheckWatch(Failures):
@@ -150,10 +160,11 @@ class DataCheckWatch(Failures):
         working = [key for key in self.failing if key.time_frame == time_frame and key not in failed]
         new, recovered = self.change(failed, working)
         if new:
-            listed = ", ".join(f"{key.ticker} ({broken[key.ticker]})" for key in new)
-            return [with_held_note(f"{time_frame} data checks failed on {_count(new)}: {listed}. Those tickers are "
-                               "skipped; the others still run.", held & {key.ticker for key in new})]
-        return [f"{time_frame} data checks work again."] if recovered and not broken else []
+            failing = {key.ticker for key in new}
+            signals_log.warning(f"{time_frame} price data checks failed on {names_log(failing, held & failing)}")
+            return [with_held_note(f"{time_frame} price data checks failed on {named([key.ticker for key in new])}, so "
+                                   "they're skipped. The others still run.", held & failing)]
+        return [f"{time_frame} price data checks work again."] if recovered and not broken else []
 
     def keep_time_frames(self, time_frames: set):
         """Close the failures of time frames no strategy uses any more
@@ -169,7 +180,7 @@ class ShareCountWatch:
     The risk snapshot's count goes to health, no count at all to critical.
     """
 
-    BACK = "Alpaca's share counts are back; sells are counted from them again."
+    BACK = "Alpaca sends share counts again."
 
     def __init__(self):
         self.open = set()
@@ -205,16 +216,17 @@ class ShareCountWatch:
         messages = []
         if source == "snapshot" and "none" in self.open:
             self.open.discard("none")
-            messages.append((True, "Sells go out again, counted from the risk snapshot's share count; Alpaca still "
-                                   "doesn't give counts."))
+            messages.append((True, "Sells work again, using the last share counts. Alpaca still doesn't send new "
+                                   "ones."))
         if source not in self.open:
             self.open.add(source)
             if source == "snapshot":
-                messages.append((False, f"Alpaca didn't give share counts ({problem}); sells are counted from the risk "
-                                        "snapshot's, read earlier this cycle, until it does."))
+                messages.append((False, "Alpaca didn't send share counts. Sells use the last ones, from moments "
+                                        "earlier."))
             else:
-                messages.append((True, f"No share counts this cycle ({problem}). No sell goes out until Alpaca "
-                                       "answers; the bot retries every cycle."))
+                messages.append((True, "Alpaca sends no share counts, so nothing can be sold. The bot retries every "
+                                       "minute."))
+            trades_log.warning(f"Alpaca's share count wasn't used (source {source}): {problem}")
         for _, message in messages:
             trades_log.warning(message)
         return messages

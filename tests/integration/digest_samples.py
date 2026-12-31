@@ -48,25 +48,20 @@ def close(conn, position_id: int, closed_at: datetime, realized_pnl: str):
     close_position(conn, position_id, closed_at, "signal", Decimal(realized_pnl))
 
 def add_skipped_signal(conn, strategy_id: int, skip_reason: str, generated_at: datetime, *, side: str = "buy",
-                       holding_type: str = "day") -> int:
+                       holding_type: str = "day", ticker: str = "AAPL") -> int:
     """Save a signal that wasn't taken, with skip_reason as its first reason"""
     return insert_signal(
-        conn, side=side, time_frame="15Min", holding_type=holding_type, ticker="AAPL", strategy_id=strategy_id,
+        conn, side=side, time_frame="15Min", holding_type=holding_type, ticker=ticker, strategy_id=strategy_id,
         quantity=0, stop_price=None, target_price=None, reason="test", strategy_version="1.0.0",
         generated_at=generated_at, source="live", git_commit="a" * 40, market_data_plan="delayed", data_feed="sip",
         skip_reasons=(skip_reason,))
 
-def add_event(conn, event_type: str, details: str, occurred_at: datetime, strategy_id: int | None = None):
+def add_event(conn, event_type: str, details: str, occurred_at: datetime, strategy_id: int | None = None,
+              process: str | None = None):
     """Save a bot_events row at a chosen time (the column's default is the database's clock)"""
-    conn.execute("INSERT INTO bot_events (event_type, details, strategy_id, occurred_at) VALUES (?, ?, ?, ?)",
-                 (event_type, details, strategy_id, occurred_at.replace(tzinfo=None)))
-
-def add_heartbeat(conn, recorded_at: datetime, *, api_calls: int, rate_limit_remaining: int | None,
-                  process: str = "bot"):
-    """Save one heartbeat with the rate-limit readings that matter here"""
-    conn.execute("INSERT INTO health_status (process, recorded_at, api_calls, rate_limit_remaining, errors) "
-                 "VALUES (?, ?, ?, ?, 0)", (process, recorded_at.replace(tzinfo=None), api_calls,
-                                            rate_limit_remaining))
+    conn.execute("INSERT INTO bot_events (event_type, details, strategy_id, process, occurred_at) "
+                 "VALUES (?, ?, ?, ?, ?)",
+                 (event_type, details, strategy_id, process, occurred_at.replace(tzinfo=None)))
 
 def add_data_check(conn, checked_at: datetime, status: str, ticker: str = "AAPL"):
     """Save one data_health row with a status"""

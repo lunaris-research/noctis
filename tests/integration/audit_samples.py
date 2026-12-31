@@ -91,7 +91,7 @@ class Notes:
         self.sent = []
         self.routes = []
 
-    def __call__(self, kind, message, asset=None):
+    def __call__(self, kind, message, asset=None, detail=None):
         self.sent.append(message)
         self.routes.append((kind, asset))
 

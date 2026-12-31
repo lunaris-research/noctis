@@ -67,13 +67,13 @@ Code never posts to Discord directly: every message goes through `notifications.
 | Channel | When something posts | Examples |
 |---|---|---|
 | `*-critical` | Something needs you **now**. Every message @mentions you. | Bot crashed, startup failed, kill switch tripped, share mismatch with Alpaca, a trade record couldn't be saved, heartbeat stale (watchdog), stuck order, rejected or `unknown` order, one-line pointer when the audit fails |
-| `*-audit` | The end-of-day audit | End-of-day audit result with ✅ / ❌ per part (stocks, options), audit reminders. A share mismatch found during the day (reconciliation) and its recovery post in critical |
+| `*-audit` | The end-of-day audit | End-of-day audit result (passed, or failed with its problems in plain words), audit reminders. A share mismatch found during the day (reconciliation) and its recovery post in critical |
 | `*-health` | Look **today**, not now | Cycle overruns, data-quality warnings, database 80% full, a strategy skipped at startup (critical when it holds open positions), a ticker marked not tradable, restart reason, a strategy failing on a ticker, failed candle fetches and data checks, features, the entry model, the latest-price state, order facts, shadow labeler failures |
-| `*-routine` | Normal daily rhythm | Market open / close status, the watchlist after each screener run (open and +15 min), the startup message (mode, environment, data plan, code version), a strategy's mode changed ("Strategy momentum switched from shadow to live.") |
-| `*-<asset>-trades` | Real trades, **hourly digest** (`DIGEST_MINUTES`) | "Trades 10:00-11:00 ET / momentum: 3 buys, 2 sells, 1 open / Not taken: momentum: 2 cooldown". Signals risk or the pre-order review turned down are counted by skip reason in the digest. Manual trades and option fills also post right away |
-| `*-<asset>-shadowing` | Shadow signals, **hourly digest** | "Shadow signals 10:00-11:00 ET / momentum: 14 buys, 9 sells" |
-| `*-<asset>-summary-trades` | Daily, after the close, once the day's audit ran (or at `SUMMARY_LATEST_TIME` with a note) | Per strategy: fills, positions closed, wins, P/L; then the rate-limit peak, data checks and the day's events (restarts, failed jobs, halts, kill switch, mode changes) |
-| `*-<asset>-summary-shadow` | Daily, after the close, once the labeler ran (or at `SUMMARY_LATEST_TIME` with a note) | Per strategy: shadow buys, won / lost / waiting / off the list, and how each ended (take profit, stop loss, end of day) |
+| `*-routine` | Normal daily rhythm | Market open / close status, the watchlist after each screener run (open and +15 min), the startup message ("Bot started: paper account, delayed data"), a strategy's mode changed ("momentum switched from shadow to live") |
+| `*-<asset>-trades` | Real trades, **hourly digest** (`DIGEST_MINUTES`) | "Trades from 10:00 AM to 11:00 AM ET / momentum: 3 buys, 2 sells; 1 position open now / Not bought: / - momentum: AAPL x2 (Account holds the maximum positions)". Signals risk or the pre-order review turned down are listed by reason, with at most 3 tickers each. Manual trades and option fills also post right away |
+| `*-<asset>-shadowing` | Shadow signals, **hourly digest** | "Shadow signals from 10:00 AM to 11:00 AM ET / momentum: 14 buys, 9 sells" |
+| `*-<asset>-summary-trades` | Daily, after the close, once the day's audit ran (or at `SUMMARY_LATEST_TIME` with a note) | Per strategy: buys, sells, positions closed, wins, P/L; then the data warnings and the day's events (restarts, failed jobs, halts, kill switch, mode changes) |
+| `*-<asset>-summary-shadow` | Daily, after the close, once the labeler ran (or at `SUMMARY_LATEST_TIME` with a note) | Per strategy: shadow buys, won / lost / waiting / not scored |
 | `dev-all` | Everything except critical, on dev | All of the above, in one place |
 
 **The rule behind `critical`:** if a message there doesn't need action right now, it belongs somewhere else. A channel that cries wolf gets muted, and then the real emergency is missed.
@@ -113,7 +113,7 @@ One row per alert the redesigned bot sends. "Recovery" says whether a matching "
 | The watchlist (a failed screen or save), loaded (the day's strategy versions, entry model and risk limits), labeler, digests, summaries, mode check or live budget check job failed | `app.run_job` (`Job.channel`) | health | yes |
 | The data API budget caps the watchlist (the estimate counts the list plus `MAX_OPEN_POSITIONS` held tickers) | `app` data_budget job | critical | no (once per start, again at each start while it holds) |
 | The data API budget couldn't be worked out | `app.run_job` (`data_budget`) | health | yes |
-| A saved screener run had most of its candidates fail (or, after the first run, have no relative volume) or some run out of time ("Screener run N: ...") | `app` watchlist job (`BotState.watch`) | health | yes ("Screener runs are clean again") |
+| A saved screener run had most of its candidates fail (or, after the first run, have no relative volume) or some run out of time ("Screener: 12 of 40 stocks couldn't be checked ...") | `app` watchlist job (`BotState.watch`) | health | yes ("Screener: the last run checked its stocks without trouble.") |
 | Startup found problems (settings, routing) | `app.startup` | critical | no (once per start) |
 | A strategy skipped at startup | `app` strategies job | health; critical if it holds open positions or has a buy still working | no (once per start) |
 | A runnable strategy has no `strategies` row, so its `strategy_loaded` isn't saved | `app` loaded job | health | no (once per trading day) |
@@ -155,7 +155,7 @@ POST https://discord.com/api/v10/channels/<channel_id>/messages
 Authorization: Bot <token>
 Content-Type: application/json
 
-{"content": "[LIVE][DAY] momentum bought 10 ABCD at 4.12"}
+{"content": "[trades] [live] Manual trade recorded: buy 3 AAPL @ 5.01"}
 ```
 
 **Routing table.** A table in the bot's settings maps *(environment, message kind, asset type)* → channel ID. To move a kind of message to another channel, change one line there; no code changes.

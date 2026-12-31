@@ -13,9 +13,9 @@ from zoneinfo import ZoneInfo
 from config.constants import UNKNOWN_ORDER_WAIT_SECONDS
 from data import NEW_YORK
 from logger import trades_log
-from notifications import feed
+from notifications import et_day, et_time, feed
 from storage.connections import is_duplicate_error
-from storage.fills import (TICKER_LENGTH, UNTRACKED_PREFIX, add_to_position, close_position, fill_seen,
+from storage.fills import (UNTRACKED_PREFIX, add_to_position, close_position, fill_seen,
                            find_order_row, fits_ticker, get_entry_defaults, get_last_sell,
                            get_open_positions_for_ticker, get_order_position, get_position, get_position_totals,
                            get_strategy_id, insert_position, insert_trade, lock_open_positions_for_ticker,
@@ -30,10 +30,21 @@ LATE_REJECTION = "Rejected by Alpaca after it was accepted (the stream gives no 
 FILL_ID_INDEX = "uq_trades_alpaca_fill_id"
 
 class Alert(NamedTuple):
-    """One message to send after the commit: kind and asset as notifications.send takes them"""
+    """One message to send after the commit: kind and asset as notifications.send takes them, detail for the log"""
     kind: str
     message: str
     asset: str | None = None
+    detail: str | None = None
+
+    def post(self, notify):
+        """Log the detail, if any, then send the message
+
+        Parameters:
+            notify (callable): Sends (kind, message, asset, detail) like notifications.send
+        """
+        if self.detail is not None:
+            trades_log.warning(self.detail)
+        notify(self.kind, self.message, self.asset, detail=self.detail)
 
 @dataclass
 class HandleResult:
@@ -81,11 +92,12 @@ def _settle_late_buy(conn, position_id: int, update, alerts: list, now: datetime
         trades_log.info(f"Closed position {position_id} ({update.ticker}): its last buy fill arrived after the sell")
     elif status == "closed" and totals["shares_held"] > 0:
         closing = reopen_position(conn, position_id, now)
-        what = ("The bot sells them in its next cycle while the market is open." if closing else
-                "The bot only sells them when it next closes the position, so check them now.")
-        alerts.append(Alert("critical", f"Position {position_id} ({update.ticker}) is open again with "
-                                   f"{totals['shares_held']} shares: a buy fill arrived after it closed. They may have "
-                                   f"no stop at Alpaca. {what}"))
+        what = "The bot sells them while the market is open." if closing else "Check Alpaca now."
+        alerts.append(Alert("critical", f"{update.ticker} is open again with {totals['shares_held']} shares: a buy "
+                                        f"filled after the position closed. They may have no stop. {what}",
+                            detail=f"Position {position_id} ({update.ticker}) is open again with "
+                                   f"{totals['shares_held']} shares: buy fill {update.execution_id} arrived after it "
+                                   "closed"))
 
 def _record_buy_fill(conn, order: dict, update, alerts: list, now: datetime):
     """Save the trade under the order's position, opened by its first fill and added to by later ones"""
@@ -116,17 +128,20 @@ def _position_for_manual_sell(conn, order: dict, update, alerts: list) -> int | 
     lock_open_positions_for_ticker(conn, order["ticker_id"])
     positions = get_open_positions_for_ticker(conn, order["ticker_id"])
     if not positions:
-        alerts.append(Alert("critical", f"Manual sell of {update.fill_quantity} {update.ticker} "
-                                   f"({update.alpaca_order_id}), but no open position holds {update.ticker}. "
-                                   "Not recorded as a trade; fix by hand."))
+        alerts.append(Alert("critical", f"A manual sell of {update.fill_quantity} {update.ticker} isn't recorded: the "
+                                        f"bot holds no {update.ticker}. Fix it by hand.",
+                            detail=f"Manual sell of {update.fill_quantity} {update.ticker} ({update.alpaca_order_id}) "
+                                   "not recorded as a trade: no open position holds it"))
         return None
     first = positions[0]
     if first["shares_held"] < update.fill_quantity:
-        alerts.append(Alert("critical", f"Manual sell of {update.fill_quantity} {update.ticker} "
-                                   f"({update.alpaca_order_id}) is more than position {first['position_id']} "
+        alerts.append(Alert("critical", f"A manual sell of {update.fill_quantity} {update.ticker} isn't recorded: it's "
+                                        f"more than one position holds. {update.ticker} buys are stopped. Fix it by "
+                                        "hand.",
+                            detail=f"Manual sell of {update.fill_quantity} {update.ticker} ({update.alpaca_order_id}) "
+                                   f"not recorded as a trade: it's more than position {first['position_id']} "
                                    f"({first['strategy']}, {first['shares_held']} shares) holds, so it spans "
-                                   "positions. Not recorded as a trade; fix by hand. Buys stay blocked until the "
-                                   "share counts match."))
+                                   "positions. Buys stay blocked until the share counts match"))
         return None
     return first["position_id"]
 
@@ -139,15 +154,17 @@ def _record_sell_fill(conn, order: dict, update, alerts: list):
             return "unresolved"
         set_order_position(conn, order["order_id"], position_id)
     if position_id is None:
-        alerts.append(Alert("critical", f"Sell fill for {order['client_order_id']} ({update.fill_quantity} "
-                                   f"{update.ticker}) has no position to close. Not recorded as a trade; "
-                                   "fix by hand."))
+        alerts.append(Alert("critical", f"A sell of {update.fill_quantity} {update.ticker} isn't recorded: it has no "
+                                        "position to close. Fix it by hand.",
+                            detail=f"Sell fill for {order['client_order_id']} ({update.fill_quantity} {update.ticker}) "
+                                   "not recorded as a trade: no position to close"))
         return "unresolved"
     exit_reason = order["exit_reason"]
     if exit_reason is None:
-        alerts.append(Alert("critical", f"Sell fill for {order['client_order_id']} ({update.fill_quantity} "
-                                   f"{update.ticker}) has no exit_reason on its order. Not recorded as a trade; "
-                                   "fix by hand."))
+        alerts.append(Alert("critical", f"A sell of {update.fill_quantity} {update.ticker} isn't recorded: its order "
+                                        "doesn't say why it sold. Fix it by hand.",
+                            detail=f"Sell fill for {order['client_order_id']} ({update.fill_quantity} {update.ticker}) "
+                                   "not recorded as a trade: no exit_reason on its order"))
         return "unresolved"
 
     lock_position(conn, position_id)
@@ -163,23 +180,26 @@ def _record_sell_fill(conn, order: dict, update, alerts: list):
         close_position(conn, position_id, update.event_at, exit_reason, realized_pnl)
         trades_log.info(f"Closed position {position_id} ({update.ticker}, {exit_reason}): {realized_pnl:+.2f}")
     elif totals["shares_held"] < 0:
-        alerts.append(Alert("critical", f"Position {position_id} ({update.ticker}) now shows "
-                                   f"{totals['shares_held']} shares after selling {update.fill_quantity}. "
-                                   "More was sold than bought; check it by hand."))
+        alerts.append(Alert("critical", f"More {update.ticker} was sold than bought. Check Alpaca.",
+                            detail=f"Position {position_id} ({update.ticker}) now shows {totals['shares_held']} shares "
+                                   f"after selling {update.fill_quantity}"))
     return "handled"
 
 def _status_alerts(conn, order: dict, update, alerts: list):
     """Add alerts for a late rejection the row doesn't have yet or a bracket leg that expired with its position open"""
     if update.event_type == "rejected" and order["status"] == "rejected" and order["reject_reason"] is None:
         save_rejection(conn, order["order_id"], LATE_REJECTION)
-        alerts.append(Alert("critical", f"Order {order['client_order_id']} ({update.side} {update.ticker}) was "
-                                   "rejected by Alpaca after it was accepted."))
+        alerts.append(Alert("critical", f"Alpaca rejected an order after accepting it: {order['strategy']} "
+                                        f"{update.side} {update.ticker}.",
+                            detail=f"Order {order['client_order_id']} was rejected by Alpaca after it was accepted"))
     if (update.status == "expired" and order["parent_order_id"] is not None and order["position_id"] is not None
             and get_position(conn, order["position_id"])["status"] == "open"):
         protection = "target" if order["order_type"] == "limit" else "stop"
-        alerts.append(Alert("critical", f"The {order['order_type']} leg of position {order['position_id']} "
+        alerts.append(Alert("critical", f"{update.ticker} ({order['strategy']}) is still open but its {protection} "
+                                        "expired. Check Alpaca.",
+                            detail=f"The {order['order_type']} leg of position {order['position_id']} "
                                    f"({update.ticker}) expired while the position is still open: it has no "
-                                   f"{protection} at Alpaca now."))
+                                   f"{protection} at Alpaca now"))
 
 def handle_update(conn, update, now: datetime, wait_seconds: int = UNKNOWN_ORDER_WAIT_SECONDS) -> HandleResult:
     """Apply one TradeUpdate to orders, trades and positions
@@ -231,25 +251,42 @@ def handle_update(conn, update, now: datetime, wait_seconds: int = UNKNOWN_ORDER
         if outcome == "handled" and update.filled_price is None:
             set_order_price_from_trades(conn, order["order_id"])
         if outcome == "handled" and update.is_cut:
-            alerts.append(Alert("critical", f"A {update.side} fill of {update.exact_quantity} {update.ticker} is "
-                                       f"recorded as {update.fill_quantity} (fill {update.execution_id}): the bot "
-                                       "keeps whole shares, adding up the parts of one order. Check the rest by hand."))
+            alerts.append(Alert("critical", f"A {update.side} of {update.exact_quantity} {update.ticker} is recorded "
+                                            f"as {update.fill_quantity}: the bot keeps whole shares. Check the "
+                                            "rest by hand.",
+                                detail=f"Fill {update.execution_id} of {update.exact_quantity} {update.ticker} is "
+                                       f"recorded as {update.fill_quantity} whole shares"))
     _status_alerts(conn, order, update, alerts)
     return HandleResult(outcome, alerts)
 
-def _untracked_alert(update, reason: str) -> str:
+def event_name(update) -> str:
+    """Return an update as messages name it
+
+    Parameters:
+        update (TradeUpdate): What Alpaca reported
+
+    Returns:
+        e.g. "a partial fill of AAPL"; "an order update for AAPL" when it isn't a fill
+    """
+    if update.is_fill:
+        return f"a {'partial fill' if update.event_type == 'partial_fill' else 'fill'} of {update.ticker}"
+    return f"an order update for {update.ticker}"
+
+def _untracked_alert(update, reason: str) -> Alert:
     """Return the alert for a fill kept raw only, with what the owner needs to find it"""
-    at = f" at {update.event_at:%Y-%m-%d %H:%M} UTC" if update.event_at else ""
-    return (f"A {update.side} fill of {update.exact_quantity} {update.ticker} at {update.fill_price}{at} (order "
-            f"{update.alpaca_order_id}, fill {update.execution_id}) can't be recorded: {reason}. Saved raw in "
-            "broker_events; check it by hand.")
+    at = f" from {et_day(update.event_at)}, {et_time(update.event_at)}," if update.event_at else ""
+    return Alert("critical", f"A {update.side} of {update.exact_quantity} {update.ticker}{at} isn't recorded: "
+                             f"{reason}. Check it by hand.",
+                 detail=f"A {update.side} fill of {update.exact_quantity} {update.ticker} at {update.fill_price} "
+                        f"(order {update.alpaca_order_id}, fill {update.execution_id}) can't be recorded: {reason}. "
+                        "Saved raw in broker_events")
 
 def _untracked_reason(update) -> str | None:
     """Return why an update can only be kept raw: the bot records whole shares of stocks; None when it can be"""
     if update.ticker is not None and not fits_ticker(update.ticker):
-        return f"the bot trades stocks and the symbol is longer than {TICKER_LENGTH} characters (an option)"
+        return "the bot only trades stocks, and this looks like an option"
     if update.is_fill and update.fill_quantity == 0:
-        return "the bot records whole shares and this doesn't complete one"
+        return "the bot keeps whole shares and this doesn't complete one"
     return None
 
 def _keep_untracked(conn, update, save_raw: bool, reason: str) -> HandleResult:
@@ -270,7 +307,7 @@ def _keep_untracked(conn, update, save_raw: bool, reason: str) -> HandleResult:
                        f"{reason}")
     if not update.is_fill or already_seen:
         return HandleResult("untracked")
-    return HandleResult("untracked", [Alert("critical", _untracked_alert(update, reason))])
+    return HandleResult("untracked", [_untracked_alert(update, reason)])
 
 def process_update(conn, update, now: datetime, save_raw: bool = True,
                    wait_seconds: int = UNKNOWN_ORDER_WAIT_SECONDS) -> HandleResult:
@@ -311,9 +348,10 @@ def process_update(conn, update, now: datetime, save_raw: bool = True,
             return HandleResult("duplicate")
         trades_log.error(f"Couldn't handle {update.event_type} for {update.alpaca_order_id} ({update.ticker}): "
                          f"{type(error).__name__}: {error}")
-        return HandleResult("failed", [Alert("critical", f"Couldn't handle a {update.event_type} for {update.ticker} "
-                                                    f"({update.alpaca_order_id}): {error}. Saved raw; "
-                                                    "retried every minute.")])
+        return HandleResult("failed", [Alert("critical", f"Couldn't record {event_name(update)}. It's saved, and the "
+                                                         "bot retries every minute.",
+                                             detail=f"Couldn't handle a {update.event_type} for {update.ticker} "
+                                                    f"({update.alpaca_order_id}): {error}")])
     if result.outcome not in ("handled", "duplicate"):
         trades_log.info(f"{update.event_type} for {update.alpaca_order_id} ({update.ticker}): {result.outcome}")
     return result

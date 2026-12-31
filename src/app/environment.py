@@ -56,6 +56,11 @@ class Environment:
         return "dev" if self.name in DEV_ENVIRONMENTS else self.trading_mode
 
     @property
+    def tag(self) -> str:
+        """How every Discord message names it: dev or test, else paper or live"""
+        return self.name if self.name in DEV_ENVIRONMENTS else self.trading_mode
+
+    @property
     def label(self) -> str:
         """How startup rows and messages name it, e.g. "dev (paper)" """
         return f"{self.name} ({self.trading_mode})"
@@ -201,10 +206,8 @@ def refuse(process: str, error: IdentityError, *, notify=partial(send, "critical
             says it's the only record
         exit (callable): How to exit, like sys.exit
     """
-    message = (f"Noctis {process} refused to start: {error}. Nothing was written to the database; fix the setting and "
-               "start it again.")
-    health_log.critical(message)
-    if not notify(message):
+    health_log.critical(f"Noctis {process} refused to start: {error}. Nothing was written to the database")
+    if not notify(f"The {process.replace('_', ' ')} didn't start: {error}. Fix the setting and start it again."):
         health_log.error("The refusal alert wasn't posted to Discord; this log is its only record")
     exit(REFUSED_EXIT_CODE)
 
@@ -232,8 +235,9 @@ def _prepare_refusal_alert(process: str, name: str, error: IdentityError, config
     try:
         if not credentials.is_configured():
             configure(name, REFUSAL_SECRETS_SOURCES[name])
-        configure_notifications(refusal_channel(name, error), credentials.get("DISCORD_BOT_TOKEN"), DISCORD_ROUTES,
-                                process=process, save_failed=False)
+        channel = refusal_channel(name, error)
+        configure_notifications(channel, credentials.get("DISCORD_BOT_TOKEN"), DISCORD_ROUTES, process=process,
+                                label=name if name in DEV_ENVIRONMENTS else channel, save_failed=False)
     except Exception as failure:
         health_log.error(f"Couldn't set up the refusal alert ({type(failure).__name__}: {failure}); the refusal is "
                          "only logged", exc_info=failure)

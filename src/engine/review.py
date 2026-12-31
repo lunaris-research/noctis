@@ -89,13 +89,13 @@ def _record_prices(conn, facts, watch: ChangeLog, alert, result: "ReviewRun"):
     except Exception as error:
         problem = error
     else:
-        watch.recovered("price_state", "The latest-price state is recorded again.", alert)
+        watch.recovered("price_state", "The bot can save whether latest prices work again.", alert)
         return
     rollback_quietly(conn, "the latest-price state")
     result.errors += 1
-    message = (f"Couldn't record the latest-price state: {type(problem).__name__}: {problem}. Signals are still "
-               "reviewed. It's checked again at the next buy signal.")
-    if watch.failed("price_state", message, alert):
+    if watch.failed("price_state", "Couldn't save whether latest prices work. Signals are still checked.", alert,
+                    detail=f"Couldn't record the latest-price state: {type(problem).__name__}: {problem}. It's checked "
+                           "again at the next buy signal."):
         health_log.error("Recording the latest-price state failed", exc_info=problem)
 
 class _OrderStepFailed(Exception):
@@ -104,9 +104,9 @@ class _OrderStepFailed(Exception):
 def _what_happens(side: str, acted: bool, resend: bool) -> str:
     """Say what becomes of a signal that failed, for its alert"""
     if acted:
-        return ("the exit sweep retries it" if side == "sell"
-                else "its order may be at Alpaca; the rest of this cycle's buys are blocked")
-    return "this sell goes out without the review" if resend else "this one waits for the strategy's next signal"
+        return ("The bot retries the sale." if side == "sell"
+                else "Its order may be at Alpaca, so other buys wait for the next cycle. Check Alpaca.")
+    return "The sell goes out without its checks." if resend else "It waits for the strategy's next signal."
 
 def review_candidates(conn, data_client, candidates: list, context: RiskContext, *, now: datetime, calendar: dict,
                       profile: dict, stamp: SignalStamp, failed_writes: set, watch: ChangeLog, alert,
@@ -168,7 +168,7 @@ def review_candidates(conn, data_client, candidates: list, context: RiskContext,
         except Exception as error:
             problem, acted = error, False
         else:
-            message = f"{candidate.strategy} {signal.ticker} signals are reviewed again."
+            message = f"{candidate.strategy}'s {signal.ticker} signals work again."
             kinds = ("review", "sell") if signal.side == "sell" else ("review",)
             for kind in kinds:
                 watch.recovered(SignalKey(kind, candidate.strategy, signal.ticker), message, alert)
@@ -176,10 +176,10 @@ def review_candidates(conn, data_client, candidates: list, context: RiskContext,
         rollback_quietly(conn, f"the review of {candidate.strategy} {signal.ticker}")
         result.errors += 1
         resend = signal.side == "sell" and not acted and fallback is not None
-        message = (f"Couldn't review {candidate.strategy} {signal.side} {signal.ticker}: "
-                   f"{type(problem).__name__}: {problem}. The other signals still go through; "
-                   f"{_what_happens(signal.side, acted, resend)}.")
-        if watch.failed(key, message, alert):
+        what = _what_happens(signal.side, acted, resend)
+        if watch.failed(key, f"A signal failed: {candidate.strategy} {signal.side} {signal.ticker}. {what}", alert,
+                        detail=f"Couldn't review {candidate.strategy} {signal.side} {signal.ticker}: "
+                               f"{type(problem).__name__}: {problem}. {what}"):
             health_log.error(f"Review of {candidate.strategy} {signal.ticker} failed", exc_info=problem)
         if acted:
             return context.with_failed_write(ORDER_WRITE)

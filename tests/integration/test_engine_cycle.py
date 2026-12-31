@@ -22,6 +22,9 @@ from engine_samples import (Buyer, FakeDataClient, Faulty, HalfHourBuyer, Record
 from exit_samples import bracket_position
 from risk_samples import FakeBroker, add_strategy, as_admin, open_position
 
+DATABASE_DOWN = ("The bot can't reach the database, so it can't buy or sell. Stops and targets at Alpaca still work. "
+                 "It retries every minute.")
+
 FACTS_SQL = "SELECT o.strategy_id, t.ticker, o.side FROM orders"
 """The first statement building the order facts runs"""
 
@@ -93,11 +96,8 @@ def test_risk_snapshot_outage_alerts_once_and_the_rest_of_the_cycle_runs(bot_con
 
     assert (ran_while_down, first.errors) == (["AAPL"], 1)
     assert (failed_while_down, state.reconciliation_watch.failed_checks) == (2, 0)
-    assert notes.sent == [
-        ("critical", "Risk snapshot unavailable: Couldn't build the risk snapshot: No answer from Alpaca: read timed "
-                     "out. Buys are blocked; exits and sells still run."),
-        ("critical", "Risk snapshot is back; buys can go out again."),
-    ]
+    assert notes.sent == [("critical", "The risk check can't run. Buying stopped; sells still work."),
+                          ("critical", "The risk check works again. That no longer stops buys.")]
 
 def test_database_unreachable_at_the_start_alerts_once_and_still_resends(bot_conn):
     """Alert once while the database can't be reached, report the error, still resend; alert once when it's back"""
@@ -111,11 +111,8 @@ def test_database_unreachable_at_the_start_alerts_once_and_still_resends(bot_con
     run_cycle(inputs(CycleConnection(bot_conn), {}, notes=notes, retries=retries), state)
 
     assert (first.errors, first.tickers_checked, retries) == (1, 0, [1, 1, 1])
-    assert notes.sent == [
-        ("critical", "Couldn't reach the database: ('08001', 'Login timeout expired'). Nothing runs this cycle, "
-                     "exits included; the next tick retries."),
-        ("critical", "Database connection is back."),
-    ]
+    assert notes.sent == [("critical", DATABASE_DOWN),
+                          ("critical", "The bot reaches the database again.")]
 
 def test_connection_lost_mid_cycle_ends_the_cycle_closes_it_and_alerts_once(bot_conn):
     """End the cycle when the connection drops partway, still close it and resend, and alert the outage once"""
@@ -128,8 +125,7 @@ def test_connection_lost_mid_cycle_ends_the_cycle_closes_it_and_alerts_once(bot_
     run_cycle(inputs(conn, {"recorder": recorder}, notes=notes, retries=retries), state)
 
     assert (first.errors, recorder.seen, conn.closed, retries) == (1, {}, 2, [1, 1])
-    assert notes.sent == [("critical", "Lost the database connection mid-cycle: ('08S01', 'Communication link "
-                                       "failure'). The cycle ended; the next tick retries.")]
+    assert notes.sent == [("critical", DATABASE_DOWN)]
 
 def test_bug_in_one_step_alerts_once_and_the_exits_still_run(bot_conn, monkeypatch):
     """Keep running the cycle's later steps (exits above all) when reconcile hits a bug, alerting it once"""
@@ -146,7 +142,9 @@ def test_bug_in_one_step_alerts_once_and_the_exits_still_run(bot_conn, monkeypat
     run_cycle(inputs(conn, {}, notes=notes), state)
 
     assert (first.errors, exits) == (1, [1, 1])
-    assert notes.sent == [("critical", "Cycle step reconcile failed: RuntimeError: boom. The other steps still run.")]
+    assert notes.sent == [("critical",
+                           "Part of the bot's cycle failed: comparing shares with Alpaca. Everything else still "
+                           "runs.")]
 
 def test_nothing_is_reviewed_or_saved_without_a_risk_snapshot(bot_conn):
     """Save no signal while the snapshot is down: buys can't be decided"""
@@ -157,7 +155,7 @@ def test_nothing_is_reviewed_or_saved_without_a_risk_snapshot(bot_conn):
                      broker=FakeBroker(error=True), notes=notes), seen_before())
 
     alerts = [message[:26] for _, message in notes.sent]
-    assert (saved_signals(bot_conn), alerts) == ([], ["Risk snapshot unavailable:"])
+    assert (saved_signals(bot_conn), alerts) == ([], ["The risk check can't run. "])
 
 def test_bug_reviewing_one_signal_alerts_once_and_the_others_are_saved(bot_conn):
     """Keep saving the other signals when reviewing one raises, and alert that one once"""
@@ -169,9 +167,7 @@ def test_bug_reviewing_one_signal_alerts_once_and_the_others_are_saved(bot_conn)
                               data_client=priced("AAPL"), notes=notes), seen_before())
 
     assert ([row[0] for row in saved_signals(bot_conn)], report.errors) == (["buyer"], 1)
-    assert notes.sent == [("critical", "Couldn't review swinger buy AAPL: ValueError: No order checks for holding "
-                                       "type 'swing'. Expected one of ['day']. The other signals still go through; "
-                                       "this one waits for the strategy's next signal.")]
+    assert notes.sent == [("critical", "A signal failed: swinger buy AAPL. It waits for the strategy's next signal.")]
 
 def test_order_facts_unavailable_reviews_nothing_and_alerts_once(bot_conn):
     """Review and save no buy when the open orders can't be read for the facts, and alert it once"""
@@ -183,7 +179,7 @@ def test_order_facts_unavailable_reviews_nothing_and_alerts_once(bot_conn):
     run_cycle(inputs(conn, {"buyer": Buyer()}, data_client=priced("AAPL"), notes=notes), seen_before())
 
     assert (saved_signals(bot_conn), [message[:38] for _, message in notes.sent]) == \
-        ([], ["Order facts unavailable: Couldn't read"])
+        ([], ["The checks before a buy can't run, so "])
 
 def test_strategy_is_told_every_share_it_holds_across_positions(bot_conn):
     """Add up a strategy's positions in one ticker: two positions of 5 and 3 shares are 8 held"""
@@ -206,7 +202,7 @@ def test_failed_risk_event_record_keeps_the_snapshot(bot_conn):
     run_cycle(inputs(CycleConnection(bot_conn, "INSERT INTO bot_events", denied), {"recorder": Recorder()},
                      broker=FakeBroker(equity="940", last_equity="1000"), notes=notes), seen_before())
 
-    assert [message[:38] for _, message in notes.sent] == ["Cycle step risk_events failed: Program"]
+    assert [message[:38] for _, message in notes.sent] == ["Part of the bot's cycle failed: saving"]
 
 def test_failed_step_asks_for_a_rollback(bot_conn, monkeypatch):
     """Roll back what a failed step left open, so the next step's commit can't save half of it"""
@@ -264,7 +260,7 @@ def test_signal_failure_that_stops_recurring_alerts_again_next_time(bot_conn):
         run_cycle(inputs(CycleConnection(bot_conn), {"swinger": flaky}, data_client=client, notes=notes,
                          now=ny(f"2026-11-25 {minute}").to_pydatetime()), state)
 
-    assert [message[:31] for _, message in notes.sent] == ["Couldn't review swinger buy AAP"] * 2
+    assert [message[:32] for _, message in notes.sent] == ["A signal failed: swinger buy AAP"] * 2
 
 def test_bug_handling_the_signals_is_a_failed_step_and_the_cycle_still_finishes(bot_conn, monkeypatch):
     """Treat a bug building the signals' stamp as a failed step: alerted once, counted, and the cycle finishes"""
@@ -279,7 +275,7 @@ def test_bug_handling_the_signals_is_a_failed_step_and_the_cycle_still_finishes(
                               retries=retries), seen_before())
 
     assert (report.errors, retries) == (1, [1])
-    assert notes.sent == [("critical", "Cycle step signals failed: RuntimeError: boom. The other steps still run.")]
+    assert notes.sent == [("critical", "Part of the bot's cycle failed: handling signals. Everything else still runs.")]
 
 def test_bug_building_the_snapshot_is_counted_once(bot_conn, monkeypatch):
     """Count a bug in the snapshot step as one error, not one for the bug and one more for the missing snapshot"""
@@ -315,7 +311,7 @@ def test_connection_lost_reading_the_order_facts_ends_the_cycle(bot_conn):
               seen_before())
 
     alerts = [message[:38] for _, message in notes.sent]
-    assert (alerts, broker.sells()) == (["Lost the database connection mid-cycle"], [])
+    assert (alerts, broker.sells()) == (["The bot can't reach the database, so i"], [])
 
 def test_bug_opening_the_connection_alerts_once_and_still_resends(bot_conn):
     """Treat a bug opening the connection like an unreachable database: counted, alerted once, still resent"""
@@ -328,8 +324,7 @@ def test_bug_opening_the_connection_alerts_once_and_still_resends(bot_conn):
     run_cycle(inputs(None, {}, notes=notes, retries=retries, connect=broken), state)
 
     assert (first.errors, retries) == (1, [1, 1])
-    assert notes.sent == [("critical", "Couldn't open the database connection: RuntimeError: boom. Nothing runs this "
-                                       "cycle, exits included; the next tick retries.")]
+    assert notes.sent == [("critical", DATABASE_DOWN)]
 
 def test_failed_price_state_record_alerts_once(bot_conn):
     """Alert once while saving the latest-price outage keeps failing, not every cycle"""
@@ -342,9 +337,8 @@ def test_failed_price_state_record_alerts_once(bot_conn):
         run_cycle(inputs(CycleConnection(bot_conn, "INSERT INTO bot_events", denied), {"buyer": Buyer()},
                          data_client=data_client, notes=notes, now=at(time)), state)
 
-    recorded = [(kind, message.endswith("It's checked again at the next buy signal.")) for kind, message in notes.sent
-                if message.startswith("Couldn't record the latest-price")]
-    assert recorded == [("health", True)]
+    recorded = [kind for kind, message in notes.sent if message.startswith("Couldn't save whether latest prices")]
+    assert recorded == ["health"]
 
 def test_errors_of_signals_before_a_failed_signals_step_are_counted(bot_conn, monkeypatch):
     """Count a sell that failed before the signals step itself failed: two errors, not one"""
@@ -390,7 +384,7 @@ def test_failure_of_a_strategy_switched_off_alerts_again_when_it_comes_back(bot_
         run_cycle(inputs(CycleConnection(bot_conn), {"faulty": Faulty()}, data_client=priced("AAPL", "MSFT"),
                          notes=notes, watchlist=("AAPL", "MSFT"), now=at(time)), state)
 
-    failed = [kind for kind, message in notes.sent if message.startswith("faulty failed on 1 ticker: MSFT")]
+    failed = [kind for kind, message in notes.sent if message.startswith("faulty failed on MSFT")]
     assert failed == ["health", "health"]
 
 FOUR_TICKS = (("10:15:30", "shadow"), ("10:30:30", "shadow"), ("10:45:30", "off"), ("11:00:30", "shadow"))
@@ -407,7 +401,7 @@ def test_time_frame_failure_is_kept_while_active_and_closed_when_no_strategy_use
         run_cycle(inputs(CycleConnection(bot_conn), {"half_hour": HalfHourBuyer()}, data_client=down, notes=notes,
                          now=at(time)), state)
 
-    fetches = [kind for kind, message in notes.sent if message.startswith("Couldn't fetch 30Min candles")]
+    fetches = [kind for kind, message in notes.sent if message.startswith("Couldn't get 30Min candles")]
     assert fetches == ["health", "health"]
 
 def test_signal_failure_is_kept_while_active_and_closed_when_its_strategy_is_switched_off(bot_conn):
@@ -421,7 +415,7 @@ def test_signal_failure_is_kept_while_active_and_closed_when_its_strategy_is_swi
         run_cycle(inputs(CycleConnection(bot_conn), {"swinger": Flaky()}, data_client=client, notes=notes,
                          now=at(time)), state)
 
-    reviews = [kind for kind, message in notes.sent if message.startswith("Couldn't review swinger buy AAPL")]
+    reviews = [kind for kind, message in notes.sent if message.startswith("A signal failed: swinger buy AAPL")]
     assert reviews == ["critical", "critical"]
 
 def test_order_facts_outage_alerts_once_and_recovers_once(bot_conn):
@@ -438,8 +432,8 @@ def test_order_facts_outage_alerts_once_and_recovers_once(bot_conn):
     for time, conn in ticks:
         run_cycle(inputs(conn, {"buyer": Buyer()}, data_client=client, notes=notes, now=at(time)), state)
 
-    facts = [(kind, message[:28]) for kind, message in notes.sent if message.startswith("Order facts")]
-    assert facts == [("health", "Order facts unavailable: Cou"), ("health", "Order facts are back; buys a")]
+    facts = [(kind, message[:28]) for kind, message in notes.sent if message.startswith("The checks before a buy")]
+    assert facts == [("health", "The checks before a buy can'"), ("health", "The checks before a buy work")]
 
 def test_failing_data_check_is_remembered_between_ticks(bot_conn, monkeypatch):
     """Alert a failing data check once over two ticks"""
@@ -454,7 +448,7 @@ def test_failing_data_check_is_remembered_between_ticks(bot_conn, monkeypatch):
         state.last_candle["recorder"] = ny("2026-11-25 10:00")
         run_cycle(inputs(CycleConnection(bot_conn), {"recorder": Recorder()}, notes=notes), state)
 
-    assert [kind for kind, message in notes.sent if message.startswith("15Min data checks failed")] == ["health"]
+    assert [kind for kind, message in notes.sent if message.startswith("15Min price data checks failed")] == ["health"]
 
 def test_unused_time_frames_data_check_failures_are_closed_silently(bot_conn):
     """Forget a failing data check of a time frame no strategy uses any more, with no alert"""
@@ -479,8 +473,8 @@ def test_bug_forgetting_retired_failures_still_runs_the_exits(bot_conn, monkeypa
     report = run_cycle(inputs(CycleConnection(bot_conn), {}, broker=broker, notes=notes), seen_before())
 
     assert (broker.sells(), report.errors) == ([("AAPL", 10)], 1)
-    assert notes.sent == [("critical", "Cycle step forget_retired failed: RuntimeError: boom. The other steps still "
-                                       "run.")]
+    assert notes.sent == [("critical",
+                           "Part of the bot's cycle failed: clearing old problems. Everything else still runs.")]
 
 def test_connection_that_cannot_be_closed_still_reports_without_an_alert(bot_conn):
     """Log a connection that can't be closed and still return the report, with no alert"""
@@ -499,7 +493,7 @@ def test_strategy_failing_on_a_ticker_it_holds_alerts_critical(bot_conn):
     run_cycle(inputs(CycleConnection(bot_conn), {"faulty": Faulty()}, data_client=priced("AAPL", "MSFT"),
                      broker=FakeBroker(positions={"MSFT": 5}), notes=notes, watchlist=("AAPL",)), seen_before())
 
-    assert [kind for kind, message in notes.sent if message.startswith("faulty failed on 1 ticker: MSFT")] == \
+    assert [kind for kind, message in notes.sent if message.startswith("faulty failed on MSFT")] == \
         ["critical"]
 
 
@@ -514,9 +508,9 @@ def test_order_facts_recover_in_a_cycle_with_no_signal(bot_conn):
     reports = [run_cycle(inputs(conn, {"buyer": Buyer()}, data_client=priced("AAPL"), notes=notes, now=at(time)),
                          state) for time, conn in ticks]
 
-    facts = [kind for kind, message in notes.sent if message.startswith("Order facts")]
+    facts = [kind for kind, message in notes.sent if message.startswith("The checks before a buy")]
     assert facts == ["health", "health"]
-    assert notes.sent[-1] == ("health", "Order facts can be read again.")
+    assert notes.sent[-1] == ("health", "The checks before a buy work again.")
     assert [report.errors for report in reports] == [1, 1, 0]
 
 def test_order_facts_not_failing_are_not_checked_without_a_signal(bot_conn):
@@ -562,7 +556,7 @@ def test_order_facts_check_runs_after_a_failed_strategies_step(bot_conn, monkeyp
 
     run_cycle(inputs(CycleConnection(bot_conn), {"buyer": Buyer()}, notes=notes), failing_facts())
 
-    assert ("health", "Order facts can be read again.") in notes.sent
+    assert ("health", "The checks before a buy work again.") in notes.sent
 
 def test_off_strategy_with_a_held_ticker_buy_signal_saves_it_skipped_strategy_off(bot_conn):
     """Save an off strategy's buy signal on a ticker it holds skipped as strategy_off, with no order sent"""

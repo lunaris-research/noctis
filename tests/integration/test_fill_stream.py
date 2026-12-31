@@ -89,7 +89,7 @@ def sent():
 
 def make_stream(conn, sent, broker=None, connect=None):
     """Return a FillStream on conn whose notifications go to sent"""
-    def notify(kind, text, asset=None):
+    def notify(kind, text, asset=None, detail=None):
         sent.append((kind, text))
 
     return FillStream(broker or SilentBroker(), connect=connect or (lambda: conn), notify=notify, process="fill_stream")
@@ -114,14 +114,14 @@ def test_unreadable_message_is_kept_raw_and_alerted(bot_conn, sent):
     assert (saved.event_type, "something_new" in saved.raw_json) == ("something_new", True)
     assert [channel for channel, _ in sent] == ["critical"]
 
-def test_unreadable_message_that_cant_be_saved_says_so(sent):
+def test_unreadable_message_that_cant_be_saved_says_so(sent, caplog):
     """Say an unreadable message is only in the log when its raw row couldn't be saved, never that it was saved"""
     stream = make_stream(BrokenConnection(), sent)
 
     stream.handle_message({"event": "something_new", "execution_id": "x-1"})
 
     assert [channel for channel, _ in sent] == ["critical"]
-    assert "couldn't be saved" in sent[0][1] and "saved raw" not in sent[0][1]
+    assert "couldn't be saved" in caplog.text and "saved raw in broker_events" not in caplog.text
 
 def test_database_outage_alerts_and_keeps_listening(sent):
     """Alert and drop the connection instead of raising when the database is unreachable"""
@@ -131,7 +131,7 @@ def test_database_outage_alerts_and_keeps_listening(sent):
                                   fill_quantity=10, price="5.01"))
 
     assert stream.stream_conn is None
-    assert sent[0][0] == "critical" and "catch-up" in sent[0][1]
+    assert sent[0] == ("critical", "Couldn't save a fill of AAPL. The bot looks for it again every minute.")
 
 def test_broken_connection_that_wont_close_is_logged_and_dropped(sent, caplog):
     """Log a broken stream connection that fails to close, and still drop it so the next message opens a new one"""
@@ -147,10 +147,20 @@ def test_each_alert_is_sent_once_per_run(sent):
     """Send a repeated alert (a fill retried every minute) only the first time"""
     stream = make_stream(BrokenConnection(), sent)
 
-    stream.send_alerts([("critical", "same problem", None)])
-    stream.send_alerts([("critical", "same problem", None)])
+    stream.send_alerts([Alert("critical", "same problem")])
+    stream.send_alerts([Alert("critical", "same problem")])
 
     assert sent == [("critical", "same problem")]
+
+def test_alerts_with_one_text_but_another_detail_are_both_sent(sent):
+    """Send two fills' alerts that share their short text, and neither again when it repeats"""
+    stream = make_stream(BrokenConnection(), sent)
+    alerts = [Alert("critical", "Couldn't record a fill.", detail=f"fill exec-{number}") for number in (1, 2)]
+
+    stream.send_alerts(alerts)
+    stream.send_alerts(alerts)
+
+    assert sent == [("critical", "Couldn't record a fill.")] * 2
 
 def test_catch_up_that_finds_something_is_logged_as_a_bot_event(bot_conn, sent):
     """Write a fill_catch_up bot_events row with the stream's process when the catch-up recorded anything"""
@@ -177,7 +187,7 @@ def test_catch_up_that_fails_unexpectedly_rolls_back_and_alerts(bot_conn, sent, 
     make_stream(conn, sent).catch_up_once()
 
     assert conn.rollbacks == 1
-    assert sent == [("critical", "The fill stream's catch-up failed (RuntimeError: bug). It tries again every minute.")]
+    assert sent == [("critical", "The fill stream couldn't check for missed fills. It retries every minute.")]
     assert "Catch-up failed: RuntimeError: bug" in caplog.text
 
 def test_catch_up_without_the_database_says_it_tries_again(sent):
@@ -187,8 +197,7 @@ def test_catch_up_without_the_database_says_it_tries_again(sent):
 
     make_stream(None, sent, connect=down).catch_up_once()
 
-    assert sent == [("critical", "The fill stream can't reach the database for its catch-up "
-                                 "(OperationalError: ('08001', 'server not found')). It tries again every minute.")]
+    assert sent == [("critical", "The fill stream can't reach the database. It retries every minute.")]
 
 def test_catch_up_without_the_database_is_alerted_once_and_its_recovery_once(bot_conn, sent):
     """Alert a catch-up's database outage once, its return once, and again if it goes down again"""
@@ -206,9 +215,8 @@ def test_catch_up_without_the_database_is_alerted_once_and_its_recovery_once(bot
     for _ in range(4):
         stream.catch_up_once()
 
-    down = ("critical", "The fill stream can't reach the database for its catch-up "
-                        "(OperationalError: ('08001', 'server not found')). It tries again every minute.")
-    assert sent == [down, ("critical", "The fill stream's catch-up reaches the database again."), down]
+    down = ("critical", "The fill stream can't reach the database. It retries every minute.")
+    assert sent == [down, ("critical", "The fill stream reaches the database again."), down]
 
 def test_failing_catch_up_is_alerted_once_and_its_recovery_once(bot_conn, sent, monkeypatch):
     """Alert a failing catch-up once, its recovery once, and again if it fails again"""
@@ -226,8 +234,8 @@ def test_failing_catch_up_is_alerted_once_and_its_recovery_once(bot_conn, sent, 
     for _ in range(4):
         stream.catch_up_once()
 
-    failed = ("critical", "The fill stream's catch-up failed (RuntimeError: bug). It tries again every minute.")
-    assert sent == [failed, ("critical", "The fill stream's catch-up runs to the end again."), failed]
+    failed = ("critical", "The fill stream couldn't check for missed fills. It retries every minute.")
+    assert sent == [failed, ("critical", "The fill stream checks for missed fills again."), failed]
 
 def scripted(monkeypatch, *answers):
     """Make each catch-up raise or return the next answer (None for a run that finds nothing)"""
@@ -253,9 +261,8 @@ def connections(*answers):
 
     return connect
 
-DATABASE_DOWN = ("critical", "The fill stream can't reach the database for its catch-up "
-                             "(OperationalError: ('08001', 'server not found')). It tries again every minute.")
-RUN_FAILED = ("critical", "The fill stream's catch-up failed (RuntimeError: bug). It tries again every minute.")
+DATABASE_DOWN = ("critical", "The fill stream can't reach the database. It retries every minute.")
+RUN_FAILED = ("critical", "The fill stream couldn't check for missed fills. It retries every minute.")
 
 def test_catch_up_that_connects_but_fails_doesnt_say_the_database_is_back(bot_conn, sent, monkeypatch):
     """Say the database is back only after a catch-up runs to the end, not as soon as a connection opens"""
@@ -279,7 +286,7 @@ def test_alpaca_down_neither_alerts_nor_ends_a_catch_up_failure(bot_conn, sent, 
     stream.catch_up_once()
 
     assert after_alpaca_down == [RUN_FAILED]
-    assert sent == [RUN_FAILED, ("critical", "The fill stream's catch-up runs to the end again.")]
+    assert sent == [RUN_FAILED, ("critical", "The fill stream checks for missed fills again.")]
 
 def test_failing_again_after_the_database_returns_is_not_alerted_twice(bot_conn, sent, monkeypatch):
     """Stay quiet when a failing catch-up fails again once the database is back, and say once when both work"""
@@ -290,8 +297,8 @@ def test_failing_again_after_the_database_returns_is_not_alerted_twice(bot_conn,
     for _ in range(4):
         stream.catch_up_once()
 
-    assert sent == [RUN_FAILED, DATABASE_DOWN, ("critical", "The fill stream's catch-up reaches the database again."),
-                    ("critical", "The fill stream's catch-up runs to the end again.")]
+    assert sent == [RUN_FAILED, DATABASE_DOWN, ("critical", "The fill stream reaches the database again."),
+                    ("critical", "The fill stream checks for missed fills again.")]
 
 def test_catch_up_whose_connection_wont_close_logs_and_goes_on(bot_conn, sent, caplog):
     """Log a catch-up connection that fails to close instead of raising out of the catch-up loop"""
@@ -329,9 +336,8 @@ def test_catch_up_time_that_cannot_be_saved_has_its_own_alert_and_recovery(bot_c
 
     assert [text for _, text in sent] == [
         "found a fill",
-        f"The fill stream's catch-up works, but where it got to couldn't be saved (ProgrammingError: {denied}). The "
-        "next one asks Alpaca for the same fills again; no fill is lost.",
-        "Where the fill stream's catch-up got to is saved again."]
+        "The fill stream couldn't save how far it got. No fill is lost.",
+        "The fill stream saves how far it got again."]
     assert "Traceback" in caplog.text
 
 def test_fills_found_before_alpaca_stops_answering_are_still_alerted(bot_conn, sent, monkeypatch):
@@ -363,7 +369,7 @@ def test_unreadable_order_is_alerted_again_after_it_recovered(bot_conn, sent):
     for _ in range(4):
         stream.catch_up_once()
 
-    assert ["can't read order" in text for _, text in sent] == [True, False, True]
+    assert ["Couldn't read an order" in text for _, text in sent] == [True, False, True]
 
 def test_catch_up_with_alpaca_down_only_logs(bot_conn, sent):
     """Skip the catch-up quietly when Alpaca doesn't answer; the next one tries again"""
@@ -374,7 +380,7 @@ def test_catch_up_with_alpaca_down_only_logs(bot_conn, sent):
     assert sent == []
 
 @pytest.mark.parametrize("connect, text", NOT_CONFIGURED)
-def test_database_not_configured_alerts_and_keeps_listening(sent, connect, text):
+def test_database_not_configured_alerts_and_keeps_listening(sent, caplog, connect, text):
     """Alert instead of raising when a message arrives and DB_PASSWORD or a database setting is missing"""
     stream = make_stream(None, sent, connect=connect)
 
@@ -382,7 +388,7 @@ def test_database_not_configured_alerts_and_keeps_listening(sent, connect, text)
                                   fill_quantity=10, price="5.01"))
 
     assert stream.stream_conn is None
-    assert sent[0][0] == "critical" and text in sent[0][1]
+    assert sent[0][0] == "critical" and text in caplog.text
 
 @pytest.mark.parametrize("connect, text", NOT_CONFIGURED)
 def test_unreadable_message_without_a_configured_database_is_still_alerted(sent, connect, text):
@@ -394,13 +400,13 @@ def test_unreadable_message_without_a_configured_database_is_still_alerted(sent,
     assert [channel for channel, _ in sent] == ["critical"]
 
 @pytest.mark.parametrize("connect, text", NOT_CONFIGURED)
-def test_catch_up_without_a_configured_database_alerts(sent, connect, text):
+def test_catch_up_without_a_configured_database_alerts(sent, caplog, connect, text):
     """Alert instead of raising when the catch-up can't connect for lack of DB_PASSWORD or a database setting"""
     stream = make_stream(None, sent, connect=connect)
 
     stream.catch_up_once()
 
-    assert sent[0][0] == "critical" and text in sent[0][1]
+    assert sent[0][0] == "critical" and text in caplog.text
 
 class FakeTradeStream:
     """Stands in for Alpaca's TradingStream: run blocks until stop is set"""
@@ -540,8 +546,8 @@ def test_upkeep_that_raises_never_stops_the_catch_up(bot_conn, sent):
                    sleep=sleep)
 
     assert len(catch_ups) == 3
-    assert [text for kind, text in sent if "upkeep" in text] == [
-        "The fill stream's upkeep failed (RuntimeError: upkeep bug); the catch-up goes on."]
+    assert [text for kind, text in sent if "heartbeat" in text] == [
+        "The fill stream couldn't save its heartbeat or resend messages. Fills are still recorded."]
 
 def test_listener_that_stops_saves_a_crash_row(bot_conn, sent):
     """Save the fill stream's bot_crashed row before exiting, so its next start says why it restarted"""

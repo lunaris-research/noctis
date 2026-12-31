@@ -20,7 +20,7 @@ from errors import UNREADABLE_ERRORS
 from logger import LOG_DIR, health_log, install_excepthook
 from monitoring import last_heartbeats
 from notifications import configure as configure_notifications
-from notifications import send
+from notifications import et_day, et_time, send
 from storage.connections import get_connection, set_lock_wait
 from storage.events import SETTINGS_PROBLEM
 
@@ -94,18 +94,15 @@ class WatchdogLog:
         with self.path.open("a", encoding="utf-8") as file:
             file.write(line)
 
-def _et(moment: datetime) -> str:
-    """Return a time as HH:MM ET"""
-    return f"{moment.astimezone(NEW_YORK):%H:%M} ET"
-
 def _process_check(process: str, newest: datetime | None, now: datetime, stale_minutes: int) -> tuple:
     """Return (the alert when the process's heartbeat is stale, else None; the recovery message)"""
-    back = f"Noctis {process} heartbeat is fresh again: last one at {_et(newest) if newest else 'unknown'}."
+    name = f"The {process.replace('_', ' ')}"
+    back = f"{name} responds again."
     if newest is None:
-        return f"Noctis {process} heartbeat is stale: none saved yet. Is it stopped or stuck?", back
+        return f"{name} hasn't responded yet. Check that it's running.", back
     if now - newest > timedelta(minutes=stale_minutes):
-        return (f"Noctis {process} heartbeat is stale: last one at {_et(newest)}, more than {stale_minutes} minutes "
-                f"ago. Is it stopped or stuck?"), back
+        day = "" if newest.astimezone(NEW_YORK).date() == now.astimezone(NEW_YORK).date() else f"{et_day(newest)}, "
+        return f"{name} hasn't responded since {day}{et_time(newest)}. Check that it's running.", back
     return None, back
 
 def in_window(now: datetime, settings) -> bool:
@@ -140,16 +137,18 @@ def watch(now: datetime, settings, *, read_heartbeats, log: WatchdogLog, notify,
     today = now.astimezone(NEW_YORK).date()
     open_keys = log.open_keys(today)
     problems = list(problems)
-    problem_text = "The watchdog's settings have problems; it runs with safe values:\n- " + "\n- ".join(problems)
+    problem_text = ("Some of the watchdog's settings are wrong. Safe values are used until they're fixed:\n- "
+                    + "\n- ".join(problems))
     checks = {CRASH: (None, "The watchdog runs again."),
-              SETTINGS: (problem_text if problems else None, "The watchdog's settings are good again.")}
+              SETTINGS: (problem_text if problems else None, "The watchdog's settings are fixed.")}
+    beats = {}
     try:
         beats = read_heartbeats()
     except Exception as error:
-        checks[DATABASE] = (f"The watchdog can't read the database ({type(error).__name__}: {error}); it can't tell "
-                            f"whether Noctis is running.", None)
+        health_log.warning(f"The watchdog can't read the database: {type(error).__name__}: {error}")
+        checks[DATABASE] = ("The watchdog can't reach the database, so it can't tell whether the bot is running.", None)
     else:
-        checks[DATABASE] = (None, "The watchdog can read the database again.")
+        checks[DATABASE] = (None, "The watchdog reaches the database again.")
         for process in PROCESSES:
             checks[process] = _process_check(process, beats.get(process), now, settings.stale_minutes)
     for key, (broken, back) in checks.items():
@@ -161,6 +160,8 @@ def watch(now: datetime, settings, *, read_heartbeats, log: WatchdogLog, notify,
         elif broken is None and key in open_keys:
             if notify("critical", back):
                 log.record(today, key, CLOSED, now)
+                beat = f"; last heartbeat {beats[key]:%Y-%m-%d %H:%M:%S %Z}" if beats.get(key) else ""
+                health_log.info(f"Watchdog: {key} recovered{beat}")
 
 def _read_heartbeats() -> dict:
     """Return each process's newest heartbeat from the database"""
@@ -210,7 +211,7 @@ def run(argv: list, *, now=utc_now, raw: dict | None = None, enter=enter_environ
     env = enter(PROCESS, argv)
     problems += logger.LOG_DIR_PROBLEMS
     problems += configure(env.discord, credentials.get("DISCORD_BOT_TOKEN"), DISCORD_ROUTES, process=PROCESS,
-                          save_failed=False)
+                          label=env.tag, save_failed=False)
     for problem in problems:
         health_log.warning(f"Watchdog setting problem: {problem}")
     watch(moment, settings, read_heartbeats=read, log=log or WatchdogLog(), notify=notify, problems=problems,

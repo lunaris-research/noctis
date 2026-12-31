@@ -17,8 +17,7 @@ def test_first_failures_give_one_message_naming_each_ticker_and_error():
     messages = watch.update("momentum", tickers={"AAPL", "MSFT", "TSLA"},
                             failed={"MSFT": "KeyError: 'close'", "AAPL": "ValueError: bad candle"}, clean={"TSLA"})
 
-    assert messages == ["momentum failed on 2 tickers: AAPL (ValueError: bad candle), MSFT (KeyError: 'close'). "
-                        "Its other tickers still run."]
+    assert messages == ["momentum failed on AAPL, MSFT. Its other tickers still run."]
 
 def test_same_failure_next_cycle_sends_nothing():
     """Alert once per failure, not every cycle it keeps failing"""
@@ -36,7 +35,22 @@ def test_failing_ticker_that_runs_cleanly_sends_one_recovery():
 
     messages = watch.update("momentum", tickers={"AAPL"}, failed={}, clean={"AAPL"})
 
-    assert messages == ["momentum recovered on 1 ticker: AAPL."]
+    assert messages == ["momentum works again on AAPL."]
+
+def test_long_lists_are_logged_in_full(caplog):
+    """Log every failing, held and recovered ticker, though an alert names three"""
+    tickers = {"AAPL", "F", "KSS", "MSFT", "T"}
+    broken = dict.fromkeys(tickers, "ValueError: bad candle")
+    watch, checks = ErrorWatch(), DataCheckWatch()
+
+    with caplog.at_level("INFO"):
+        watch.update("momentum", tickers, broken, set(), held=tickers)
+        watch.update("momentum", tickers, {}, tickers)
+        checks.update("15Min", tickers, broken, held=tickers)
+
+    names = "AAPL, F, KSS, MSFT, T"
+    assert caplog.messages == [f"momentum failed on {names} (held: {names})", f"momentum works again on {names}",
+                               f"15Min price data checks failed on {names} (held: {names})"]
 
 def test_failing_ticker_that_leaves_the_list_closes_without_a_message():
     """Close a failure silently when its ticker leaves the strategy's list, and alert again if it returns failing"""
@@ -46,8 +60,7 @@ def test_failing_ticker_that_leaves_the_list_closes_without_a_message():
     left = watch.update("momentum", tickers={"MSFT"}, failed={}, clean={"MSFT"})
     back = watch.update("momentum", tickers={"AAPL"}, failed={"AAPL": "ValueError: bad candle"}, clean=set())
 
-    assert (left, back) == ([], ["momentum failed on 1 ticker: AAPL (ValueError: bad candle). "
-                                 "Its other tickers still run."])
+    assert (left, back) == ([], ["momentum failed on AAPL. Its other tickers still run."])
 
 def test_one_strategy_running_cleanly_does_not_recover_another():
     """Keep each strategy's failures apart: breakout running AAPL cleanly leaves momentum's AAPL failure open"""
@@ -58,7 +71,7 @@ def test_one_strategy_running_cleanly_does_not_recover_another():
     same_ticker = watch.update("breakout", tickers={"AAPL"}, failed={}, clean={"AAPL"})
     own = watch.update("momentum", tickers={"AAPL"}, failed={}, clean={"AAPL"})
 
-    assert (other, same_ticker, own) == ([], [], ["momentum recovered on 1 ticker: AAPL."])
+    assert (other, same_ticker, own) == ([], [], ["momentum works again on AAPL."])
 
 def test_new_failure_and_recovery_in_one_cycle_give_two_messages():
     """Send the new failure and the recovery as two messages, failure first"""
@@ -68,8 +81,7 @@ def test_new_failure_and_recovery_in_one_cycle_give_two_messages():
     messages = watch.update("momentum", tickers={"AAPL", "MSFT"}, failed={"MSFT": "KeyError: 'close'"},
                             clean={"AAPL"})
 
-    assert messages == ["momentum failed on 1 ticker: MSFT (KeyError: 'close'). Its other tickers still run.",
-                        "momentum recovered on 1 ticker: AAPL."]
+    assert messages == ["momentum failed on MSFT. Its other tickers still run.", "momentum works again on AAPL."]
 
 def test_broken_data_checks_give_one_message_naming_each_ticker():
     """Group a time frame's newly failing data checks into one message, tickers in order"""
@@ -77,8 +89,7 @@ def test_broken_data_checks_give_one_message_naming_each_ticker():
 
     messages = watch.update("15Min", CHECKED, {"MSFT": "TypeError: bad", "AAPL": "KeyError: 'close'"})
 
-    assert messages == ["15Min data checks failed on 2 tickers: AAPL (KeyError: 'close'), MSFT (TypeError: bad). Those "
-                        "tickers are skipped; the others still run."]
+    assert messages == ["15Min price data checks failed on AAPL, MSFT, so they're skipped. The others still run."]
 
 def test_data_check_still_failing_sends_nothing():
     """Alert a failing data check once, not every cycle"""
@@ -92,7 +103,7 @@ def test_data_checks_recover_once_none_fails():
     watch = DataCheckWatch()
     watch.update("15Min", CHECKED, {"MSFT": "TypeError: bad"})
 
-    assert watch.update("15Min", CHECKED, {}) == ["15Min data checks work again."]
+    assert watch.update("15Min", CHECKED, {}) == ["15Min price data checks work again."]
 
 def test_data_check_that_recovers_while_another_fails_sends_nothing():
     """Close one ticker silently while another of its time frame still fails"""
@@ -134,7 +145,7 @@ def test_data_checks_recover_when_the_other_failing_ticker_left():
     watch = DataCheckWatch()
     watch.update("15Min", CHECKED, {"AAPL": "TypeError: bad", "MSFT": "TypeError: bad"})
 
-    assert watch.update("15Min", {"AAPL"}, {}) == ["15Min data checks work again."]
+    assert watch.update("15Min", {"AAPL"}, {}) == ["15Min price data checks work again."]
 
 def test_ticker_not_checked_on_one_time_frame_stays_failing_on_another():
     """Keep MSFT's 30Min failure open when 15Min no longer checks MSFT"""
@@ -146,6 +157,7 @@ def test_ticker_not_checked_on_one_time_frame_stays_failing_on_another():
     assert watch.update("30Min", CHECKED, {"MSFT": "TypeError: bad"}) == []
 
 DOWN = "BrokerUnavailable: read timed out"
+LAST_COUNTS = "Alpaca didn't send share counts. Sells use the last ones, from moments earlier."
 
 def test_share_count_not_needed_says_nothing():
     """Say nothing in a cycle where no sell needed a count"""
@@ -163,8 +175,7 @@ def test_selling_from_the_snapshots_count_alerts_health_once():
 
     first, second = watch.update("snapshot", DOWN), watch.update("snapshot", DOWN)
 
-    assert first == [(False, f"Alpaca didn't give share counts ({DOWN}); sells are counted from the risk "
-                             "snapshot's, read earlier this cycle, until it does.")]
+    assert first == [(False, LAST_COUNTS)]
     assert second == []
 
 def test_no_count_at_all_alerts_critical_once():
@@ -173,11 +184,10 @@ def test_no_count_at_all_alerts_critical_once():
 
     first, second = watch.update("none", DOWN), watch.update("none", DOWN)
 
-    assert first == [(True, f"No share counts this cycle ({DOWN}). No sell goes out until Alpaca answers; the bot "
-                            "retries every cycle.")]
+    assert first == [(True, "Alpaca sends no share counts, so nothing can be sold. The bot retries every minute.")]
     assert second == []
 
-BACK = "Alpaca's share counts are back; sells are counted from them again."
+BACK = "Alpaca sends share counts again."
 
 def test_snapshot_count_recovers_on_health_once():
     """Send one health recovery when Alpaca's counts are back after sells were counted from the snapshot"""
@@ -214,9 +224,8 @@ def test_snapshot_coming_back_closes_the_critical_alert_and_opens_the_health_one
     watch.update("none", DOWN)
 
     assert watch.update("snapshot", DOWN) == [
-        (True, "Sells go out again, counted from the risk snapshot's share count; Alpaca still doesn't give counts."),
-        (False, f"Alpaca didn't give share counts ({DOWN}); sells are counted from the risk snapshot's, read earlier "
-                "this cycle, until it does.")]
+        (True, "Sells work again, using the last share counts. Alpaca still doesn't send new ones."),
+        (False, LAST_COUNTS)]
     assert watch.update("alpaca", None) == [(False, BACK)]
 
 def test_counts_unknown_this_cycle_keep_the_failure_open():
@@ -226,8 +235,7 @@ def test_counts_unknown_this_cycle_keep_the_failure_open():
 
     assert (watch.update(None, None), watch.update("snapshot", DOWN)) == ([], [])
 
-HELD_NOTE = ("Held: AAPL. No sell signal for it until this works; its stop and target still work, and day positions "
-             "still close at the end of the day.")
+HELD_NOTE = "Held: AAPL. No sell signal for it until this works; its stop and target still work."
 
 def test_strategy_failing_on_a_held_ticker_says_its_sell_signals_stop():
     """Name the held tickers among a strategy's new failures and say their sell signals stop"""
@@ -236,8 +244,7 @@ def test_strategy_failing_on_a_held_ticker_says_its_sell_signals_stop():
     messages = watch.update("momentum", tickers={"AAPL", "MSFT"}, failed={"AAPL": "KeyError: 'close'"}, clean={"MSFT"},
                             held={"AAPL", "TSLA"})
 
-    assert messages == [f"momentum failed on 1 ticker: AAPL (KeyError: 'close'). Its other tickers still run. "
-                        f"{HELD_NOTE}"]
+    assert messages == [f"momentum failed on AAPL. Its other tickers still run. {HELD_NOTE}"]
 
 def test_data_check_failing_on_a_held_ticker_says_its_sell_signals_stop():
     """Name the held tickers among the new data check failures and say their sell signals stop"""
@@ -245,15 +252,14 @@ def test_data_check_failing_on_a_held_ticker_says_its_sell_signals_stop():
 
     messages = watch.update("15Min", CHECKED, {"AAPL": "ValueError: bad"}, held={"AAPL"})
 
-    assert messages == ["15Min data checks failed on 1 ticker: AAPL (ValueError: bad). Those tickers are skipped; the "
-                        f"others still run. {HELD_NOTE}"]
+    assert messages == ["15Min price data checks failed on AAPL, so they're skipped. The others still run. "
+                        f"{HELD_NOTE}"]
 
 def test_held_note_names_several_tickers():
     """Say "them" and "their" for more than one held ticker"""
 
-    assert held_note({"MSFT", "AAPL"}) == ("Held: AAPL, MSFT. No sell signal for them until this works; their stop "
-                                           "and target still work, and day positions still close at the end of the "
-                                           "day.")
+    assert held_note({"MSFT", "AAPL"}) == ("Held: AAPL, MSFT. No sell signal for them until this works; their "
+                                           "stop and target still work.")
 
 def test_failure_on_tickers_not_held_has_no_note():
     """Add nothing when no held ticker is failing"""

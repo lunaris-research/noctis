@@ -16,7 +16,7 @@ from audit.shares import ShareCounts, database_shares
 from audit.watch import ReconciliationWatch
 from config.constants import RECONCILIATION_FAILED_CHECKS, RECONCILIATION_REPEAT_MINUTES, RECONCILIATION_WAIT_SECONDS
 from logger import audit_log
-from notifications import send
+from notifications import et_day, et_time, send
 from storage.reconciliation import MISMATCH, RESOLVED, get_open_mismatches, insert_reconciliation_event
 
 @dataclass(frozen=True)
@@ -42,21 +42,22 @@ def _counts_text(ticker: str, counts: ShareCounts) -> str:
     text = f"{ticker}: Alpaca {counts.alpaca}, database {counts.database}"
     return text + " (Alpaca shows a short)" if counts.short else text
 
-def _mismatch_message(ticker: str, counts: ShareCounts, since: datetime, now: datetime) -> str:
+def _counts(counts: ShareCounts) -> str:
+    """Return both counts as the alerts say them, noting a short"""
+    return f"Alpaca has {counts.alpaca}{' (a short)' if counts.short else ''}, the bot has {counts.database}"
+
+def _mismatch_message(ticker: str, counts: ShareCounts) -> str:
     """Return the critical alert for a mismatch that lasted the full wait"""
-    minutes = int((now - since).total_seconds() // 60)
-    return (f"Share mismatch on {_counts_text(ticker, counts)}, for {minutes} minutes. New buys of {ticker} are "
-            f"blocked until they match; sells still go out. Check the account and the fill stream.")
+    return f"{ticker} shares don't match: {_counts(counts)}. {ticker} buys are stopped. Check Alpaca."
 
 def _repeat_message(ticker: str, counts: ShareCounts, recorded_at: datetime) -> str:
     """Return the hourly reminder for a recorded mismatch"""
-    return (f"Still a share mismatch on {_counts_text(ticker, counts)} (recorded {recorded_at:%Y-%m-%d %H:%M} UTC). "
-            f"Buys of {ticker} stay blocked.")
+    return (f"{ticker} shares still don't match since {et_day(recorded_at)}, {et_time(recorded_at)}: "
+            f"{_counts(counts)}. {ticker} buys are stopped.")
 
 def _resolved_message(ticker: str, counts: ShareCounts) -> str:
     """Return the alert for a recorded mismatch whose counts match again"""
-    return (f"Share mismatch on {ticker} resolved: Alpaca and the database both hold {counts.database}. "
-            f"Buys of {ticker} are allowed again.")
+    return f"{ticker} shares match again: {counts.database}. That no longer stops {ticker} buys."
 
 def reconcile(conn, context, watch: ReconciliationWatch, alert=partial(send, "critical")) -> ReconciliationReport:
     """Record, repeat and resolve share mismatches from this cycle's risk snapshot
@@ -98,14 +99,14 @@ def reconcile(conn, context, watch: ReconciliationWatch, alert=partial(send, "cr
             if watch.repeat_due(ticker, recorded[ticker]["occurred_at"], now, RECONCILIATION_REPEAT_MINUTES):
                 repeated.append((ticker, counts, recorded[ticker]["occurred_at"]))
         elif now - since >= timedelta(seconds=RECONCILIATION_WAIT_SECONDS):
-            new.append((ticker, counts, since))
+            new.append((ticker, counts))
     held = database_shares(context.open_positions)
     for ticker in recorded:
         if ticker not in mismatches:
             resolved.append((ticker, ShareCounts(alpaca=context.broker_shares(ticker), database=held.get(ticker, 0))))
 
     try:
-        for ticker, counts, _ in new:
+        for ticker, counts in new:
             insert_reconciliation_event(conn, MISMATCH, ticker, counts.alpaca, counts.database)
         for ticker, counts in resolved:
             insert_reconciliation_event(conn, RESOLVED, ticker, counts.alpaca, counts.database)
@@ -117,9 +118,9 @@ def reconcile(conn, context, watch: ReconciliationWatch, alert=partial(send, "cr
         return ReconciliationReport("failed", blocked=tuple(mismatches))
 
     if watch.check_ran():
-        _send(alert, audit_log.info, "Share reconciliation is running again.")
-    for ticker, counts, since in new:
-        _send(alert, audit_log.warning, _mismatch_message(ticker, counts, since, now))
+        _send(alert, audit_log.info, "Comparing shares with Alpaca works again.")
+    for ticker, counts in new:
+        _send(alert, audit_log.warning, _mismatch_message(ticker, counts))
         watch.alerted(ticker, now)
     for ticker, counts, recorded_at in repeated:
         _send(alert, audit_log.warning, _repeat_message(ticker, counts, recorded_at))
@@ -128,7 +129,7 @@ def reconcile(conn, context, watch: ReconciliationWatch, alert=partial(send, "cr
         _send(alert, audit_log.info, _resolved_message(ticker, counts))
         watch.forget(ticker)
     audit_log.debug(f"Reconciliation: {len(mismatches)} mismatched, {len(new)} recorded, {len(resolved)} resolved")
-    return ReconciliationReport("done", blocked=tuple(mismatches), recorded=tuple(t for t, _, _ in new),
+    return ReconciliationReport("done", blocked=tuple(mismatches), recorded=tuple(t for t, _ in new),
                                 repeated=tuple(t for t, _, _ in repeated), resolved=tuple(t for t, _ in resolved))
 
 def reconcile_failed(watch: ReconciliationWatch, error: Exception, alert=partial(send, "critical")) -> bool:
@@ -145,8 +146,8 @@ def reconcile_failed(watch: ReconciliationWatch, error: Exception, alert=partial
     audit_log.warning(f"Share reconciliation couldn't run: {error}")
     if not watch.check_failed(RECONCILIATION_FAILED_CHECKS):
         return False
-    alert(f"Share reconciliation couldn't run {watch.failed_checks} times in a row ({error}). Sells still go out; "
-          "check Alpaca and the database.")
+    alert(f"Couldn't compare shares with Alpaca {watch.failed_checks} times in a row. Sells still work. Check Alpaca "
+          "and the database.")
     return True
 
 def _send(alert, log, message: str):

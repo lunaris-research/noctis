@@ -18,7 +18,7 @@ import pyodbc
 from audit.matching import (DAY_KINDS, LATEST_CHECK_KINDS, NOT_BLOCKING_KINDS, NOW_KINDS, TICKER_LENGTH,
                             UNREADABLE_ERRORS, Failure, Fill, activity_day, activity_record, alpaca_fill, cash_failure,
                             day_window, fits_ticker, is_fill_activity, match_fills)
-from audit.messages import key_line, not_run_line, pointer, problem_list, result_line
+from audit.messages import key_line, not_run_line, pointer, problem_list, problem_texts, result_line
 from audit.shares import compare_shares
 from audit.watch import AuditWatch
 from config.constants import (ACTIVITY_LOOKBACK_DAYS, AUDIT_CATCH_UP_MAX_DAYS, AUDIT_MINUTES_AFTER_CLOSE,
@@ -28,7 +28,7 @@ from execution.broker import BrokerError
 from fills.events import from_activity, from_saved
 from fills.handler import Alert, HandleResult, process_update
 from logger import audit_log
-from notifications import send
+from notifications import and_list, counted, et_day, named, send
 from storage.audit import (count_audit_fills, count_catch_up_fills, get_cash_baseline, get_cash_movements,
                            get_database_shares, get_dated_activities, get_first_activity_time, get_latest_audits,
                            get_open_audits, get_open_failure_keys, get_open_failure_tickers, get_order_fill_mismatches,
@@ -110,9 +110,8 @@ def _repair(conn, fills: list, now: datetime, send, alerted: set) -> list:
             _rollback(conn)
             audit_log.error(f"Audit couldn't record fill {fill.fill_id} ({fill.ticker}): {type(error).__name__}: "
                             f"{error}")
-            result = HandleResult("failed", [Alert("critical", f"End-of-day audit couldn't record fill {fill.fill_id} "
-                                                          f"({fill.ticker}): {type(error).__name__}: {error}. It stays "
-                                                          "a missing_in_db failure until fixed.")])
+            result = HandleResult("failed", [Alert("critical", f"The audit couldn't record a fill of {fill.ticker}. "
+                                                               "Fix it by hand.")])
         if result.outcome == "handled":
             recorded.append(fill.ticker)
             send(result.alerts)
@@ -255,11 +254,9 @@ def _carry_forward(conn, audit_date: date, complete: bool, checked: dict) -> tup
 
 def _send_all(alerts: list, alert, notify):
     """Send the fill handler's alerts: critical through alert, the rest through notify with their kind and asset"""
-    for kind, message, asset in alerts:
-        if kind == "critical":
-            alert(message)
-        else:
-            notify(kind, message, asset)
+    for found in alerts:
+        found.post(lambda kind, message, asset, detail: alert(message) if kind == "critical"
+                   else notify(kind, message, asset))
 
 def _post(send, build, fallback: str):
     """Send build()'s message, or fallback when it can't be built; a failed send is logged, never raised"""
@@ -280,8 +277,10 @@ def _rollback(conn):
     except pyodbc.Error as error:
         audit_log.warning(f"Rollback after a failed audit write failed too: {error}")
 
-def _not_run(conn, audit_date: date, audit_type: str, reason: str, watch: AuditWatch, alert, notify) -> AuditReport:
-    """Save a run Alpaca didn't answer for, with a bot_events row; post its line and alert once per outage"""
+def _not_run(conn, audit_date: date, audit_type: str, why: str, error: str, watch: AuditWatch, alert,
+             notify) -> AuditReport:
+    """Save a run that got no usable answer, with a bot_events row; post its line and alert once per outage"""
+    reason = f"{why}: {error}"
     audit_log.warning(f"Audit of {audit_date} couldn't run: {reason}")
     try:
         audit_id = insert_not_run(conn, audit_date, audit_type, reason)
@@ -291,11 +290,10 @@ def _not_run(conn, audit_date: date, audit_type: str, reason: str, watch: AuditW
         _rollback(conn)
         audit_log.error(f"Couldn't save the not_run run of {audit_date}: {type(error).__name__}: {error}")
         audit_id = None
-        reason = f"{reason}; the not_run row couldn't be saved either ({error})"
     if watch.outage("alpaca"):
-        _post(lambda message: notify("audit", message, None), lambda: not_run_line(audit_date, reason),
-              f"Audit of {audit_date} not run ({{error}} in its message).")
-        alert(f"End-of-day audit of {audit_date} couldn't run: {reason}. The next catch-up audits the day again.")
+        for send in (lambda message: notify("audit", message, None), alert):
+            _post(send, lambda: not_run_line(audit_date, why),
+                  f"The {et_day(audit_date)} audit couldn't run. Check the log.")
     return AuditReport(audit_date, "not_run", audit_id, cause="alpaca")
 
 def _database_failed(conn, audit_date: date, error: Exception, watch: AuditWatch, alert) -> AuditReport:
@@ -304,8 +302,7 @@ def _database_failed(conn, audit_date: date, error: Exception, watch: AuditWatch
     audit_log.error(f"Audit of {audit_date} failed on the database: {type(error).__name__}: {error}")
     cause = "database" if is_connection_error(error) or is_lock_timeout(error) else "data"
     if watch.outage(cause):
-        alert(f"End-of-day audit of {audit_date} couldn't save: database error ({type(error).__name__}: {error}). "
-              "The next catch-up audits the day again.")
+        alert(f"The {et_day(audit_date)} audit couldn't be saved in the database. The bot tries again on its own.")
     return AuditReport(audit_date, "failed", cause=cause)
 
 def run_audit(conn, broker, audit_date: date, now: datetime, calendar: dict, *, check_now: bool = True,
@@ -346,10 +343,10 @@ def run_audit(conn, broker, audit_date: date, now: datetime, calendar: dict, *, 
         account = broker.get_account() if check_now else None
         held = broker.get_positions() if check_now else None
     except BrokerError as error:
-        return _not_run(conn, audit_date, audit_type, f"Alpaca didn't answer: {error}", watch, alert, notify)
+        return _not_run(conn, audit_date, audit_type, "Alpaca didn't answer", str(error), watch, alert, notify)
     except Exception as error:
-        return _not_run(conn, audit_date, audit_type,
-                        f"Alpaca's answer couldn't be read: {type(error).__name__}: {error}", watch, alert, notify)
+        return _not_run(conn, audit_date, audit_type, "Alpaca's answer couldn't be read",
+                        f"{type(error).__name__}: {error}", watch, alert, notify)
 
     saved = False
     try:
@@ -363,8 +360,10 @@ def run_audit(conn, broker, audit_date: date, now: datetime, calendar: dict, *, 
         alerted = {fill_id for kind, _, fill_id, _ in known if kind == "missing_in_db"}
         recorded = _repair(conn, day_fills, moment, lambda alerts: _send_all(alerts, alert, notify), alerted)
         if recorded:
-            alert(f"End-of-day audit of {audit_date} recorded {len(recorded)} fill(s) the fill stream missed "
-                  f"({', '.join(sorted(set(recorded)))}). Check that the fill stream is running.")
+            audit_log.warning(f"Audit of {audit_date} recorded {len(recorded)} fills the fill stream missed: "
+                              f"{', '.join(sorted(recorded))}")
+            alert(f"The audit recorded {counted(len(recorded), 'fill')} the fill stream missed "
+                  f"({named(sorted(set(recorded)))}). Check that the fill stream is running.")
 
         database = _database_fills(conn, start, end)
         match = match_fills([fill for _, fill in day_fills], database)
@@ -426,35 +425,34 @@ def run_audit(conn, broker, audit_date: date, now: datetime, calendar: dict, *, 
         _rollback(conn)
         audit_log.error(f"Audit of {audit_date} failed: {type(error).__name__}: {error}")
         if watch.outage("unexpected"):
-            kept = ("The activities and any fills it recorded were saved; the audit result wasn't." if saved
-                    else "Nothing was saved.")
-            alert(f"End-of-day audit of {audit_date} failed unexpectedly ({type(error).__name__}: {error}). {kept} "
-                  "The next catch-up audits the day again.")
+            audit_log.error("The activities and any fills it recorded were saved; the audit result wasn't" if saved
+                            else "Nothing of that audit was saved")
+            alert(f"The {et_day(audit_date)} audit failed. The bot tries again on its own.")
         return AuditReport(audit_date, "failed", cause="unexpected")
 
     audit_log.info(f"Audit of {audit_date} ({audit_type}): {status}; {notes}")
     if watch.recovered(BATCH_STOPPING_CAUSES):
-        alert("The end-of-day audit is running again.")
+        alert("The end-of-day audit runs again.")
     to_audit = lambda message: notify("audit", message, None)
     new = [f for f in failures if f.key not in known]
     if new:
+        _post(audit_log.warning, lambda: problem_list(audit_date, new),
+              f"Audit of {audit_date}: the list of its {len(new)} new problems couldn't be built ({{error}}); they're "
+              "in audit_failures")
         _post(alert, lambda: pointer(audit_date, new),
-              f"Audit of {audit_date} failed: {len(new)} new problem(s); the message couldn't be built ({{error}}). "
-              "They're in audit_failures.")
+              f"The {et_day(audit_date)} audit found {counted(len(new), 'problem')}. Check the log.")
     _post(to_audit, lambda: result_line(audit_date, failures, counts, shares_checked=share_count is not None,
                                         cash_checked=alpaca_cash is not None, checked_on=checked_on),
-          f"Audit of {audit_date}: {status}; its line couldn't be built ({{error}}).")
-    if new:
-        _post(to_audit, lambda: problem_list(audit_date, new),
-              f"Audit of {audit_date}: {len(new)} new problem(s); the list couldn't be built ({{error}}). They're in "
-              "audit_failures.")
+          f"{et_day(audit_date)} {'failed' if failures else 'passed'}. Check the log for the details.")
     for run in resolved:
-        _post(to_audit, lambda: f"Audit failure of {run['audit_date']} resolved ({', '.join(sorted(run['kinds']))}).",
-              f"Audit failure {run['audit_id']} resolved ({{error}} in its message).")
+        audit_log.info(f"Audit failure of {run['audit_date']} resolved ({', '.join(sorted(run['kinds']))})")
+        _post(to_audit, lambda: f"The {et_day(run['audit_date'])} audit's problems are fixed.",
+              "An earlier audit's problems are fixed. Check the log.")
     for run, keys in gone:
-        _post(to_audit,
-              lambda: f"Audit problems of {run['audit_date']} resolved: {'; '.join(key_line(key) for key in keys)}.",
-              f"Audit problems of run {run['audit_id']} resolved ({{error}} in its message).")
+        audit_log.info(f"Audit problems of {run['audit_date']} resolved: {'; '.join(key_line(key) for key in keys)}")
+        _post(to_audit, lambda: "\n- ".join([f"Fixed from the {et_day(run['audit_date'])} audit:",
+                                             *problem_texts(keys)]),
+              "Some of an earlier audit's problems are fixed. Check the log.")
     return AuditReport(audit_date, status, audit_id, tuple(failures), len(recorded),
                        tuple(run["audit_id"] for run in resolved))
 
@@ -562,20 +560,18 @@ def catch_up_audits(conn, broker, now: datetime, calendar: dict, watch: AuditWat
             if report.cause in BATCH_STOPPING_CAUSES:
                 break
         if needed and all(report.cause is None for report in reports) and watch.recovered(DAY_CAUSES):
-            alert("Every day the audit couldn't finish before has now been audited.")
+            alert("Every day the audit missed is audited now.")
     except pyodbc.Error as error:
         _rollback(conn)
         audit_log.error(f"Audit catch-up couldn't read the database: {type(error).__name__}: {error}")
         if watch.outage("database"):
-            alert(f"The audit catch-up couldn't read which days need an audit: database error "
-                  f"({type(error).__name__}: {error}). It tries again in {AUDIT_RETRY_MINUTES} minutes.")
+            alert(f"The audit couldn't read the database. It tries again in {AUDIT_RETRY_MINUTES} minutes.")
         reports.append(AuditReport(_new_york_date(now), "failed", cause="database"))
     except Exception as error:
         _rollback(conn)
         audit_log.error(f"Audit catch-up failed: {type(error).__name__}: {error}")
         if watch.outage("unexpected"):
-            alert(f"The audit catch-up failed unexpectedly ({type(error).__name__}: {error}). It tries again in "
-                  f"{AUDIT_RETRY_MINUTES} minutes.")
+            alert(f"The audit failed before it started. It tries again in {AUDIT_RETRY_MINUTES} minutes.")
         reports.append(AuditReport(_new_york_date(now), "failed", cause="unexpected"))
     return reports
 
@@ -588,8 +584,8 @@ def _cap_notice(too_old: list, watch: AuditWatch, notify):
                       f"(oldest {too_old[0]})")
     if not watch.cap_alerted:
         watch.cap_alerted = True
-        notify("audit", f"{len(too_old)} trading day(s) older than the {AUDIT_CATCH_UP_MAX_DAYS}-day catch-up limit "
-                        f"were never audited (oldest {too_old[0]}). Check them by hand.", None)
+        notify("audit", f"{counted(len(too_old), 'trading day')} never audited and now too old (first "
+                        f"{et_day(too_old[0])}). Check by hand.", None)
 
 def audit_reminders(conn, now: datetime, calendar: dict, watch: AuditWatch, *, alert=partial(send, "critical"),
                     notify=send) -> bool:
@@ -629,23 +625,25 @@ def audit_reminders(conn, now: datetime, calendar: dict, watch: AuditWatch, *, a
         audit_log.error(f"The audit reminder couldn't check open audit failures: {type(error).__name__}: {error}")
         if not watch.reminder_read_failed:
             watch.reminder_read_failed = True
-            alert(f"The audit reminder couldn't check open audit failures ({type(error).__name__}: {error}). Buys "
-                  "of tickers with an open failure stay blocked by the risk check; it tries again every cycle.")
+            alert("Couldn't check for open audit problems. Buys they stopped stay stopped. The bot retries every "
+                  "minute.")
         return False
     if watch.reminder_read_failed:
         watch.reminder_read_failed = False
-        alert("The audit reminder can check open audit failures again.")
+        alert("The bot can check for open audit problems again.")
     if not runs and not not_audited:
         return False
+    open_days = sorted({run["audit_date"] for run in runs})
+    audit_log.info(f"Audit reminder: open problems from {', '.join(map(str, open_days)) or 'no day'}, buys blocked on "
+                   f"{', '.join(sorted(blocked)) or 'nothing'}, not audited: "
+                   f"{', '.join(map(str, not_audited)) or 'none'}")
     parts = []
     if runs:
-        days = ", ".join(sorted({str(run["audit_date"]) for run in runs}))
-        block = f"Buys of {', '.join(sorted(blocked))} stay blocked." if blocked else "No buys are blocked."
-        parts.append(f"{len(runs)} audit failure(s) still open (days {days}). {block} Resolve by fixing the records "
-                     "or setting audit_log.resolved_at.")
+        days = and_list([et_day(day) for day in open_days])
+        block = f" Buys of {and_list(sorted(blocked))} are stopped until they're fixed." if blocked else ""
+        parts.append(f"Audit problems from {days} are still open.{block}")
     if not_audited:
-        parts.append(f"{len(not_audited)} day(s) couldn't be audited yet ({', '.join(map(str, not_audited))}); the "
-                     "next catch-up tries again.")
+        parts.append(f"Not audited yet: {named([et_day(day) for day in not_audited])}. The bot tries again on its own.")
     notify("audit", " ".join(parts), None)
     watch.reminded(now)
     return True

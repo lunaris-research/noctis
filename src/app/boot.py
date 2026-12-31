@@ -117,9 +117,8 @@ def wait_for_secrets(names: tuple, *, process: str, stopped, notify=send, sleep=
         values = [credentials.get(name) for name in names]
         if all(value is not None for value in values):
             if waited:
-                message = f"{', '.join(names)} found in {credentials.where()}; the {process} starts now."
-                health_log.info(message)
-                notify("critical", message)
+                health_log.info(f"{', '.join(names)} found in {credentials.where()}; the {process} starts now.")
+                notify("critical", f"The missing keys were found. The {process.replace('_', ' ')} starts now.")
             return values
         if not waited:
             missing = [name for name, value in zip(names, values) if value is None]

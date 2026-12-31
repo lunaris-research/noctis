@@ -122,6 +122,16 @@ def test_malformed_row_gives_unknown_instead_of_raising():
 
     assert reason.kind == "unknown"
 
+@pytest.mark.parametrize("events, commit, alert", [
+    ({"bot_started": started(event_id=1), "bot_crashed": event(2, "KeyError")}, COMMIT, "after a crash"),
+    ({"bot_started": started()}, COMMIT, "without a clean stop (killed, power loss or sleep)"),
+    (None, COMMIT, "for a reason the bot couldn't read"),
+    ({"bot_started": started()}, "unknown", "for a reason the bot couldn't read"),
+])
+def test_restart_alert_says_only_what_is_known(events, commit, alert):
+    """End the restart's alert with the crash, the missing stop, or that the reason couldn't be read"""
+    assert restart_reason(events, commit, last_heartbeat=None).alert == alert
+
 class BrokenConnection:
     """A connection whose every query raises, as when the database drops mid-read"""
 
