@@ -10,6 +10,7 @@ from datetime import datetime
 #Third Party Libraries
 import pandas as pd
 import pyodbc
+import pytest
 import requests
 
 #Local Imports
@@ -20,6 +21,7 @@ from engine import CycleState, run_cycle
 from engine_samples import (Buyer, FakeDataClient, Faulty, HalfHourBuyer, Recorder, Seller, TradingBroker,
                             alpaca_bars, ny)
 from exit_samples import bracket_position
+from fill_samples import add_bracket
 from risk_samples import FakeBroker, add_strategy, as_admin, open_position
 
 DATABASE_DOWN = ("The bot can't reach the database, so it can't buy or sell. Stops and targets at Alpaca still work. "
@@ -248,6 +250,63 @@ def test_after_a_restart_the_current_candle_is_skipped_and_the_next_one_runs(bot
               state)
 
     assert (ran_at_restart, list(recorder.seen)) == ({}, ["AAPL"])
+
+class SwingRecorder(Recorder):
+    """Test-only strategy: Recorder that holds its positions overnight"""
+    DEFAULT_HOLDING_TYPE = "swing"
+
+class DailyRecorder(Recorder):
+    """Test-only strategy: Recorder on daily candles, whose newest finished one is always an earlier day's"""
+    TIME_FRAME = "1Day"
+
+class HourlyRecorder(Recorder):
+    """Test-only strategy: Recorder on 1Hour candles, which are built from shorter ones"""
+    TIME_FRAME = "1Hour"
+
+def ran_at(conn, recorder, times, profile, last="2026-11-24 15:45") -> list:
+    """Run a cycle at each New York time in one process and return whether recorder ran in each"""
+    add_strategy(conn, name="recorder", mode="shadow")
+    client, state, ran = FakeDataClient("AAPL"), CycleState(last_candle={"recorder": ny(last)}), []
+    client.bars = pd.concat([alpaca_bars(ticker, clock, day) for ticker in ("AAPL", "SPY")
+                             for day, clock in (("2026-11-24", ("15:30", "15:45")), ("2026-11-25", ("09:30",)))])
+    for time in times:
+        recorder.seen.clear()
+        run_cycle(inputs(CycleConnection(conn), {"recorder": recorder}, data_client=client, profile=profile,
+                         now=ny(time).to_pydatetime()), state)
+        ran.append(list(recorder.seen) == ["AAPL"])
+    return ran
+
+@pytest.mark.parametrize("plan, first_candle", [("delayed", "10:00:30"), ("live", "09:45:30")])
+def test_day_strategy_running_overnight_waits_for_todays_first_candle(bot_conn, plan, first_candle):
+    """Never run a day strategy on yesterday's last candle at the open; run it once today's first candle is in"""
+    ran = ran_at(bot_conn, Recorder(), ["2026-11-25 09:30:30", "2026-11-25 09:31:30", f"2026-11-25 {first_candle}"],
+                 MARKET_DATA_PROFILES[plan])
+
+    assert ran == [False, False, True]
+
+def test_day_strategy_on_hourly_candles_skips_yesterdays_last_one_too(bot_conn):
+    """Never run a day strategy on yesterday's last candle at the open when its candles are built from shorter ones"""
+    assert ran_at(bot_conn, HourlyRecorder(), ["2026-11-25 09:30:30"], MARKET_DATA_PROFILES["live"],
+                  last="2026-11-24 15:30") == [False]
+
+def test_swing_strategy_runs_on_yesterdays_last_candle_at_the_open(bot_conn):
+    """Run a strategy that holds overnight on the candle that closed after the last cycle of the day before"""
+    assert ran_at(bot_conn, SwingRecorder(), ["2026-11-25 09:30:30"], MARKET_DATA_PROFILES["delayed"]) == [True]
+
+def test_day_strategy_on_daily_candles_runs_at_the_open(bot_conn):
+    """Run a day strategy on daily candles at the open: the last finished day is its newest candle all day"""
+    assert ran_at(bot_conn, DailyRecorder(), ["2026-11-25 09:30:30"], MARKET_DATA_PROFILES["live"],
+                  last="2026-11-23 16:00") == [True]
+
+def test_buy_alpaca_has_no_record_of_stops_blocking_buys_on_the_cycles_clock(bot_conn):
+    """Finish a buy without legs that Alpaca doesn't know in one cycle, whose time has a time zone, and allow buys"""
+    buy_id = add_bracket(bot_conn, add_strategy(bot_conn), legs=False)["buy"]
+    state = seen_before()
+
+    report = run_cycle(inputs(CycleConnection(bot_conn), {}, broker=TradingBroker()), state)
+
+    status = bot_conn.execute("SELECT [status] FROM orders WHERE order_id = ?", buy_id).fetchone()[0]
+    assert (status, report.errors, set(state.failed_writes)) == ("not_sent", 0, set())
 
 def test_signal_failure_that_stops_recurring_alerts_again_next_time(bot_conn):
     """Close a signal's failure once its strategy runs without that signal, so the next failure alerts again"""

@@ -29,7 +29,7 @@ The script scheduler runs the owner's chosen scripts from `scripts/tools/` at se
 | `scripts/jobs.py` | The owner's jobs file (private, git-ignored, blocked for Claude in `.claude/settings.json`) |
 | `scripts/reports/` | Each run's report (`scheduler_<job>_<date>_<time>.txt`), the daily record (`scheduler_<date>.json`), the problems already alerted (`scheduler.state.json`) and the lock file (`scheduler.lock`); git-ignored |
 | `scripts/tools/*.py` | The scripts a job may run |
-| `logs/health.log` | What the scheduler did and every error with its details, for when an alert isn't enough |
+| `logs/scheduler/health.log` | What the scheduler did and every error with its details, for when an alert isn't enough |
 | `src/app/boot.py` | `SCRIPT_SECRETS`: the `GITHUB_TOKEN` that only the scheduler reads, in dev only |
 
 ---
@@ -278,7 +278,7 @@ All of `scripts/reports/` is git-ignored. Tickets in GitHub hold only the safe f
 | Failure | What happens | Alert | Ends when |
 |---|---|---|---|
 | Not dev, or `DB_NAME` isn't `noctis_dev` | Exit 78, nothing runs | Critical, each start (with `--check`, only printed) | The settings are fixed |
-| No `DISCORD_BOT_TOKEN`, or the secret store can't be read | Every job still runs | None can go out: an error in `logs/health.log`, and failures in GitHub tickets | The token is set |
+| No `DISCORD_BOT_TOKEN`, or the secret store can't be read | Every job still runs | None can go out: an error in `logs/scheduler/health.log`, and failures in GitHub tickets | The token is set |
 | A bad Discord route, or a problem in the settings file | Every job still runs | Once, and once when it's fixed | The setting is fixed |
 | The jobs file is missing or has any problem | Exit 2, nothing runs | Once, listing every problem | The file is fixed |
 | Alpaca's calendar can't be read (no network yet, Alpaca down, no paper keys) | Asks again for `CALENDAR_WAIT_MINUTES`, then nothing runs today, exit 1 | From the second try, then when it answers or when it gives up | It answers, or the next start |
@@ -286,7 +286,7 @@ All of `scripts/reports/` is git-ignored. Tickets in GitHub hold only the safe f
 | A job exits non-zero, crashes, can't start or hits its time limit | That job ends; the next one runs | Once per run, plus a ticket | Every run stands on its own |
 | A power cut mid-job | After the restart: `interrupted`, not rerun | Restart alert, then one for the job, plus a ticket | The owner checks the paper account |
 | A job missed by more than `MISSED_GRACE_MINUTES` (computer off or asleep) | `skipped` | Once, plus a ticket | Every run stands on its own |
-| No `GITHUB_TOKEN`, or no GitHub `origin` remote | Every job still runs; no tickets | Once: "GitHub tickets are off" (`logs/health.log` says why), and once when they're on | The token is set |
+| No `GITHUB_TOKEN`, or no GitHub `origin` remote | Every job still runs; no tickets | Once: "GitHub tickets are off" (`logs/scheduler/health.log` says why), and once when they're on | The token is set |
 | GitHub refuses or can't be reached | The job's alert says "GitHub ticket not created (...)"; no retry | Once when tickets stop working, once when they work again | A ticket goes through |
 | Discord is down | Every job still runs; alerts are logged, saved and sent again | All of them, late | Discord answers while a scheduler runs |
 | A report can't be written | That job is `not_started`; the next one runs | Once, plus a ticket | Every run stands on its own |

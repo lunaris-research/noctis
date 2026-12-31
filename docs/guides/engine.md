@@ -131,6 +131,8 @@ A strategy runs when its time frame has closed a candle it hasn't run on. A cand
 
 **After a restart** there's no memory, so the candle that's current then is **skipped**: the tick before the restart may already have handled it (and bought), and running it again could double a buy. The cycle remembers that candle, so the next one is due (a restart costs one candle per strategy). `last_candle` moves forward only once the candle's signals were handled (reviewed and saved, or sent through the no-snapshot path): a failed candle fetch or a failed `signals` step leaves it where it was, so the next tick runs the same candle again. The one exception: a strategy whose buy is about to go out has its candle remembered just before the send, so a rerun can't buy twice (a sell's rerun can't sell twice, so it's never remembered early). One signal that failed inside the step isn't retried: it waits for the strategy's next signal.
 
+**At the open, yesterday's last candle doesn't count for a day strategy.** The 15:45-16:00 candle closes after the last tick of the day, so a bot that runs overnight hasn't run on it yet. A strategy whose holding type is in `TODAY_CANDLES_ONLY` skips every candle that ended by today's open and starts with the day's first one (9:45 on the live plan, 10:00 on the delayed one, for 15Min). A strategy that holds overnight (swing) does run on it, and so does any strategy on daily or longer candles, whose newest finished candle is always an earlier day's.
+
 ---
 
 ## 3b. Running the strategies
@@ -202,6 +204,7 @@ A no-snapshot sell skipped as `market_closed` alerts with the same message as th
 | Setting | Where | Default | Meaning |
 |---|---|---|---|
 | `CYCLE_SECONDS` | `constants.py` | 60 | one tick; also the due rule's window after a restart |
+| `TODAY_CANDLES_ONLY` | `constants.py` | `["day"]` | holding types whose strategies never run on an earlier day's last candle (section 3a) |
 | `BUY_ORDER` | `constants.py` | `"strategy_priority"` | how buys are ordered; a probability rule later changes only `order_buys` |
 | `STRATEGY_PRIORITY` | `constants.py` | `[]` | names, highest first; unlisted strategies go after, by name |
 | `ENABLED_ASSET_CLASSES` | `constants.py` | `["stock"]` | `check_settings` refuses a strategy with another `ASSET_CLASS` |

@@ -255,7 +255,8 @@ Every Alpaca call has a 10-second timeout (`ALPACA_TIMEOUT_SECONDS`). Without on
 
 | Failure | Did Alpaca get the order? | broker.py raises | place_order |
 |---|---|---|---|
-| timeout / lost connection | unknown | `BrokerUnavailable` | look it up, then retry |
+| timeout / lost connection / an answer cut off on the way | unknown | `BrokerUnavailable` | look it up, then retry |
+| an answer that can't be read (not JSON) | unknown | `AnswerUnreadable`, a `BrokerUnavailable` | look it up, then retry |
 | 5xx (Alpaca's server error) | unknown | `BrokerUnavailable` | look it up, then retry |
 | 429 after alpaca-py's own retries | no | `BrokerUnavailable` | look it up, then retry |
 | 422 `client_order_id must be unique` | **yes**, earlier | `DuplicateOrder` | look it up and keep it |
@@ -327,7 +328,7 @@ A repaired leg is saved with what it already sold, so a close never sells those 
 
 Only the asset classes in `BRACKET_ASSET_CLASSES` are expected to have legs.
 
-**One bad order never stops the rest.** An order whose answer can't be read, whose lookup Alpaca refuses (`LookupRefused`: any 4xx but 404, on either of `find_order`'s two calls; a 404 after the order was found is a refusal too, never "no such order"), or that the database refuses, is rolled back and alerted once ("Couldn't check an order: momentum buy AAPL. The bot retries every minute."; the log has the order's ID and the error), the others still settle, and one more alert says when it settles or no longer needs to.
+**One bad order never stops the rest.** An order whose answer can't be read (`AnswerUnreadable`), whose lookup Alpaca refuses (`LookupRefused`: any 4xx but 404, on either of `find_order`'s two calls; a 404 after the order was found is a refusal too, never "no such order"), or that the database refuses, is rolled back and alerted once ("Couldn't check an order: momentum buy AAPL. The bot retries every minute."; the log has the order's ID and the error), the others still settle, and one more alert says when it settles or no longer needs to.
 
 **An outage stops the pass.** A lost connection is raised. When Alpaca doesn't answer (a timeout, a server error, a rate limit), the pass stops at that order and the rest wait for the next pass, since settling runs before the exits: asking about every order in turn could delay them by each lookup's timeout. 401 and 403 refuse the keys or the account, not one order, so they count as Alpaca not answering. The order that stopped a pass is asked about last in the next ones (`SettleWatch.stalled`, until Alpaca answers about it), so one order Alpaca never answers about can't stop the others from settling. A stopped pass sends no "can check this order again" or "No stop or target is missing any more" alert, since it didn't look at every order.
 

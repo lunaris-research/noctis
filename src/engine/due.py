@@ -6,7 +6,7 @@ Decide whether a strategy runs this tick: only when its time frame has closed a 
 #Standard Library
 from datetime import datetime
 
-def is_due(newest_close: datetime | None, last_close: datetime | None) -> bool:
+def is_due(newest_close: datetime | None, last_close: datetime | None, session_open: datetime | None = None) -> bool:
     """Return True if a strategy should run on its newest closed candle this tick
 
     With no memory of the last candle it ran on (after a restart), the current candle is never due: a tick
@@ -16,10 +16,14 @@ def is_due(newest_close: datetime | None, last_close: datetime | None) -> bool:
     Parameters:
         newest_close (datetime | None): When its time frame's newest finished candle ended (latest_close)
         last_close (datetime | None): When the candle it last ran on ended; None after a restart
+        session_open (datetime | None): Today's open, for a strategy that never runs on an earlier day's candle; None
+            for one that does
 
     Returns:
         True if the strategy is due
     """
     if newest_close is None or last_close is None:
+        return False
+    if session_open is not None and newest_close <= session_open:
         return False
     return newest_close > last_close

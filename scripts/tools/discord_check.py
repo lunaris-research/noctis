@@ -13,9 +13,9 @@ keyring unless --env says otherwise):
     python scripts/tools/discord_check.py --environment dev
     python scripts/tools/discord_check.py --environment live
 
-Exit code 0 = every set channel passed, 1 = something failed (the reason is in logs/health.log and
-logs/routine.log; a 401 on every bot post means the token is wrong, or that Discord wants the bot to connect to its
-gateway once), 2 = setup problem, nothing sent. Never prints the token. A failed post is saved to
+Exit code 0 = every set channel passed, 1 = something failed (the reason is in health.log and
+routine.log, in logs/discord_check/; a 401 on every bot post means the token is wrong, or that Discord wants the bot to
+connect to its gateway once), 2 = setup problem, nothing sent. Never prints the token. A failed post is saved to
 scripts/reports/notifications_failed_bot.log, not logs/, so the bot never resends test messages.
 """
 
@@ -90,7 +90,7 @@ def main() -> int:
         failed += not sent
         print(f"  {'PASS' if sent else 'FAIL'}  {label:24} channel {channel}")
 
-    print("ALL PASSED" if not failed else f"{failed} FAILED: see logs/health.log and logs/routine.log for why")
+    print("ALL PASSED" if not failed else f"{failed} FAILED: see the logs in logs/discord_check/ for why")
     return 0 if not failed else 1
 
 

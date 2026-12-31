@@ -179,8 +179,8 @@ class Day:
         """Alert once when GitHub tickets are off, and once when they're on again"""
         if self.tickets is None:
             self.known.broken("tickets_off", "Scheduler: GitHub tickets are off (no GITHUB_TOKEN in the secret store, "
-                                             "or no GitHub remote named origin: logs/health.log says which). Failures "
-                                             "are only reported here and in scripts/reports/.")
+                                             "or no GitHub remote named origin: logs/scheduler/health.log says which). "
+                                             "Failures are only reported here and in scripts/reports/.")
         else:
             self.known.fixed("tickets_off", "Scheduler: GitHub tickets are on again.")
 

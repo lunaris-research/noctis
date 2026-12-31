@@ -21,9 +21,9 @@ from alpaca_client import create_alpaca_trading_client, create_alpaca_shd_client
 from config.constants import MARKET_DATA_PLAN, MARKET_DATA_PROFILES
 from config.settings import get_market_data_profile
 from data import get_latest_trades
-from logger import LOG_DIR
+from logger import PROCESS_LOG_DIR
 
-API_LOG = LOG_DIR / "api.log"
+API_LOG = PROCESS_LOG_DIR / "api.log"
 
 
 def main():

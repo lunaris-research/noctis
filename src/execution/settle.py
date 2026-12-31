@@ -11,11 +11,11 @@ import pyodbc
 
 #Local Imports
 from config.constants import BRACKET_ASSET_CLASSES, STUCK_ORDER_SECONDS
-from execution.broker import BrokerUnavailable, LookupRefused
+from execution.broker import AnswerUnreadable, BrokerUnavailable, LookupRefused
 from execution.legs import LEG_NAMES, order_name, save_legs
 from logger import ChangeLog, trades_log
 from notifications import send
-from storage.connections import is_connection_error, rollback_quietly
+from storage.connections import is_connection_error, rollback_quietly, to_db_time
 from storage.exits import get_open_position, get_unfinished_cancels
 from storage.fills import FINAL_STATUSES, get_order_position, update_order_from_broker
 from storage.orders import DONE_STATUSES, get_buys_without_legs, get_stuck_orders, mark_not_sent, save_settled_from
@@ -89,14 +89,14 @@ def settle_stuck_orders(conn, broker, now: datetime | None = None, stuck_seconds
     or holds shares but has no leg rows gets them from Alpaca, linked to its position; when Alpaca has none either,
     that's alerted once and nothing is sold. Legs saved with the stop already ended while the buy holds shares are
     alerted too. If Alpaca doesn't answer, the pass stops there: the rest wait for the next pass, which asks about that
-    order last, and it sends no recovery alert. An order whose lookup Alpaca refuses, or that fails on the database or
-    a bug, is rolled back and alerted, and the others still settle. Settling an "unknown" order sends one alert,
-    closing the alert place_order sent.
+    order last, and it sends no recovery alert. An order whose lookup Alpaca refuses or answers unreadably, or that
+    fails on the database or a bug, is rolled back and alerted, and the others still settle. Settling an "unknown" order
+    sends one alert, closing the alert place_order sent.
 
     Parameters:
         conn (Connection): An open database connection; this function commits after each order
         broker (AlpacaBroker): The broker to look orders up with
-        now (datetime | None): The UTC time now; the clock if None
+        now (datetime | None): The UTC time now, with or without its time zone; the clock if None
         stuck_seconds (int): How old a row must be before it counts as stuck
         watch (SettleWatch | None): What earlier passes alerted; None alerts every failure of this pass
 
@@ -107,6 +107,8 @@ def settle_stuck_orders(conn, broker, now: datetime | None = None, stuck_seconds
         pyodbc.Error if the connection is lost or the orders can't be read
     """
     now = now or _utc_now()
+    if now.tzinfo is not None:
+        now = to_db_time(now)
     watch = SettleWatch() if watch is None else watch
     settled, left, worked, without, last = [], set(), set(), set(), []
     stuck_before = now - timedelta(seconds=stuck_seconds)
@@ -168,7 +170,7 @@ def _attempt(conn, row: dict, watch: SettleWatch, action):
     try:
         return action()
     except Exception as error:
-        outage = isinstance(error, BrokerUnavailable) and not isinstance(error, LookupRefused)
+        outage = isinstance(error, BrokerUnavailable) and not isinstance(error, (LookupRefused, AnswerUnreadable))
         if outage:
             watch.stalled.add(client_order_id)
             trades_log.warning(f"Settling stopped until the next pass, which asks about {client_order_id} "

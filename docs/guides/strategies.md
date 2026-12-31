@@ -357,7 +357,7 @@ No candle or trade yet (a weekend or a holiday) isn't a problem; only a refusal 
 |---|---|
 | `0` | Everything was checked and passed |
 | `1` | A bad setting, a missing secret, a strategy startup would skip (except one blocked in this environment that holds nothing), a missing table, column, view or skip reason, a database that refuses a read (a missing grant or table: no strategy would load), Alpaca refusing the keys or the data plan, an account that isn't active or is blocked, Discord refusing the token or a channel, or no critical channel |
-| `3` | No problem found, but not everything could be checked: the database didn't answer (the settings and classes still are; a class that passes shows `CLASS OK`), its tables couldn't be compared with the SQL files, `strategies.ALL` is empty, Alpaca or Discord didn't answer (a timeout, a server error or a rate limit) or sent an answer that couldn't be read, the Alpaca check itself broke, or the check itself broke (`logs/health.log` has the details) |
+| `3` | No problem found, but not everything could be checked: the database didn't answer (the settings and classes still are; a class that passes shows `CLASS OK`), its tables couldn't be compared with the SQL files, `strategies.ALL` is empty, Alpaca or Discord didn't answer (a timeout, a server error or a rate limit) or sent an answer that couldn't be read, the Alpaca check itself broke, or the check itself broke (`logs/predeploy_check/health.log` has the details) |
 | `78` | The environment didn't load, so nothing was checked |
 
 It never prints a budget, money, the account number or a secret. It doesn't check the FMP key: a wrong key shows at the first screen, which is alerted and retried. An options data check comes with options.

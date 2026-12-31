@@ -24,7 +24,7 @@ from audit.watch import AuditWatch
 from config.constants import (ACTIVITY_LOOKBACK_DAYS, AUDIT_CATCH_UP_MAX_DAYS, AUDIT_MINUTES_AFTER_CLOSE,
                               AUDIT_REPEAT_MINUTES, AUDIT_RETRY_MINUTES, CASH_TOLERANCE, END_OF_DAY_CLOSE_MINUTES)
 from data import NEW_YORK, session_times
-from execution.broker import BrokerError
+from execution.broker import AnswerUnreadable, BrokerError
 from fills.events import from_activity, from_saved
 from fills.handler import Alert, HandleResult, process_update
 from logger import audit_log
@@ -343,7 +343,8 @@ def run_audit(conn, broker, audit_date: date, now: datetime, calendar: dict, *, 
         account = broker.get_account() if check_now else None
         held = broker.get_positions() if check_now else None
     except BrokerError as error:
-        return _not_run(conn, audit_date, audit_type, "Alpaca didn't answer", str(error), watch, alert, notify)
+        why = ("Alpaca's answer couldn't be read" if isinstance(error, AnswerUnreadable) else "Alpaca didn't answer")
+        return _not_run(conn, audit_date, audit_type, why, str(error), watch, alert, notify)
     except Exception as error:
         return _not_run(conn, audit_date, audit_type, "Alpaca's answer couldn't be read",
                         f"{type(error).__name__}: {error}", watch, alert, notify)
