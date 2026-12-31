@@ -33,6 +33,7 @@ from notifications import retry_failed, send
 from order_review import OrderFactsUnavailable
 from risk import RiskContext, RiskStateUnavailable, build_context, record_risk_events
 from storage.connections import get_connection, is_connection_error, rollback_quietly
+from storage.exits import get_unfinished_cancels
 from storage.risk import get_open_positions
 from storage.strategies import get_active_strategies
 from watchlist import Watchlist
@@ -317,10 +318,14 @@ class _Cycle:
 
     def _check_order_answers(self) -> bool:
         """Fail "order_answers" while an order's record or a close's cancels may not match Alpaca, else clear it"""
-        if orders_blocking_buys(self.conn) or self.state.exit_watch.unsaved_cancels:
-            self.state.failed_writes.add(ANSWER_WRITE)
+        writes = self.state.failed_writes
+        cancels = set(get_unfinished_cancels(self.conn))
+        blocking = orders_blocking_buys(self.conn)
+        if blocking or self.state.exit_watch.unsaved_cancels:
+            writes.add(ANSWER_WRITE)
+            writes.cancels_only = cancels.issuperset(blocking)
         else:
-            self.state.failed_writes.discard(ANSWER_WRITE)
+            writes.discard(ANSWER_WRITE)
         return True
 
     def _due(self) -> _Due:

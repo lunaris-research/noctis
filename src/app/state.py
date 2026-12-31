@@ -57,6 +57,7 @@ class BotState:
     when to try again after a try that didn't finish; labels_ran_at and labels_retry_at are the same for the shadow
     labeler, and label_watch the causes shadow buys fail to label with. health_reader reads the heartbeat's values;
     cycle_report is the cycle that ran since the last heartbeat; write_watch the failing saves already alerted;
+    answers_failing whether the last cycle ended with saved orders that may not match Alpaca;
     catch_up_watch the fills and orders the fill catch-up can't read;
     digests_sent maps each digest kind to where its last window ended (None until read from bot_events);
     summaries_sent the same for each daily summary's New York date; modes each strategy's last saved mode;
@@ -81,6 +82,7 @@ class BotState:
     health_reader: HealthReader | EmptyReader | None = None
     cycle_report: CycleReport | None = None
     write_watch: ChangeLog = field(default_factory=lambda: ChangeLog(health_log))
+    answers_failing: bool = False
     catch_up_watch: ChangeLog = field(default_factory=lambda: ChangeLog(trades_log))
     audit_watch: AuditWatch = field(default_factory=AuditWatch)
     audit_ran_at: datetime | None = None

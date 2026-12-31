@@ -358,12 +358,17 @@ RESTART_FORGETS = " Check Alpaca before restarting: a restart would forget a sal
 ORDERS_MISMATCH = "Buying stopped: saved orders may not match Alpaca. Sells still work."
 
 def _alert_failed_writes(state: BotState, services: Services):
-    """Alert each save that started failing since the last cycle, and each that works again"""
+    """Alert each save that starts failing or works again; a slow cancel only once a second cycle finds it"""
     alert = lambda message: services.notify("critical", message)
-    failing = set(state.cycle_state.failed_writes)
+    writes = state.cycle_state.failed_writes
+    failing = set(writes)
     forgets = state.cycle_state.exit_watch.unsaved_starts.failing
     mismatch = ORDERS_MISMATCH + (RESTART_FORGETS if forgets else "")
-    for name in sorted(failing):
+    waits = ANSWER_WRITE in failing and writes.cancels_only and not (state.answers_failing or forgets)
+    state.answers_failing = ANSWER_WRITE in failing
+    if waits:
+        health_log.warning(f"Buys blocked by failed writes: {ANSWER_WRITE}; alerted if the next cycle still finds it")
+    for name in sorted(failing - {ANSWER_WRITE} if waits else failing):
         state.write_watch.failed(name, mismatch if name == ANSWER_WRITE else
                                  f"Buying stopped: the bot can't save {name.replace('_', ' ')}. Sells still work.",
                                  alert, detail=f"Buys blocked by failed writes: {name}")
