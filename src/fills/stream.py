@@ -18,7 +18,7 @@ from config.constants import CATCH_UP_SECONDS, SHUTDOWN_POLL_SECONDS
 from execution.broker import BrokerUnavailable
 from fills.catch_up import catch_up
 from fills.events import from_stream
-from fills.handler import Alert, process_update
+from fills.handler import Alert, event_name, process_update
 from logger import ChangeLog, trades_log
 from notifications import send
 from storage.connections import CONNECT_ERRORS, get_connection, rollback_quietly
@@ -76,12 +76,13 @@ class FillStream:
         """Send each alert once per run, so a fill retried every minute doesn't repeat its alert
 
         Parameters:
-            alerts (list): Alert(kind, message, asset) tuples
+            alerts (list): Alerts; two with the same message but another detail are both sent
         """
-        for kind, message, asset in alerts:
-            if message not in self.alerted:
-                self.alerted.add(message)
-                self.notify(kind, message, asset)
+        for alert in alerts:
+            key = alert.detail or alert.message
+            if key not in self.alerted:
+                self.alerted.add(key)
+                alert.post(self.notify)
 
     def _stream_connection(self):
         """Return the stream thread's connection, opening it if needed"""
@@ -116,9 +117,10 @@ class FillStream:
         except CONNECT_ERRORS as error:
             self._drop_stream_connection()
             trades_log.error(f"Couldn't save {update.event_type} for {update.alpaca_order_id}: {error}")
-            self.send_alerts([Alert("critical", f"The fill stream couldn't save a {update.event_type} for "
-                                           f"{update.ticker} ({update.alpaca_order_id}): {error}. "
-                                           "The catch-up will look for it every minute.")])
+            self.send_alerts([Alert("critical", f"Couldn't save {event_name(update)}. The bot looks for it again every "
+                                                "minute.",
+                                    detail=f"The fill stream couldn't save a {update.event_type} for {update.ticker} "
+                                           f"({update.alpaca_order_id}): {error}")])
             return
         self.send_alerts(result.alerts)
 
@@ -136,8 +138,9 @@ class FillStream:
             where = f"it couldn't be saved ({type(error).__name__}), so it's only in trades.log"
         else:
             where = "saved raw in broker_events"
-        self.send_alerts([Alert("critical", f"The fill stream got a message it couldn't read (event "
-                                       f"{data.get('event')!r}); {where}.")])
+        self.send_alerts([Alert("critical", "Alpaca sent a message the bot couldn't read. Check the log.",
+                                detail=f"The fill stream got a message it couldn't read (event {data.get('event')!r}); "
+                                       f"{where}.")])
 
     async def _on_message(self, message: dict):
         """Pass one stream message's data part to handle_message"""
@@ -162,11 +165,13 @@ class FillStream:
         except Exception as error:
             rollback_quietly(conn, "the catch-up's time")
             trades_log.error("Couldn't save where the catch-up got to", exc_info=error)
-            self.catch_up_problems.failed(CATCH_UP_TIME, "The fill stream's catch-up works, but where it got to "
-                                          f"couldn't be saved ({type(error).__name__}: {error}). The next one asks "
-                                          "Alpaca for the same fills again; no fill is lost.", self._alert_critical)
+            self.catch_up_problems.failed(CATCH_UP_TIME, "The fill stream couldn't save how far it got. No fill is "
+                                          "lost.", self._alert_critical,
+                                          detail="Where the fill stream's catch-up got to couldn't be saved "
+                                                 f"({type(error).__name__}: {error}); the next one asks Alpaca for the "
+                                                 "same fills again")
             return
-        self.catch_up_problems.recovered(CATCH_UP_TIME, "Where the fill stream's catch-up got to is saved again.",
+        self.catch_up_problems.recovered(CATCH_UP_TIME, "The fill stream saves how far it got again.",
                                          self._alert_critical)
 
     def catch_up_once(self):
@@ -178,9 +183,10 @@ class FillStream:
         try:
             conn = self.connect()
         except CONNECT_ERRORS as error:
-            self.catch_up_problems.failed(CATCH_UP_DATABASE, f"The fill stream can't reach the database for its "
-                                          f"catch-up ({type(error).__name__}: {error}). It tries again every minute.",
-                                          self._alert_critical)
+            self.catch_up_problems.failed(CATCH_UP_DATABASE, "The fill stream can't reach the database. It retries "
+                                          "every minute.", self._alert_critical,
+                                          detail="The fill stream can't reach the database for its catch-up "
+                                                 f"({type(error).__name__}: {error})")
             return
         try:
             started = _utc_now()
@@ -190,17 +196,18 @@ class FillStream:
                 insert_bot_event(conn, FILL_CATCH_UP, result.summary, process=self.process)
                 conn.commit()
             self._save_catch_up_time(conn, result.complete_to, started)
-            self.catch_up_problems.recovered(CATCH_UP_DATABASE, "The fill stream's catch-up reaches the database "
-                                             "again.", self._alert_critical)
-            self.catch_up_problems.recovered(CATCH_UP_RUN, "The fill stream's catch-up runs to the end again.",
+            self.catch_up_problems.recovered(CATCH_UP_DATABASE, "The fill stream reaches the database again.",
+                                             self._alert_critical)
+            self.catch_up_problems.recovered(CATCH_UP_RUN, "The fill stream checks for missed fills again.",
                                              self._alert_critical)
         except BrokerUnavailable as error:
             trades_log.warning(f"Catch-up skipped, Alpaca didn't answer: {error}")
         except Exception as error:
             rollback_quietly(conn, "the fill stream's catch-up")
             trades_log.error(f"Catch-up failed: {type(error).__name__}: {error}", exc_info=error)
-            self.catch_up_problems.failed(CATCH_UP_RUN, f"The fill stream's catch-up failed ({type(error).__name__}: "
-                                          f"{error}). It tries again every minute.", self._alert_critical)
+            self.catch_up_problems.failed(CATCH_UP_RUN, "The fill stream couldn't check for missed fills. It retries "
+                                          "every minute.", self._alert_critical,
+                                          detail=f"The fill stream's catch-up failed ({type(error).__name__}: {error})")
         finally:
             self._close_catch_up(conn)
 
@@ -242,7 +249,8 @@ class FillStream:
         if stop.requested:
             return stop.reason
         trades_log.critical("The trade-updates stream stopped; exiting so the process restarts")
-        self.send_alerts([Alert("critical", "The fill stream's listener stopped; the process is exiting to restart.")])
+        self.send_alerts([Alert("critical", "The fill stream stopped listening and shut down to restart. Check that "
+                                            "it's running.")])
         self._save_listener_stop()
         raise SystemExit(1)
 
@@ -252,8 +260,9 @@ class FillStream:
             upkeep(now())
         except Exception as error:
             trades_log.error(f"Fill stream upkeep failed: {type(error).__name__}: {error}", exc_info=error)
-            self.send_alerts([Alert("critical", f"The fill stream's upkeep failed ({type(error).__name__}: {error}); "
-                                                "the catch-up goes on.")])
+            self.send_alerts([Alert("critical", "The fill stream couldn't save its heartbeat or resend messages. Fills "
+                                                "are still recorded.",
+                                    detail=f"The fill stream's upkeep failed ({type(error).__name__}: {error})")])
 
     def _save_listener_stop(self):
         """Save a bot_crashed row for the stopped listener (best effort: a failure is only logged)"""

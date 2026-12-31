@@ -172,8 +172,7 @@ def test_strategy_failing_on_one_ticker_still_runs_the_rest_and_alerts_once(bot_
     second = run(bot_conn, client, due, watchlist=("AAPL", "MSFT", "TSLA"), error_watch=error_watch)
 
     assert [candidate.signal.ticker for candidate in first.candidates] == ["AAPL", "TSLA"]
-    assert (first.alerts, first.errors) == (["faulty failed on 1 ticker: MSFT (ValueError: bad MSFT). "
-                                             "Its other tickers still run."], 1)
+    assert (first.alerts, first.errors) == (["faulty failed on MSFT. Its other tickers still run."], 1)
     assert (second.alerts, second.errors) == ([], 1)
 
 def test_sell_without_a_position_is_dropped(bot_conn):
@@ -196,9 +195,8 @@ def test_failed_fetch_skips_only_its_time_frame_and_alerts_on_change(bot_conn):
     back = run(bot_conn, FakeDataClient("AAPL"), due, fetch_watch=fetch_watch)
 
     assert (set(first.fetched), first.errors, second.alerts) == ({"half_hour"}, 1, [])
-    assert first.alerts == ["Couldn't fetch 15Min candles for buyer: ConnectionError: down. Those strategies skip "
-                            "until it works; exits still run."]
-    assert (set(back.fetched), back.alerts) == ({"buyer", "half_hour"}, ["15Min candles are back; buyer runs again."])
+    assert first.alerts == ["Couldn't get 15Min candles, so buyer can't run. Positions still close on time."]
+    assert (set(back.fetched), back.alerts) == ({"buyer", "half_hour"}, ["15Min candles are back. buyer runs again."])
 
 def test_empty_ticker_is_saved_as_bad_data_and_not_given_to_the_strategy(bot_conn):
     """Save a bad data_health row for a ticker with no candles, skip it for the strategy, and count it"""
@@ -353,8 +351,7 @@ def test_bug_in_one_time_frame_alerts_once_and_the_others_still_run(bot_conn, mo
     second = run(bot_conn, FakeDataClient("AAPL"), due, fetch_watch=fetch_watch)
 
     assert (set(first.fetched), first.errors, second.alerts) == ({"half_hour"}, 1, [])
-    assert first.alerts == ["Couldn't run the 15Min strategies (buyer): RuntimeError: boom. The other time frames "
-                            "still run."]
+    assert first.alerts == ["Couldn't run the 15Min strategies (buyer). The others still run."]
 
 def test_data_check_bug_alerts_once_per_time_frame_and_once_on_recovery(bot_conn, monkeypatch):
     """Alert once while a ticker's data check keeps raising, and once when the checks work again"""
@@ -376,9 +373,8 @@ def test_data_check_bug_alerts_once_per_time_frame_and_once_on_recovery(bot_conn
     failing.clear()
     back = run(bot_conn, client, due, watchlist=("MSFT",), check_watch=check_watch)
 
-    assert first.alerts == ["15Min data checks failed on 1 ticker: MSFT (TypeError: bad timestamp). Those tickers "
-                            "are skipped; the others still run."]
-    assert (second.alerts, back.alerts) == ([], ["15Min data checks work again."])
+    assert first.alerts == ["15Min price data checks failed on MSFT, so they're skipped. The others still run."]
+    assert (second.alerts, back.alerts) == ([], ["15Min price data checks work again."])
 
 def test_failed_data_health_save_is_counted_and_alerted_once(bot_conn):
     """Count a failed data_health save as an error and alert it once while it keeps failing"""
@@ -390,7 +386,7 @@ def test_failed_data_health_save_is_counted_and_alerted_once(bot_conn):
     second = run(conn, FakeDataClient("AAPL"), due, watchlist=("AAPL", "ZZZZ"), fetch_watch=fetch_watch)
 
     alerts = [message[:40] for message in first.alerts]
-    assert (first.errors, alerts) == (1, ["Couldn't save 15Min data_health rows: Pr"])
+    assert (first.errors, alerts) == (1, ["Couldn't save the 15Min price data check"])
     assert second.alerts == []
 
 def test_ticker_whose_data_check_starts_failing_while_another_still_fails_is_alerted(bot_conn, monkeypatch):
@@ -414,7 +410,7 @@ def test_ticker_whose_data_check_starts_failing_while_another_still_fails_is_ale
     second = run(bot_conn, client, due, watchlist=("AAPL", "MSFT"), check_watch=check_watch)
 
     assert [message[:44] for message in first.alerts + second.alerts] == \
-        ["15Min data checks failed on 1 ticker: AAPL (", "15Min data checks failed on 1 ticker: MSFT ("]
+        ["15Min price data checks failed on AAPL, so t", "15Min price data checks failed on MSFT, so t"]
 
 def test_time_frame_whose_fetch_fails_after_a_bug_does_not_say_it_runs_again(bot_conn, monkeypatch):
     """Say the strategies run again only once they really ran, not when the run ended at a failed fetch"""
@@ -436,8 +432,9 @@ def test_time_frame_whose_fetch_fails_after_a_bug_does_not_say_it_runs_again(bot
         alerts.append([message[:28] for message in run(bot_conn, FakeDataClient("AAPL"), due,
                                                          fetch_watch=fetch_watch).alerts])
 
-    assert alerts == [["Couldn't run the 15Min strat"], ["Couldn't fetch 15Min candles"],
-                      ["15Min candles are back; buye", "The 15Min strategies run aga"]]
+    assert alerts == [["Couldn't run the 15Min strat"],
+                      ["Couldn't get 15Min candles, "],
+                      ["15Min candles are back. buye", "The 15Min strategies run aga"]]
 
 def test_bug_saving_data_health_drops_the_rows_and_the_strategies_still_run(bot_conn, monkeypatch):
     """Treat a bug saving data_health like a failed save: dropped, counted, alerted once; the strategies still run"""
@@ -452,7 +449,7 @@ def test_bug_saving_data_health_drops_the_rows_and_the_strategies_still_run(bot_
                  watchlist=("AAPL", "ZZZZ"), fetch_watch=fetch_watch)
 
     assert (list(recorder.seen), result.errors, conn.commits) == (["AAPL"], 1, 0)
-    assert [message[:52] for message in result.alerts] == ["Couldn't save 15Min data_health rows: ValueError: ca"]
+    assert [message[:52] for message in result.alerts] == ["Couldn't save the 15Min price data checks. The strat"]
 
 def test_alert_is_sent_when_it_happens_so_a_lost_connection_later_cannot_lose_it(bot_conn):
     """Send each alert as it's raised, so a later lost connection can't lose it"""
@@ -464,7 +461,7 @@ def test_alert_is_sent_when_it_happens_so_a_lost_connection_later_cannot_lose_it
     with pytest.raises(pyodbc.OperationalError):
         run(conn, down, due, watchlist=("AAPL", "ZZZZ"), alert=sent.append)
 
-    assert [message.startswith("Couldn't fetch 15Min candles") for message in sent] == [True]
+    assert [message.startswith("Couldn't get 15Min candles") for message in sent] == [True]
 
 def test_bug_inside_the_candle_fetch_is_logged_with_its_traceback(bot_conn, caplog):
     """Log the traceback of a fetch that failed on an answer it couldn't read, so a bug there can be found"""
@@ -516,9 +513,7 @@ def test_result_that_is_not_a_signal_fails_only_its_ticker(bot_conn):
 
     assert [(c.strategy, c.signal.ticker) for c in result.candidates] == [("wordy", "AAPL"), ("wordy", "TSLA"),
                                                                           ("seller", "MSFT")]
-    assert (result.alerts, result.errors) == (
-        ["wordy failed on 1 ticker: MSFT (TypeError: generate_signal returned a str. Expected a Signal or None). Its "
-         "other tickers still run."], 1)
+    assert (result.alerts, result.errors) == (["wordy failed on MSFT. Its other tickers still run."], 1)
 
 def test_data_check_of_a_ticker_that_left_the_list_is_not_called_working(bot_conn, monkeypatch):
     """Send no recovery for a failing ticker that's no longer checked"""
@@ -538,7 +533,7 @@ def test_strategy_failing_on_a_ticker_it_doesnt_hold_alerts_health(bot_conn):
 
     run(bot_conn, FakeDataClient("AAPL", "MSFT"), due, watchlist=("AAPL", "MSFT"), **channels.senders())
 
-    assert channels.starts() == (["faulty failed on 1 ticker: MSF"], [])
+    assert channels.starts() == (["faulty failed on MSFT. Its oth"], [])
 
 def test_strategy_failing_on_a_ticker_it_holds_alerts_critical_until_it_recovers(bot_conn):
     """Alert a strategy's failure on a ticker it holds on critical, and its recovery there too"""
@@ -551,7 +546,7 @@ def test_strategy_failing_on_a_ticker_it_holds_alerts_critical_until_it_recovers
     run(bot_conn, FakeDataClient("AAPL", "MSFT"), [(Fixed(), faulty_id)], watchlist=("AAPL",), positions=held,
         error_watch=error_watch, **channels.senders())
 
-    assert channels.starts() == ([], ["faulty failed on 1 ticker: MSF", "faulty recovered on 1 ticker: "])
+    assert channels.starts() == ([], ["faulty failed on MSFT. Its oth", "faulty works again on MSFT."])
 
 def test_another_strategys_position_doesnt_make_a_failure_critical(bot_conn):
     """Keep a failure on health when only another strategy holds the ticker (that one still makes its sells)"""
@@ -561,7 +556,7 @@ def test_another_strategys_position_doesnt_make_a_failure_critical(bot_conn):
     run(bot_conn, FakeDataClient("AAPL", "MSFT"), [(Faulty(), add_strategy(bot_conn, name="faulty"))],
         watchlist=("AAPL", "MSFT"), positions={(other_id, "MSFT"): 5}, **channels.senders())
 
-    assert channels.starts() == (["faulty failed on 1 ticker: MSF"], [])
+    assert channels.starts() == (["faulty failed on MSFT. Its oth"], [])
 
 def test_failed_fetch_of_a_time_frame_holding_a_position_alerts_critical_until_it_recovers(bot_conn):
     """Alert a fetch failure on critical when its time frame holds a position, and its recovery there too"""
@@ -574,7 +569,7 @@ def test_failed_fetch_of_a_time_frame_holding_a_position_alerts_critical_until_i
     run(bot_conn, FakeDataClient("AAPL"), due, positions={(buyer_id, "AAPL"): 5}, fetch_watch=fetch_watch,
         **channels.senders())
 
-    assert channels.starts() == ([], ["Couldn't fetch 15Min candles f", "15Min candles are back; buyer "])
+    assert channels.starts() == ([], ["Couldn't get 15Min candles, so", "15Min candles are back. buyer "])
 
 def test_failed_fetch_of_a_time_frame_holding_nothing_alerts_health(bot_conn):
     """Keep a fetch failure on health when no strategy of that time frame holds a position"""
@@ -585,7 +580,7 @@ def test_failed_fetch_of_a_time_frame_holding_nothing_alerts_health(bot_conn):
 
     run(bot_conn, down, due, positions={(half_hour_id, "AAPL"): 5}, **channels.senders())
 
-    assert channels.starts() == (["Couldn't fetch 15Min candles f"], [])
+    assert channels.starts() == (["Couldn't get 15Min candles, so"], [])
 
 def test_bug_in_a_time_frame_holding_a_position_alerts_critical(bot_conn, monkeypatch):
     """Send a time frame's bug to critical when one of its strategies holds a position"""
@@ -622,7 +617,7 @@ def test_data_check_failing_on_a_held_ticker_alerts_critical_until_it_works(bot_
     run(bot_conn, FakeDataClient("MSFT"), [(Recorder(), recorder_id)], watchlist=(), positions=held,
         check_watch=check_watch, **channels.senders())
 
-    assert channels.starts() == ([], ["15Min data checks failed on 1 ", "15Min data checks work again."])
+    assert channels.starts() == ([], ["15Min price data checks failed", "15Min price data checks work a"])
 
 def test_data_check_failing_on_a_ticker_nobody_holds_alerts_health(bot_conn, monkeypatch):
     """Keep a data check failure on health when no strategy of that time frame holds the ticker"""
@@ -632,7 +627,7 @@ def test_data_check_failing_on_a_ticker_nobody_holds_alerts_health(bot_conn, mon
     run(bot_conn, FakeDataClient("MSFT"), [(Recorder(), add_strategy(bot_conn, name="recorder"))],
         watchlist=("MSFT",), **channels.senders())
 
-    assert channels.starts() == (["15Min data checks failed on 1 "], [])
+    assert channels.starts() == (["15Min price data checks failed"], [])
 
 def test_fetch_failing_before_a_position_opens_escalates_to_critical_once(bot_conn):
     """Escalate a fetch failure from health to critical once a position opens while it fails, recovery too"""
@@ -647,9 +642,9 @@ def test_fetch_failing_before_a_position_opens_escalates_to_critical_once(bot_co
     run(bot_conn, FakeDataClient("AAPL"), [(Buyer(), buyer_id)], positions=held, fetch_watch=fetch_watch,
         **channels.senders())
 
-    assert channels.starts(40) == (["Couldn't fetch 15Min candles for buyer: "],
+    assert channels.starts(40) == (["Couldn't get 15Min candles, so buyer can"],
                                    ["Still failing, and a position is now hel",
-                                    "15Min candles are back; buyer runs again"])
+                                    "15Min candles are back. buyer runs again"])
 
 def test_fetch_recovery_goes_where_its_failure_went(bot_conn):
     """Send a fetch recovery to critical when its failure went there, even if the position closed meanwhile"""
@@ -661,7 +656,7 @@ def test_fetch_recovery_goes_where_its_failure_went(bot_conn):
         **channels.senders())
     run(bot_conn, FakeDataClient("AAPL"), [(Buyer(), buyer_id)], fetch_watch=fetch_watch, **channels.senders())
 
-    assert channels.starts() == ([], ["Couldn't fetch 15Min candles f", "15Min candles are back; buyer "])
+    assert channels.starts() == ([], ["Couldn't get 15Min candles, so", "15Min candles are back. buyer "])
 
 def test_new_fetch_failure_after_a_critical_one_starts_on_health(bot_conn):
     """Start a new failure on health when nothing is held, even though the last one went to critical"""
@@ -674,8 +669,8 @@ def test_new_fetch_failure_after_a_critical_one_starts_on_health(bot_conn):
     run(bot_conn, FakeDataClient("AAPL"), [(Buyer(), buyer_id)], fetch_watch=fetch_watch, **channels.senders())
     run(bot_conn, down, [(Buyer(), buyer_id)], fetch_watch=fetch_watch, **channels.senders())
 
-    assert channels.starts() == (["Couldn't fetch 15Min candles f"],
-                                 ["Couldn't fetch 15Min candles f", "15Min candles are back; buyer "])
+    assert channels.starts() == (["Couldn't get 15Min candles, so"],
+                                 ["Couldn't get 15Min candles, so", "15Min candles are back. buyer "])
 
 def test_bug_failing_before_a_position_opens_escalates_to_critical(bot_conn, monkeypatch):
     """Escalate a time frame's bug alerted on health to critical once one of its strategies holds a position"""
@@ -691,6 +686,40 @@ def test_bug_failing_before_a_position_opens_escalates_to_critical(bot_conn, mon
 
     assert channels.starts() == (["Couldn't run the 15Min strateg"], ["Still failing, and a position "])
 
+HELD = ("AAPL", "F", "KSS", "MSFT", "T")
+"""More held tickers than one alert names"""
+
+@pytest.mark.parametrize("held_before", [True, False])
+def test_fetch_failure_logs_every_held_ticker(bot_conn, caplog, held_before):
+    """Log every held ticker of a failed fetch, held from the start or only later, though the alert names three"""
+    channels, fetch_watch, buyer_id = Channels(), ChangeLog(api_log), add_strategy(bot_conn, name="buyer")
+    down = FakeDataClient(*HELD, error=requests.exceptions.ConnectionError("down"), fail={"15Min"})
+    held = {(buyer_id, ticker): 5 for ticker in HELD}
+
+    for positions in ((held,) if held_before else ({}, held)):
+        run(bot_conn, down, [(Buyer(), buyer_id)], positions=positions, fetch_watch=fetch_watch, **channels.senders())
+
+    assert "AAPL, F, KSS, +2 more" in channels.critical[0]
+    assert "held: AAPL, F, KSS, MSFT, T" in caplog.text
+
+class AlwaysFaulty(Buyer):
+    """Test-only strategy: raises on every ticker"""
+    NAME = "faulty"
+
+    def generate_signal(self, ticker, candles, position):
+        raise ValueError(f"bad {ticker}")
+
+def test_strategy_failing_on_newly_held_tickers_logs_them_all(bot_conn, caplog):
+    """Log every ticker a strategy still fails on once it holds them, though the alert names three"""
+    channels, error_watch, faulty_id = Channels(), ErrorWatch(), add_strategy(bot_conn, name="faulty")
+
+    for positions in ({}, {(faulty_id, ticker): 5 for ticker in HELD}):
+        run(bot_conn, FakeDataClient(*HELD), [(AlwaysFaulty(), faulty_id)], watchlist=HELD, positions=positions,
+            error_watch=error_watch, **channels.senders())
+
+    assert "+2 more" in channels.critical[0]
+    assert "held: AAPL, F, KSS, MSFT, T" in caplog.text
+
 def test_strategy_failing_before_it_holds_the_ticker_escalates_to_critical_once(bot_conn):
     """Escalate a strategy's failure from health to critical once it holds the ticker, recovery too"""
     channels, error_watch = Channels(), ErrorWatch()
@@ -705,8 +734,8 @@ def test_strategy_failing_before_it_holds_the_ticker_escalates_to_critical_once(
     run(bot_conn, FakeDataClient("MSFT"), [(Fixed(), faulty_id)], watchlist=("MSFT",), positions=held,
         error_watch=error_watch, **channels.senders())
 
-    assert channels.starts(40) == (["faulty failed on 1 ticker: MSFT (ValueEr"],
-                                   ["faulty still fails on MSFT, which it now", "faulty recovered on 1 ticker: MSFT."])
+    assert channels.starts(40) == (["faulty failed on MSFT. Its other tickers"],
+                                   ["faulty still fails on MSFT, now held: no", "faulty works again on MSFT."])
 
 def test_strategy_recovery_goes_where_its_failure_went(bot_conn):
     """Send a strategy's recovery to critical when its failure went there, even if the position closed meanwhile"""
@@ -718,7 +747,7 @@ def test_strategy_recovery_goes_where_its_failure_went(bot_conn):
     run(bot_conn, FakeDataClient("MSFT"), [(Fixed(), faulty_id)], watchlist=("MSFT",), error_watch=error_watch,
         **channels.senders())
 
-    assert channels.starts() == ([], ["faulty failed on 1 ticker: MSF", "faulty recovered on 1 ticker: "])
+    assert channels.starts() == ([], ["faulty failed on MSFT. Its oth", "faulty works again on MSFT."])
 
 def test_data_check_failing_before_the_ticker_is_held_escalates_to_critical(bot_conn, monkeypatch):
     """Escalate a data check failure from health to critical once the ticker is held, recovery too"""
@@ -744,8 +773,8 @@ def test_data_check_failing_before_the_ticker_is_held_escalates_to_critical(bot_
     run(bot_conn, FakeDataClient("MSFT"), [(Recorder(), recorder_id)], watchlist=("MSFT",), check_watch=check_watch,
         **channels.senders())
 
-    assert channels.starts(40) == (["15Min data checks failed on 1 ticker: MS"],
-                                   ["15Min data checks still fail on MSFT, wh", "15Min data checks work again."])
+    assert channels.starts(40) == (["15Min price data checks failed on MSFT, "],
+                                   ["15Min price data checks still fail on MS", "15Min price data checks work again."])
 
 def note_for(*tickers) -> str:
     """The sentence a failure on held tickers ends with"""
@@ -813,10 +842,9 @@ def test_data_check_that_partly_clears_then_breaks_again_alerts_again(bot_conn, 
         runs.append(run(bot_conn, FakeDataClient("AAPL", "MSFT"), due, watchlist=("AAPL", "MSFT"),
                         check_watch=check_watch).alerts)
 
-    assert runs == [["15Min data checks failed on 2 tickers: AAPL (ValueError: bad), MSFT (ValueError: bad). Those "
-                     "tickers are skipped; the others still run."], [],
-                    ["15Min data checks failed on 1 ticker: AAPL (ValueError: bad). Those tickers are skipped; the "
-                     "others still run."]]
+    assert runs == [["15Min price data checks failed on AAPL, MSFT, so they're skipped. The others still run."],
+                    [],
+                    ["15Min price data checks failed on AAPL, so they're skipped. The others still run."]]
 
 def test_off_strategy_runs_on_its_held_tickers_while_a_live_one_runs_on_the_watchlist(bot_conn):
     """Give an off strategy only the tickers it holds and a live one of the same time frame the watchlist, in one run"""

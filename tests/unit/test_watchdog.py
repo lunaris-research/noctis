@@ -46,21 +46,22 @@ def test_stale_heartbeat_is_alerted_critical_with_when_it_last_beat(tmp_path):
     check(WatchdogLog(tmp_path / "watchdog.log"), now, {"bot": now - timedelta(minutes=10),
                                                        "fill_stream": now - timedelta(minutes=1)}, discord)
 
-    assert discord.sent == [("critical", "Noctis bot heartbeat is stale: last one at 10:20 ET, more than 5 minutes "
-                                         "ago. Is it stopped or stuck?")]
+    assert discord.sent == [("critical", "The bot hasn't responded since 10:20 AM ET. Check that it's running.")]
 
-def test_stale_heartbeat_is_alerted_once_and_its_recovery_once(tmp_path):
+def test_stale_heartbeat_is_alerted_once_and_its_recovery_once(tmp_path, caplog):
     """Stay quiet on later checks while it's still stale, and alert once when it's fresh again"""
     discord, log, now = Discord(), WatchdogLog(tmp_path / "watchdog.log"), utc(25, 15, 30)
     stale = {"bot": now - timedelta(minutes=10), "fill_stream": now}
 
+    caplog.set_level("INFO")
     check(log, now, stale, discord)
     check(WatchdogLog(tmp_path / "watchdog.log"), now + timedelta(minutes=5), stale, discord)
     check(WatchdogLog(tmp_path / "watchdog.log"), now + timedelta(minutes=10),
           {"bot": now + timedelta(minutes=9), "fill_stream": now + timedelta(minutes=9)}, discord)
+    assert "bot recovered; last heartbeat 2026-11-25 15:39:00 UTC" in caplog.text
 
-    assert [message.split(":")[0] for _, message in discord.sent] == ["Noctis bot heartbeat is stale",
-                                                                     "Noctis bot heartbeat is fresh again"]
+    assert [message.split(":")[0] for _, message in discord.sent] == ["The bot hasn't responded since 10",
+                                                                      "The bot responds again."]
 
 def test_alert_that_couldnt_be_posted_is_sent_again_next_check(tmp_path):
     """Write nothing when the alert wasn't posted, so the next check sends it again"""
@@ -90,8 +91,7 @@ def test_process_that_never_beat_is_stale(tmp_path):
 
     check(WatchdogLog(tmp_path / "watchdog.log"), now, {"bot": now}, discord)
 
-    assert discord.sent == [("critical", "Noctis fill_stream heartbeat is stale: none saved yet. Is it stopped or "
-                                         "stuck?")]
+    assert discord.sent == [("critical", "The fill stream hasn't responded yet. Check that it's running.")]
 
 def unreachable():
     """Stands in for reading the heartbeats while the database is down"""
@@ -109,9 +109,10 @@ def test_unreachable_database_is_alerted_once_and_leaves_process_alerts_as_they_
     check(WatchdogLog(tmp_path / "watchdog.log"), now + timedelta(minutes=15),
           {"bot": now - timedelta(minutes=10), "fill_stream": now + timedelta(minutes=15)}, discord)
 
-    assert [message.split(" (")[0].split(":")[0] for _, message in discord.sent] == [
-        "Noctis bot heartbeat is stale", "The watchdog can't read the database",
-        "The watchdog can read the database again."]
+    assert [message.split(":")[0] for _, message in discord.sent] == [
+        "The bot hasn't responded since 10",
+        "The watchdog can't reach the database, so it can't tell whether the bot is running.",
+        "The watchdog reaches the database again."]
 
 def test_bad_line_in_the_log_is_skipped(tmp_path, caplog):
     """Skip and log a line that isn't readable JSON, and still use the good lines"""
@@ -136,8 +137,9 @@ def test_watchdog_setting_problems_are_alerted_once(tmp_path):
               log=WatchdogLog(tmp_path / "watchdog.log"), notify=discord.send,
               problems=["WATCHDOG_STALE_MINUTES 0 isn't a whole number of 1 or more; using 5"])
 
-    assert discord.sent == [("critical", "The watchdog's settings have problems; it runs with safe values:\n"
-                                         "- WATCHDOG_STALE_MINUTES 0 isn't a whole number of 1 or more; using 5")]
+    assert discord.sent == [("critical", "Some of the watchdog's settings are wrong. Safe values are used until "
+                                         "they're fixed:\n- WATCHDOG_STALE_MINUTES 0 isn't a whole number of 1 or "
+                                         "more; using 5")]
 
 def test_heartbeat_exactly_stale_minutes_old_is_still_fresh(tmp_path):
     """Alert only once a heartbeat is more than WATCHDOG_STALE_MINUTES old"""
@@ -146,7 +148,7 @@ def test_heartbeat_exactly_stale_minutes_old_is_still_fresh(tmp_path):
     check(WatchdogLog(tmp_path / "watchdog.log"), now, {"bot": now - timedelta(minutes=5),
                                                        "fill_stream": now - timedelta(minutes=5, seconds=1)}, discord)
 
-    assert [message.split(":")[0] for _, message in discord.sent] == ["Noctis fill_stream heartbeat is stale"]
+    assert [message.split(":")[0] for _, message in discord.sent] == ["The fill stream hasn't responded since 10"]
 
 def test_recovery_that_couldnt_be_posted_is_sent_again_next_check(tmp_path):
     """Keep the alert open when its recovery wasn't posted, so the next check sends the recovery again"""
@@ -160,8 +162,8 @@ def test_recovery_that_couldnt_be_posted_is_sent_again_next_check(tmp_path):
     check(WatchdogLog(tmp_path / "watchdog.log"), now + timedelta(minutes=10), fresh(now + timedelta(minutes=10)),
           discord)
 
-    assert [message.split(":")[0] for _, message in discord.sent] == ["Noctis bot heartbeat is stale",
-                                                                     "Noctis bot heartbeat is fresh again"]
+    assert [message.split(":")[0] for _, message in discord.sent] == ["The bot hasn't responded since 10",
+                                                                      "The bot responds again."]
 
 class UnwritableLog(WatchdogLog):
     """A watchdog log whose file can't be written (a locked file, a full disk)"""
@@ -246,7 +248,7 @@ def test_run_inside_the_window_checks_with_its_own_discord_setup(tmp_path):
     assert enter.calls == [(("watchdog", ["--env", "dev"]), {})]
     assert configure.calls[0][0][0] == "dev"
     assert configure.calls[0][1] == {"process": "watchdog", "label": "dev", "save_failed": False}
-    assert [message.split(":")[0] for _, message in discord.sent] == ["Noctis bot heartbeat is stale"]
+    assert [message.split(":")[0] for _, message in discord.sent] == ["The bot hasn't responded since 10"]
 
 @pytest.mark.parametrize("name, trading_mode, channel, label", [("test", "paper", "dev", "test"),
                                                                 ("prod", "paper", "paper", "paper"),
@@ -292,8 +294,8 @@ def test_discord_routing_problems_are_alerted_with_the_settings_once(tmp_path):
             read=lambda: {"bot": now + timedelta(minutes=5), "fill_stream": now + timedelta(minutes=5)},
             notify=discord.send, log=WatchdogLog(tmp_path / "watchdog.log"), save_problems=lambda problems: None)
 
-    assert discord.sent == [("critical", "The watchdog's settings have problems; it runs with safe values:\n"
-                                         "- Unknown kind 'helth' in dev; skipped")]
+    assert discord.sent == [("critical", "Some of the watchdog's settings are wrong. Safe values are used until "
+                                         "they're fixed:\n- Unknown kind 'helth' in dev; skipped")]
 
 def test_log_folder_problem_is_alerted_with_the_settings(tmp_path, monkeypatch):
     """Alert a log folder that couldn't be written with the watchdog's settings problems, after its own, once"""
@@ -307,9 +309,10 @@ def test_log_folder_problem_is_alerted_with_the_settings(tmp_path, monkeypatch):
         read=lambda: {"bot": now, "fill_stream": now}, notify=discord.send,
         log=WatchdogLog(tmp_path / "watchdog.log"), save_problems=lambda problems: None)
 
-    assert discord.sent == [("critical", "The watchdog's settings have problems; it runs with safe values:\n"
-                                         "- NOCTIS_LOG_DIR can't be written (PermissionError), so the logs go to "
-                                         "logs/\n- Unknown kind 'helth' in dev; skipped")]
+    assert discord.sent == [("critical", "Some of the watchdog's settings are wrong. Safe values are used until "
+                                         "they're fixed:\n- NOCTIS_LOG_DIR can't be written (PermissionError), so the "
+                                         "logs "
+                                         "go to logs/\n- Unknown kind 'helth' in dev; skipped")]
 
 class Crashes:
     """Stands in for run: raises until told it works"""

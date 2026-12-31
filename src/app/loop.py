@@ -99,12 +99,11 @@ class Loop:
         try:
             self.tick(now)
         except Exception as error:
-            message = (f"A tick failed: {type(error).__name__}: {error}. The bot keeps running and tries again on "
-                       "the next tick.")
-            if self.watch.failed("tick", message, self.alert):
+            if self.watch.failed("tick", "The bot hit an unexpected error. It keeps running and retries every minute.",
+                                 self.alert, detail=f"A tick failed: {type(error).__name__}: {error}"):
                 health_log.error("Tick failed", exc_info=error)
             return
-        self.watch.recovered("tick", "Ticks run cleanly again.", self.alert)
+        self.watch.recovered("tick", "The bot runs without errors again.", self.alert)
 
     def _overran(self, started, finished):
         """Log the skipped tick and alert once the overruns in a row reach the count"""
@@ -113,14 +112,15 @@ class Loop:
         health_log.warning(f"The tick at {started:%H:%M:%S} UTC took {seconds:.1f} s, past the next tick; that tick "
                            f"is skipped ({self.overruns} in a row)")
         if self.overruns >= self.overrun_alert_count:
-            self.watch.failed("overrun", f"Cycles ran over CYCLE_SECONDS ({self.cycle_seconds} s) {self.overruns} "
-                              f"times in a row (last {seconds:.1f} s); the ticks they ran over are skipped.",
-                              self.alert)
+            self.watch.failed("overrun", f"The bot is running slow: {self.overruns} cycles in a row took longer than "
+                              f"{self.cycle_seconds} seconds.", self.alert,
+                              detail=f"Cycles ran over CYCLE_SECONDS ({self.cycle_seconds} s) {self.overruns} times in "
+                                     f"a row (last {seconds:.1f} s); the ticks they ran over are skipped")
 
     def _on_time(self):
         """Reset the overrun count and alert the recovery if an overrun alert went out"""
         self.overruns = 0
-        self.watch.recovered("overrun", "Cycles finish on time again.", self.alert)
+        self.watch.recovered("overrun", "The bot keeps up again.", self.alert)
 
     def _wait_until(self, moment):
         """Sleep until moment in short pieces, so a stop request is seen within poll_seconds"""

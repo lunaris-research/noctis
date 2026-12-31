@@ -150,6 +150,7 @@ def _kill_switch(context: RiskContext, locked: bool, events: list) -> bool:
     tripped = context.start_equity > 0 and loss >= KILL_SWITCH_FRACTION * context.start_equity
     if tripped and not locked:
         events.append(RiskEvent(KILL_SWITCH, None, "critical",
+                                "Kill switch on: the account lost too much today. Buying stopped; sells still work.",
                                 f"Kill switch: the account is down ${loss:.2f} today, "
                                 f"{loss / context.start_equity:.1%} of ${context.start_equity:.2f} "
                                 f"(limit {KILL_SWITCH_FRACTION:.0%}). No new buys until tomorrow; open positions "
@@ -160,10 +161,13 @@ def _scale_down_events(context: RiskContext, latest: str | None, events: list):
     """Add an event when the live budgets start or stop being scaled down to the account"""
     if context.scale_down < 1.0 and latest != SCALE_DOWN_STARTED:
         events.append(RiskEvent(SCALE_DOWN_STARTED, None, "critical",
+                                "The live budgets add up to more than the account allows, so each is scaled down to "
+                                f"{context.scale_down:.0%}. Lower a budget to stop it.",
                                 f"The live budgets add up to more than the account (${context.equity:.2f} x "
                                 f"{MAX_LEVERAGE}); every live budget is scaled to {context.scale_down:.0%}."))
     elif context.scale_down >= 1.0 and latest == SCALE_DOWN_STARTED:
         events.append(RiskEvent(SCALE_DOWN_STOPPED, None, "health",
+                                "The live budgets fit the account again and are back to full size.",
                                 "The account covers every live budget again; budgets are back to full size."))
 
 def _daily_halts(state: StrategyState, locked: set, events: list) -> frozenset:
@@ -175,7 +179,10 @@ def _daily_halts(state: StrategyState, locked: set, events: list) -> frozenset:
         tripped = budget > 0 and (pnl <= -limits["loss"] * budget or pnl >= limits["profit"] * budget)
         is_locked = (daily_halt_event(holding_type), state.strategy_id) in locked
         if tripped and not is_locked:
+            reached = "loss" if pnl < 0 else "profit"
             events.append(RiskEvent(daily_halt_event(holding_type), state.strategy_id, "health",
+                                    f"{state.name} reached today's {reached} limit for {holding_type} trades. No new "
+                                    f"{holding_type} buys until tomorrow.",
                                     f"Daily halt: {state.name} {holding_type} trades are {pnl:+.2f} today "
                                     f"({pnl / budget:+.1%} of ${budget:.2f}; limits -{limits['loss']:.0%} / "
                                     f"+{limits['profit']:.0%}). No new {holding_type} buys until tomorrow."))
@@ -189,6 +196,8 @@ def _drawdown_check(state: StrategyState, context: RiskContext, locked: bool, ev
     tripped = state.drawdown > 0 and state.drawdown >= limit.used * state.budget
     if tripped and not locked:
         events.append(RiskEvent(DRAWDOWN_LIMIT, state.strategy_id, "critical",
+                                f"{state.name} fell too far from its peak since its budget was set. Its buys are "
+                                "paused until you review it and change its budget.",
                                 f"Drawdown limit: {state.name} is ${state.drawdown:.2f} below its peak since its "
                                 f"budget was set ({state.drawdown / state.budget:.1%} of ${state.budget:.2f}, limit "
                                 f"{limit.used:.0%}). Buys paused until the budget is changed after a review."))
@@ -202,10 +211,12 @@ def _budget_events(state: StrategyState, context: RiskContext, latest: str | Non
     room = state.trading_budget - context.exposure(strategy_id=state.strategy_id)
     if room < slot and latest != BUDGET_FULL:
         events.append(RiskEvent(BUDGET_FULL, state.strategy_id, "health",
+                                f"{state.name}'s budget is nearly full. Most buys will be skipped until a position "
+                                "closes.",
                                 f"{state.name}: less than one full slot left (${room:.2f} of ${state.trading_budget:.2f}, "
                                 f"a slot is ${slot:.2f}); most buys will be skipped until a position closes."))
     elif room >= slot and latest == BUDGET_FULL:
-        events.append(RiskEvent(BUDGET_ROOM, state.strategy_id, "health",
+        events.append(RiskEvent(BUDGET_ROOM, state.strategy_id, "health", f"{state.name} has room to buy again.",
                                 f"{state.name}: room for a full slot again (${room:.2f} of ${state.trading_budget:.2f})."))
 
 def build_context(conn, broker, now: datetime, trading_mode: str, *, failed_writes) -> RiskContext:

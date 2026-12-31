@@ -63,6 +63,8 @@ def failing_alpha(monkeypatch, first, errors):
     monkeypatch.setattr("exits.sweep.close_position", close)
 
 DENIED = pyodbc.ProgrammingError("42000", "The SELECT permission was denied on the object 'orders'")
+SELL_FAILED = "Couldn't sell AAPL (alpha). The bot retries every minute; other positions still close."
+SELL_WORKS = "Selling AAPL (alpha) works again."
 """A close's database error that isn't a lost connection"""
 
 FRIDAY_AFTERNOON = datetime(2026, 11, 6, 20, 0)
@@ -167,7 +169,7 @@ def test_leftover_from_an_earlier_day_closes_at_the_open_with_one_alert(conn, al
     sweep(conn, broker, OPEN + timedelta(minutes=2), watch)
 
     assert broker.sells() == [("AAPL", 10)]
-    assert len([a for a in alerts if "still open at today's open" in a]) == 1
+    assert len([a for a in alerts if "was left open from" in a]) == 1
     (sell,) = sell_rows(conn, sample["position"]["position_id"])
     assert sell.exit_reason == "end_of_day"
 
@@ -216,7 +218,7 @@ def test_stuck_close_alerts_once_after_three_minutes(conn, alerts):
     for minute in range(6):
         sweep(conn, broker, CLOSE_START + timedelta(minutes=minute), watch)
 
-    stuck = [a for a in alerts if "still open 3 minutes" in a]
+    stuck = [a for a in alerts if "started 3 minutes ago" in a]
     assert len(stuck) == 1
 
 def test_no_alert_before_three_minutes(conn, alerts):
@@ -259,7 +261,7 @@ def test_bug_before_anything_was_sent_leaves_every_other_position_closing(conn, 
 
     assert (broker.sells(), rollbacks) == ([("AAPL", 10), ("MSFT", 10)], 1)
     assert [result.status for result in report.results] == ["error", "sent", "sent"]
-    assert len([alert for alert in alerts if "hit a bug" in alert]) == 1
+    assert len([alert for alert in alerts if "Couldn't sell" in alert]) == 1
 
 def test_bug_after_a_sell_was_sent_spends_the_ticker_and_leaves_its_other_positions_alone(conn, alerts, monkeypatch):
     """Leave a ticker's other positions once a close raised after its sell went out (the count may miss it)"""
@@ -322,7 +324,7 @@ def test_lost_connection_stops_the_sweep(conn, alerts, monkeypatch):
     assert ([result.status for result in report.results], broker.sells()) == (["database_down"], [])
     assert report.lost_connection
 
-def test_close_that_keeps_hitting_a_bug_alerts_once_and_once_when_it_works(conn, alerts, monkeypatch):
+def test_close_that_keeps_hitting_a_bug_alerts_once_and_once_when_it_works(conn, alerts, monkeypatch, caplog):
     """Alert a close's bug once while it keeps failing, and once when that position's close works again"""
     (first, _, _), broker = three_holders(conn)
     failing_alpha(monkeypatch, first, [RuntimeError("boom"), RuntimeError("boom"), None])
@@ -331,12 +333,10 @@ def test_close_that_keeps_hitting_a_bug_alerts_once_and_once_when_it_works(conn,
     for minute in range(3):
         sweep(conn, broker, CLOSE_START + timedelta(minutes=minute), watch)
 
-    assert [alert for alert in alerts if f"position {position_id}" in alert.lower()] == [
-        f"Closing position {position_id} (alpha AAPL, end_of_day) hit a bug: RuntimeError: boom. The other positions "
-        "still close; the bot retries it every minute.",
-        f"Closing position {position_id} (alpha AAPL, end_of_day) works again: sent."]
+    assert [alert for alert in alerts if "(alpha)" in alert] == [SELL_FAILED, SELL_WORKS]
+    assert "RuntimeError: boom" in caplog.text
 
-def test_close_that_fails_on_the_database_alerts_once_and_once_when_it_works(conn, alerts, monkeypatch):
+def test_close_that_fails_on_the_database_alerts_once_and_once_when_it_works(conn, alerts, monkeypatch, caplog):
     """Alert a close's database error (not a lost connection) once, and once when that position's close works"""
     (first, _, _), broker = three_holders(conn)
     failing_alpha(monkeypatch, first, [DENIED, DENIED, None])
@@ -345,21 +345,19 @@ def test_close_that_fails_on_the_database_alerts_once_and_once_when_it_works(con
     for minute in range(3):
         sweep(conn, broker, CLOSE_START + timedelta(minutes=minute), watch)
 
-    assert [alert for alert in alerts if f"position {position_id}" in alert.lower()] == [
-        f"Closing position {position_id} (alpha AAPL, end_of_day) failed on the database: {DENIED}. The other "
-        "positions still close; the bot retries it every minute.",
-        f"Closing position {position_id} (alpha AAPL, end_of_day) works again: sent."]
+    assert [alert for alert in alerts if "(alpha)" in alert] == [SELL_FAILED, SELL_WORKS]
+    assert "SELECT permission was denied" in caplog.text
 
 def test_close_that_keeps_failing_still_gets_the_stuck_alert(conn, alerts, monkeypatch):
     """Send the three-minute stuck alert for a close that keeps hitting a bug, as for any close that can't finish"""
     (first, _, _), broker = three_holders(conn)
     failing_alpha(monkeypatch, first, [RuntimeError("boom")] * 6)
-    watch, alpha = ExitWatch(), f"Position {first['position']['position_id']} "
+    watch = ExitWatch()
 
     for minute in range(6):
         sweep(conn, broker, CLOSE_START + timedelta(minutes=minute), watch)
 
-    assert len([alert for alert in alerts if alert.startswith(alpha) and "still open 3 minutes" in alert]) == 1
+    assert len([alert for alert in alerts if "(alpha)" in alert and "started 3 minutes ago" in alert]) == 1
 
 def test_signal_handoff_from_an_earlier_session_that_sent_nothing_is_dropped_at_the_open(conn, alerts, health):
     """Drop an earlier session's handoff that sent nothing (its stop and target still work), alerting health once"""
@@ -374,9 +372,8 @@ def test_signal_handoff_from_an_earlier_session_that_sent_nothing_is_dropped_at_
     second = sweep(conn, broker, OPEN + timedelta(minutes=2), watch)
 
     assert (broker.sells(), first.results, second.results, position_id in watch.closing) == ([], (), (), False)
-    assert health == [("health", f"Position {position_id} (swinger AAPL): its sell signal from 2026-11-06 couldn't "
-                                 "go out that day and nothing was sent, so its stop and target still work. It's "
-                                 "dropped at today's open; swinger sells it if it signals again.")]
+    assert health == [("health", "swinger's sell of AAPL from Fri Nov 6 never went out, so the bot dropped it. Its "
+                                 "stop and target still work.")]
 
 def test_signal_handoff_from_earlier_today_is_still_retried(conn, alerts, health):
     """Keep retrying a signal sell handed to the sweep earlier in the same session"""
@@ -525,7 +522,7 @@ def test_failed_close_that_then_waits_sends_no_recovery(conn, alerts, monkeypatc
     sweep(conn, broker, CLOSE_START + timedelta(minutes=2), watch)
 
     assert (waiting, [alert for alert in alerts if "works again" in alert]) == (
-        [], [f"Closing position {position_id} (alpha AAPL, end_of_day) works again: sent."])
+        [], [SELL_WORKS])
 
 def test_failing_close_whose_position_closed_elsewhere_sends_no_recovery(conn, alerts, monkeypatch):
     """Forget a failing close without a recovery once its position closed some other way (its stop filled)"""
@@ -554,7 +551,7 @@ def test_two_failing_closes_alert_once_each(conn, alerts, monkeypatch):
     for minute in range(2):
         sweep(conn, broker, CLOSE_START + timedelta(minutes=minute), watch)
 
-    assert len([alert for alert in alerts if "hit a bug" in alert]) == len(three_holders_sample)
+    assert len([alert for alert in alerts if "Couldn't sell" in alert]) == len(three_holders_sample)
 
 @pytest.mark.parametrize("own_status, foreign_status, kept", [("held", "canceled", False), ("canceled", "new", True)])
 def test_old_handoff_is_judged_by_the_positions_own_legs(conn, alerts, health, own_status, foreign_status, kept):
@@ -606,7 +603,7 @@ def test_restarted_close_keeps_its_stuck_clock(conn, alerts):
     sweep(conn, broker, MIDDAY + timedelta(minutes=5), restarted)
     sweep(conn, broker, MIDDAY + timedelta(minutes=6), restarted)
 
-    assert len([alert for alert in alerts if "still open 3 minutes" in alert]) == 1
+    assert len([alert for alert in alerts if "started 3 minutes ago" in alert]) == 1
 
 def test_restarted_close_keeps_its_signal_at_the_end_of_the_day(conn, alerts):
     """Retry a day position's started signal close as a signal sell, also once the end-of-day close is due"""
@@ -637,7 +634,7 @@ def test_close_whose_sell_row_never_saves_alerts_its_failure_and_that_it_is_stuc
 
     assert {result.status for report in reports for result in report.results} == {"database_down"}
     assert (broker.orders["stop-1"].status, broker.sells()) == ("canceled", [])
-    assert [("failed on the database" in alert, "still open 3 minutes" in alert) for alert in alerts] == [
+    assert [("Couldn't sell" in alert, "started 3 minutes ago" in alert) for alert in alerts] == [
         (True, False), (False, True)]
 
 def test_unsaved_start_of_a_position_that_closed_is_ended_once(conn, alerts):
@@ -645,6 +642,7 @@ def test_unsaved_start_of_a_position_that_closed_is_ended_once(conn, alerts):
     sample, watch = bracket_position(conn, add_strategy(conn)), ExitWatch()
     position_id, broker = sample["position"]["position_id"], FakeExitBroker(sample["orders"])
     watch.start(position_id, "signal", MIDDAY)
+    watch.closing[position_id].name = "AAPL (momentum)"
     watch.unsaved_starts.failed(position_id, "not saved")
     conn.execute("UPDATE positions SET [status] = 'closed', closed_at = ?, exit_reason = 'stop_loss' "
                  "WHERE position_id = ?", MIDDAY, position_id)
@@ -652,7 +650,7 @@ def test_unsaved_start_of_a_position_that_closed_is_ended_once(conn, alerts):
     sweep(conn, broker, MIDDAY + timedelta(minutes=1), watch)
     sweep(conn, broker, MIDDAY + timedelta(minutes=2), watch)
 
-    assert alerts == [f"The start of closing position {position_id} no longer matters: the position is closed."]
+    assert alerts == ["AAPL (momentum) is closed, so the sale the bot couldn't save no longer matters."]
 
 def test_signal_close_with_an_unsaved_start_is_finished_by_the_next_sweep(conn, alerts):
     """Sell in the next sweep when a signal's close had to wait for a cancel and its start couldn't be saved"""

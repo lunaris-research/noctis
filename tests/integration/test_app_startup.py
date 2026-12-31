@@ -83,9 +83,8 @@ def test_start_on_a_database_without_row_versioning_alerts_health(bot_conn, monk
 
     settings, _ = start(bot_conn, notes=notes)
 
-    assert health(notes) == ["The database reads without row versioning (READ_COMMITTED_SNAPSHOT is off): reads wait "
-                             "on other connections' writes, and a lock held longer than DB_LOCK_WAIT_SECONDS fails "
-                             "them. Run migration 027 with the bot, the fill stream and the watchdog stopped."]
+    assert health(notes) == ["A database setting is off, so the bot may wait on locks. Run migration 027 with the "
+                             "bot, the fill stream and the watchdog stopped."]
     assert settings.cycle_seconds > 0
 
 @pytest.mark.parametrize("answer", [None, pyodbc.ProgrammingError("42000", "denied")])
@@ -157,9 +156,9 @@ def test_routing_problems_are_recorded_and_alerted_with_the_setting_problems(bot
           extra_problems=["Strategy class Broken couldn't be built"])
 
     assert lifecycle(bot_conn, "notifications_problem") == [("bot", None, "paper: unknown kind 'x'")]
-    assert criticals(notes) == ["Startup found problems; bad settings use safe values and bad Discord routes are "
-                                "skipped:\n- Strategy class Broken couldn't be built\n- Discord routing: paper: unknown "
-                                "kind 'x'"]
+    assert criticals(notes) == ["Some settings need fixing. Until then, each is skipped or uses a safe value:\n"
+                                "- Strategy class Broken couldn't be built\n"
+                                "- Discord routing: paper: unknown kind 'x'"]
 
 def test_start_with_the_database_down_alerts_and_carries_on(bot_conn):
     """Alert that the startup couldn't be recorded and still return the settings and the reader"""
@@ -168,7 +167,7 @@ def test_start_with_the_database_down_alerts_and_carries_on(bot_conn):
     settings, reader = start(bot_conn, notes=notes, connect=Connector(bot_conn, errors=[DOWN]))
 
     assert (settings is not None, reader) == (True, "reader for bot")
-    assert len(criticals(notes)) == 1 and "bot_events" in criticals(notes)[0]
+    assert len(criticals(notes)) == 1 and "Couldn't save that the bot started" in criticals(notes)[0]
 
 def test_health_reader_that_fails_to_start_gives_empty_readings_and_is_alerted(bot_conn, caplog):
     """Return a reader whose readings are all empty, so heartbeats still prove the process runs; log and alert why"""
@@ -183,8 +182,8 @@ def test_health_reader_that_fails_to_start_gives_empty_readings_and_is_alerted(b
                                                       api_calls=0, rate_limit_remaining=None, db_used_mb=None,
                                                       db_max_mb=None)
     assert "no disk" in caplog.text
-    assert healths(notes) == ["The bot health reader couldn't start (ValueError: no disk); heartbeats are saved "
-                              "without readings until it restarts."]
+    assert healths(notes) == ["The bot's health readings couldn't start. Its heartbeats are saved without them "
+                              "until a restart."]
 
 def test_startup_settles_orders_then_catches_up_fills(bot_conn):
     """Settle stuck orders before the fill catch-up, both with the broker, and send the catch-up's alerts"""
@@ -215,7 +214,7 @@ def test_failed_startup_step_is_alerted_recorded_and_the_next_still_runs(bot_con
     run_startup(bot_state(), run, at("09:00"))
 
     assert calls == [1]
-    assert criticals(notes)[0].startswith("Couldn't settle stuck orders at startup: RuntimeError: boom")
+    assert criticals(notes)[0].startswith("Couldn't check open orders at startup.")
     assert events(bot_conn, "startup_step_failed")[0].startswith("settle:")
 
 def test_bot_runs_startup_then_ticks_until_stopped_and_records_the_stop(bot_conn):
@@ -295,7 +294,7 @@ def test_failed_catch_up_is_alerted_and_recorded(bot_conn):
 
     run_startup(bot_state(), services(bot_conn, notes=notes, catch_up=catch_up_fails), at("09:00"))
 
-    assert criticals(notes)[0].startswith("Couldn't catch up on missed fills at startup: RuntimeError: no answer")
+    assert criticals(notes)[0].startswith("Couldn't check for missed fills at startup.")
     assert events(bot_conn, "startup_step_failed")[0].startswith("catch_up:")
 
 def test_configure_that_raises_is_recorded_and_the_start_goes_on(bot_conn):
@@ -341,7 +340,7 @@ def test_bot_ticks_on_the_cycle_seconds_it_was_started_with(bot_conn):
             sleep=sleep, install=lambda flag: None)
 
     assert [inputs.now for inputs in cycle.inputs] == [at("10:00:10"), at("10:01:00")]
-    assert any(message.startswith("Cycles ran over CYCLE_SECONDS (30 s)") for message in criticals(notes))
+    assert any(message.startswith("The bot is running slow") for message in criticals(notes))
 
 def test_dev_start_posts_to_the_dev_discord_environment(bot_conn):
     """Configure notifications for Discord's dev channels and name dev (paper) in the startup row"""
@@ -392,7 +391,7 @@ def test_crash_before_the_restart_is_saved_and_sent_to_health(bot_conn):
     start(bot_conn, notes=notes)
 
     assert lifecycle(bot_conn, "restart_reason") == [("bot", None, "crash: RuntimeError: boom")]
-    assert healths(notes) == ["Noctis bot restart: crash: RuntimeError: boom."]
+    assert healths(notes) == ["Bot restarted after a crash."]
     assert routines(notes) == ["Bot started: paper account, delayed data"]
 
 def test_clean_stop_before_the_restart_isnt_sent_to_health(bot_conn, caplog):
@@ -418,8 +417,7 @@ def test_restart_with_no_stop_record_names_the_last_heartbeat(bot_conn):
 
     start(bot_conn, notes=notes)
 
-    assert healths(notes) == ["Noctis bot restart: unknown: no stop record (killed, power loss or sleep), last "
-                              "heartbeat Wed Nov 25 10:31 ET."]
+    assert healths(notes) == ["Bot restarted without a clean stop (killed, power loss or sleep)."]
 
 def test_crash_is_saved_in_bot_events(bot_conn):
     """Save a bot_crashed row with the process and the error, so the next start can say why it restarted"""

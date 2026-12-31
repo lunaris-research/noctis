@@ -80,8 +80,8 @@ def test_repeated_overruns_alert_once_and_recover_once():
     _, alerts, _ = run_loop(5, durations=[75, 75, 75, 1, 1])
 
     assert len(alerts) == 2
-    assert alerts[0].startswith("Cycles ran over CYCLE_SECONDS (60 s) 2 times in a row")
-    assert alerts[1].startswith("Cycles finish on time again")
+    assert alerts[0].startswith("The bot is running slow: 2 cycles in a row took longer than 60 seconds")
+    assert alerts[1].startswith("The bot keeps up again.")
 
 def test_bug_in_a_tick_alerts_once_and_the_loop_goes_on():
     """Alert once for a tick that raises, keep ticking, and say when ticks work again"""
@@ -90,8 +90,8 @@ def test_bug_in_a_tick_alerts_once_and_the_loop_goes_on():
 
     assert len(times) == 4
     assert len(alerts) == 2
-    assert "RuntimeError: boom" in alerts[0]
-    assert alerts[1].startswith("Ticks run cleanly again")
+    assert "unexpected error" in alerts[0]
+    assert alerts[1].startswith("The bot runs without errors again.")
 
 def test_stop_during_the_wait_ends_the_loop_within_a_poll():
     """Notice a stop asked for while waiting for the next tick within one poll, not a whole cycle"""
@@ -169,8 +169,7 @@ def test_second_overrun_streak_after_recovery_alerts_again():
 
     _, alerts, _ = run_loop(7, durations=[75, 75, 1, 75, 75, 1, 1])
 
-    assert [alert.split(" ")[0] for alert in alerts] == ["Cycles", "Cycles", "Cycles", "Cycles"]
-    assert ["on time" in alert for alert in alerts] == [False, True, False, True]
+    assert [alert.split(":")[0] for alert in alerts] == ["The bot is running slow", "The bot keeps up again."] * 2
 
 def test_tick_ending_exactly_on_the_next_boundary_is_an_overrun(caplog):
     """Count a tick that ends exactly on the next boundary as an overrun (that tick can't run any more)"""

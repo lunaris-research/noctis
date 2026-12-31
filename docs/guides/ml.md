@@ -252,7 +252,7 @@ Long format (one row per feature) means a new feature needs no migration. Two vi
 Each cycle's problems go out in **one** alert, and its recoveries in another, **after** the signals were handled, so a slow Discord never delays a sell:
 
 ```
-2 feature problems: gap on AAPL (momentum): ZeroDivisionError: ...; strategy.pattern on MSFT (momentum): TypeError: .... Each is left out of its signal's features.
+2 features failed: gap on AAPL (momentum), strategy.pattern on MSFT (momentum). Signals are saved without them.
 Features work again: gap on AAPL (momentum).
 ```
 

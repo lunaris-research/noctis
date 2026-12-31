@@ -90,7 +90,7 @@ except BrokerUnavailable as error:
 except Exception as error:
     conn.rollback()
     trades_log.error(f"Catch-up failed: {type(error).__name__}: {error}")
-    send("critical", f"The fill stream's catch-up failed ({type(error).__name__}: {error}). It tries again every minute.")
+    send("critical", "The fill stream couldn't check for missed fills. It retries every minute.")
 ```
 
 - Never a bare `except:`, and never an `except` that only passes.

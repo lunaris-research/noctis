@@ -152,8 +152,7 @@ def test_missing_keys_are_checked_again_until_found_and_alerted_once(use_secrets
 
     assert values == ["fake-paper-key", "fake-paper-secret"]
     assert sleeps == [2, 1, 2, 1]
-    assert sent == [("critical", f"ALPACA_API_KEY_PAPER, ALPACA_SECRET_KEY_PAPER found in {WHERE}; the bot starts "
-                                 "now.")]
+    assert sent == [("critical", "The missing keys were found. The bot starts now.")]
     assert caplog.text.count("waits for") == 1
 
 def test_wait_alerts_only_once_both_keys_are_found(use_secrets, caplog):

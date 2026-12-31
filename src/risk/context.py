@@ -26,11 +26,12 @@ class RiskEvent:
     """A risk state that started this cycle (or stopped, for states that don't lock), to save and alert once
 
     channel is the notifications kind: "critical", or "health" for a strategy state to look at today; strategy_id
-    is None for an account-wide state.
+    is None for an account-wide state. alert is the short text sent to Discord, message the full one saved and logged.
     """
     event_type: str
     strategy_id: int | None
     channel: str
+    alert: str
     message: str
 
 @dataclass(frozen=True)

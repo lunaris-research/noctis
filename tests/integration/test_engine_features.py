@@ -33,6 +33,7 @@ from watchlist import Watchlist
 NOW = ny("2026-11-25 10:20").to_pydatetime()
 """Mid-session: the 9:30, 9:45 and 10:00 candles are closed, 10:15 is still forming"""
 
+FEATURES_STEP = "Part of the bot's cycle failed: checking the signals' features"
 FEATURES_DENIED = pyodbc.ProgrammingError("42000", "The INSERT permission was denied on the object 'signal_features'")
 """A refused feature save that isn't a lost connection"""
 
@@ -61,7 +62,7 @@ class SalesWhenAlerted(Notes):
         self.broker, self.sold = broker, []
 
     def send(self, kind, message, asset=None):
-        if "feature problem" in message:
+        if "feature failed" in message:
             self.sold.append(self.broker.sells())
         return True
 
@@ -284,7 +285,7 @@ def test_features_are_reported_when_handling_the_signals_breaks(bot_conn, broken
     run_cycle(inputs(CycleConnection(bot_conn), {"buyer": Buyer()}, data_client=priced("AAPL"), notes=notes),
               seen_before())
 
-    assert alerts_about(notes, "Cycle step signals failed", "critical") == 1
+    assert alerts_about(notes, "Part of the bot's cycle failed: handling signals", "critical") == 1
     assert alerts_about(notes, "broken on AAPL (buyer)") == 1
 
 def test_bug_reporting_features_is_a_failed_step_and_the_signal_stays_saved(bot_conn, monkeypatch):
@@ -302,7 +303,7 @@ def test_bug_reporting_features_is_a_failed_step_and_the_signal_stays_saved(bot_
                                   notes=notes), state)
         errors.append(report.errors)
 
-    assert (alerts_about(notes, "Cycle step features failed", "critical"), errors, len(saved_signals(bot_conn)),
+    assert (alerts_about(notes, FEATURES_STEP, "critical"), errors, len(saved_signals(bot_conn)),
             state.last_candle["buyer"]) == (1, [1, 1], 2, ny("2026-11-25 10:15"))
 
 def test_spy_is_fetched_with_the_tickers_and_reaches_the_features(bot_conn):
@@ -364,7 +365,7 @@ def test_missing_spy_alerts_once_and_once_more_when_it_is_back(bot_conn):
         state.last_candle["buyer"] = ny("2026-11-25 10:00")
         run_cycle(inputs(CycleConnection(bot_conn), {"buyer": Buyer()}, data_client=client, notes=notes), state)
 
-    assert [alerts_about(notes, text) for text in ("No SPY candles came with the 15Min fetch",
+    assert [alerts_about(notes, text) for text in ("No SPY 15Min candles came",
                                                     "SPY 15Min candles are back")] == [1, 1]
 
 def test_failed_fetch_keeps_the_spy_alert_open(bot_conn):
@@ -485,8 +486,8 @@ def test_strategy_missing_from_the_snapshot_alerts_once_after_the_sells_and_on_r
         state.last_candle["recorder"] = ny("2026-11-25 10:00")
         run_cycle(inputs(CycleConnection(bot_conn), {"recorder": Recorder()}, notes=notes), state)
 
-    assert [alerts_about(notes, text) for text in ("recorder isn't in the risk snapshot",
-                                                    "recorder is in the risk snapshot again")] == [1, 1]
+    assert [alerts_about(notes, text) for text in ("recorder's risk numbers are missing",
+                                                    "recorder's risk numbers are saved again")] == [1, 1]
 
 def test_holding_type_that_cannot_be_looked_up_keeps_the_signal_and_the_other_tickers(bot_conn):
     """Keep a signal whose holding type's P/L can't be read, with only that feature failed, and every other ticker"""

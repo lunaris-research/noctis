@@ -90,8 +90,8 @@ def alert_closed_sell(ticker: str, strategy_name: str, alert=partial(send, "crit
         strategy_name (str): The strategy's name, for the message
         alert (callable): Sends the critical alert; Discord by default
     """
-    alert(f"Sell of {ticker} for {strategy_name} skipped: the market is closed. If it's a day position it stays "
-          "open overnight with only its bracket stop; check the account.")
+    alert(f"{strategy_name} couldn't sell {ticker}: the market is closed. A day position stays open overnight with "
+          "only its stop. Check Alpaca.")
 
 def record_price_state(conn, facts: OrderFacts, alert=partial(send, "critical")) -> str | None:
     """Alert once when the latest-price request starts failing and once when it works again
@@ -111,14 +111,16 @@ def record_price_state(conn, facts: OrderFacts, alert=partial(send, "critical"))
         return None
     latest = get_latest_events(conn, (PRICES_DOWN, PRICES_BACK)).get(None)
     if not facts.prices_available and latest != PRICES_DOWN:
-        event, message = PRICES_DOWN, (f"Latest prices ({facts.price_feed}) aren't coming from Alpaca: every buy is "
-                                       "skipped as stale_price until they're back. Sells still go out.")
+        event, short = PRICES_DOWN, "Alpaca isn't sending latest prices. Buying stopped; sells still work."
+        message = (f"Latest prices ({facts.price_feed}) aren't coming from Alpaca: every buy is skipped as "
+                   "stale_price until they're back. Sells still go out.")
     elif facts.prices_available and latest == PRICES_DOWN:
-        event, message = PRICES_BACK, f"Latest prices ({facts.price_feed}) are back; buys are checked again."
+        event, short = PRICES_BACK, "Alpaca sends latest prices again. That no longer stops buys."
+        message = f"Latest prices ({facts.price_feed}) are back; buys are checked again."
     else:
         return None
     insert_bot_event(conn, event, message)
     conn.commit()
     trades_log.warning(message)
-    alert(message)
+    alert(short)
     return event

@@ -20,7 +20,7 @@ import requests
 from engine_samples import LIVE_PROFILE
 from fill_samples import CommitCounter
 from label_samples import add_position, add_shadow_buy, add_signal, add_strategy
-from labels import label_alerts, label_shadow_buys
+from labels import LabelRun, label_alerts, label_shadow_buys
 from logger import ChangeLog, signals_log
 
 AFTER_CLOSE = datetime(2026, 12, 1, 21, 20, tzinfo=timezone.utc)
@@ -282,7 +282,7 @@ def test_one_days_refused_request_doesnt_stop_the_next_day(bot_conn):
         client = Bars(bars("AAPL", *TARGET_HIT, start="2026-12-02 15:15"), error=error, refuse={GENERATED_DAY})
         run = label(bot_conn, client, now=AFTER_CLOSE + timedelta(days=1), alerts=alerts)
         assert (set(labels(bot_conn)), run.errors) == ({new}, 1)
-        assert len(alerts.sent) == 1 and f"{old} (momentum MSFT)" in alerts.sent[0]
+        assert len(alerts.sent) == 1 and "1 shadow buy did (MSFT)" in alerts.sent[0]
     later = label(bot_conn, Bars(error=alpaca_error(422), refuse={GENERATED_DAY}),
                   now=AFTER_CLOSE + timedelta(days=4))
 
@@ -310,9 +310,24 @@ def test_failures_alert_once_per_cause_listing_the_buys_and_once_when_fixed(bot_
     failing = list(alerts.sent)
     label(bot_conn, Bars(bars("AAPL", *TARGET_HIT), bars("MSFT", *TARGET_HIT)), alerts=alerts, watch=watch)
 
-    assert len(failing) == 1 and str(first) in failing[0] and str(second) in failing[0]
-    assert len(alerts.sent) == 2 and "work again" in alerts.sent[1]
+    assert len(failing) == 1 and "2 shadow buys did" in failing[0]
+    assert len(alerts.sent) == 2 and "worked out again" in alerts.sent[1]
     assert set(labels(bot_conn)) == {first, second}
+
+def test_label_recovery_waits_until_no_cause_is_left(caplog):
+    """Log each cause that ends, and say once that labels work again, only when nothing fails any more"""
+    buy = SimpleNamespace(signal_id=7, strategy="momentum", ticker="AAPL")
+    first, second = [(buy, ValueError("bad candle"))], [(buy, KeyError("close"))]
+    watch = ChangeLog(signals_log)
+    label_alerts(LabelRun(retry_days=3, failures={"ValueError": first, "KeyError": second}), watch)
+
+    with caplog.at_level("INFO"):
+        one_left = label_alerts(LabelRun(retry_days=3, failures={"KeyError": second}), watch)
+        label_alerts(LabelRun(retry_days=3, failures={"KeyError": second, "TypeError": first}), watch)
+        none_left = label_alerts(LabelRun(retry_days=3), watch)
+
+    assert (one_left, none_left) == ([], ["How the shadow buys did can be worked out again."])
+    assert all(f"no buy fails with {cause} now" in caplog.text for cause in ("ValueError", "KeyError", "TypeError"))
 
 class FailsOnce(CommitCounter):
     """A CommitCounter whose cursor statement starting with sql fails the first time it runs"""

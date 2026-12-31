@@ -156,6 +156,7 @@ def test_price_outage_alerts_once_and_once_more_when_back(bot_conn):
                for available in (False, False, True, True)]
 
     assert (results, len(sent), conn.commits) == ([PRICES_DOWN, None, PRICES_BACK, None], 2, 2)
+    assert sent[1] == "Alpaca sends latest prices again. That no longer stops buys."
 
 def test_no_price_request_changes_nothing(bot_conn):
     """Change nothing when no prices were requested"""

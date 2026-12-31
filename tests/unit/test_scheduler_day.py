@@ -165,7 +165,7 @@ def test_run_day_sends_a_start_alert_and_a_summary(tmp_path):
                             results={"bad": RunResult("failed", exit_code=1)})
 
     assert alerts[0].startswith("Scheduler started: 2 jobs today")
-    assert alerts[-1].startswith("Scheduler done for 2026-12-15: 1 passed, 1 failed")
+    assert alerts[-1].startswith("Scheduler done for Tue Dec 15: 1 passed, 1 failed")
 
 def test_run_day_sends_no_failure_alert_for_a_passing_job(tmp_path):
     """Send only the start alert and the summary when every job passes, and open no ticket"""
@@ -421,7 +421,7 @@ def test_run_day_reports_a_failure_a_restart_cut_off(tmp_path):
 
     assert sum("job bad" in alert and "exited with code 4" in alert for alert in first) == 1
     assert "Started: 2026-12-15 10:00 New York" in tickets.reported[0][1]
-    assert first[-1].startswith("Scheduler done for 2026-12-15")
+    assert first[-1].startswith("Scheduler done for Tue Dec 15")
     assert second == []
     assert saved(record_path)["bad"]["reported"] is True
 
@@ -432,7 +432,7 @@ def test_run_day_sends_the_summary_a_restart_cut_off(tmp_path):
     _, alerts, *_ = run_day(tmp_path, jobs, {"good": at(10)}, now=at(11),
                             record={"good": {"state": "passed", "exit_code": 0}})
 
-    assert alerts[-1].startswith("Scheduler done for 2026-12-15: 1 passed")
+    assert alerts[-1].startswith("Scheduler done for Tue Dec 15: 1 passed")
 
 def test_a_ticket_never_holds_an_errors_text(tmp_path):
     """Leave an error's text, which can name a private folder, out of the public ticket and in the alert"""

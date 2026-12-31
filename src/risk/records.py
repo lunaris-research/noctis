@@ -35,7 +35,7 @@ def record_risk_events(conn, context: RiskContext, notify=send) -> int:
     for event in context.events:
         log = trades_log.warning if event.channel == "critical" else trades_log.info
         log(event.message)
-        notify(event.channel, event.message)
+        notify(event.channel, event.alert)
     return len(context.events)
 
 def save_risk_decision(conn, signal_id: int, request: RiskRequest, decision: Decision, context: RiskContext) -> int:

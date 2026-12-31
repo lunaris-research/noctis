@@ -106,14 +106,15 @@ TOO_LONG = replace(alpaca_buy(), status="a status longer than the column's 25 ch
 """An answer the database refuses"""
 
 @pytest.mark.parametrize("bad, error", [(TOO_LONG, "ProgrammingError"), (ValueError("qty '1.5x'"), "ValueError")])
-def test_one_order_that_cannot_be_settled_never_stops_the_rest(conn, alerts, bad, error):
+def test_one_order_that_cannot_be_settled_never_stops_the_rest(conn, alerts, bad, error, caplog):
     """Roll back an order the database refuses or whose answer can't be read, alert it, and settle the others"""
     stuck_buys(conn, "bad", "good")
 
     settled = settle_stuck_orders(conn, Alpaca(bad=bad), now=NOW)
 
     assert ([status for _, status in settled], statuses(conn)["good"], conn.rollbacks) == (["not_sent"], "not_sent", 1)
-    assert len(alerts) == 1 and alerts[0].startswith(f"Order bad couldn't be settled: {error}")
+    assert len(alerts) == 1 and alerts[0].startswith("Couldn't check an order: bad.")
+    assert f"Order bad couldn't be settled: {error}" in caplog.text
 
 def test_order_that_keeps_failing_is_alerted_once_and_once_when_it_settles(conn, alerts):
     """Alert an order's failure once over several passes, and once more when it settles, when one watch is shared"""
@@ -128,7 +129,7 @@ def test_order_that_keeps_failing_is_alerted_once_and_once_when_it_settles(conn,
     broker.answers["bad"] = None
     settle_stuck_orders(conn, broker, now=NOW, watch=watch)
 
-    assert (len(failing), alerts[1:]) == (1, ["Order bad can be settled again."])
+    assert (len(failing), alerts[1:]) == (1, ["The bot can check this order again: bad."])
 
 def test_lost_connection_stops_settling(conn, alerts):
     """Raise a lost connection instead of trying the other orders on it"""
@@ -163,8 +164,8 @@ def test_refused_lookup_skips_only_its_order_and_is_alerted_once_until_it_settle
     settle(conn, broker, watch)
 
     assert statuses(conn) == {"refused": "not_sent", "next": "not_sent"}
-    assert len(failing) == 1 and failing[0].startswith("Order refused couldn't be settled: LookupRefused")
-    assert alerts[1:] == ["Order refused can be settled again."]
+    assert len(failing) == 1 and failing[0].startswith("Couldn't check an order: refused.")
+    assert alerts[1:] == ["The bot can check this order again: refused."]
 
 def test_pass_an_outage_stopped_sends_no_recovery_for_the_orders_it_never_reached(conn, alerts):
     """Keep failing orders and a buy without legs at Alpaca alerted when an outage stops the pass before them"""
@@ -220,8 +221,8 @@ def test_refused_lookup_of_a_buy_without_legs_still_repairs_the_next(conn, alert
     settle(conn, broker, watch)
 
     assert (len(leg_rows(conn, repaired["buy"])), len(leg_rows(conn, refused["buy"]))) == (2, 2)
-    assert len(failing) == 1 and failing[0].startswith("Order momentum-AAPL-buy-1 couldn't be settled: LookupRefused")
-    assert alerts[1:] == ["Order momentum-AAPL-buy-1 can be settled again."]
+    assert len(failing) == 1 and failing[0].startswith("Couldn't check an order: momentum-AAPL-buy-1.")
+    assert alerts[1:] == ["The bot can check this order again: momentum-AAPL-buy-1."]
 
 def filled_buy_without_legs(conn, name="momentum", number=1) -> dict:
     """Save a buy whose legs were never saved and fill it, as the fill stream does; return its order_id and position"""
@@ -297,7 +298,7 @@ def test_repair_that_fails_on_one_buy_still_repairs_the_next(conn, alerts):
     settle(conn, Alpaca(momentum_AAPL_buy_1=ValueError("boom"), momentum_AAPL_buy_2=alpaca_buy(2)))
 
     assert (len(leg_rows(conn, bad["buy"])), len(leg_rows(conn, good["buy"]))) == (0, 2)
-    assert [message.split(":")[0] for message in alerts] == ["Order momentum-AAPL-buy-1 couldn't be settled"]
+    assert [message.split(":")[0] for message in alerts] == ["Couldn't check an order"]
 
 def target_filled_as_manual(conn, shares=10):
     """Handle a fill of the first buy's target with no leg row, long enough ago that it's saved as a manual sell"""
@@ -328,7 +329,7 @@ def test_unbooked_manual_fill_of_a_leg_is_booked_to_its_own_position_after_the_r
     assert (target.parent_order_id, target.strategy_id) == (saved["buy"], order(conn, saved["buy"]).strategy_id)
     assert ([leg[0] for leg in leg_rows(conn, saved["buy"])], alerts) == (["limit", "stop"], [])
 
-def test_leg_fill_already_booked_as_manual_is_linked_and_alerted_once(conn, alerts):
+def test_leg_fill_already_booked_as_manual_is_linked_and_alerted_once(conn, alerts, caplog):
     """Leave the trade as it was booked, link the row to its buy and name the order and both positions"""
     other = older_position(conn, shares=10)
     saved = filled_buy_without_legs(conn)
@@ -342,9 +343,10 @@ def test_leg_fill_already_booked_as_manual_is_linked_and_alerted_once(conn, aler
     assert (trade.exit_reason, trade.position_id, order(conn, trade.order_id).parent_order_id) == \
         ("manual", other, saved["buy"])
     assert broker.asked == ["momentum-AAPL-buy-1"]
-    assert alerts == [f"Order leg-limit-1, the target of buy momentum-AAPL-buy-1, was already booked as a manual sell "
-                      f"to position {other}; it belongs to position {saved['position']}. The trade is left as it is; "
-                      "check both by hand."]
+    assert alerts == ["A stop or target fill of momentum-AAPL-buy-1 was recorded as a manual sell. Check that trade by "
+                      "hand."]
+    assert (f"Order leg-limit-1, the target of buy momentum-AAPL-buy-1, was already booked as a manual sell to "
+            f"position {other}; it belongs to position {saved['position']}.") in caplog.text
 
 @pytest.mark.parametrize("answer", [None, replace(alpaca_buy(), legs=())])
 def test_buy_alpaca_shows_without_legs_is_alerted_once_until_its_position_closes(conn, alerts, answer):
@@ -359,10 +361,9 @@ def test_buy_alpaca_shows_without_legs_is_alerted_once_until_its_position_closes
     process_update(conn, fill("alpaca-sell-1", 10, "5.10", "fill-sell", side="sell"), NOW)
     settle(conn, broker, watch)
 
-    assert len(while_open) == 1 and while_open[0].startswith("Alpaca shows no stop or target for buy "
-                                                             "momentum-AAPL-buy-1")
-    assert alerts[1:] == ["Buy momentum-AAPL-buy-1 no longer misses its stop and target: they're saved, or it holds "
-                          "nothing any more."]
+    assert len(while_open) == 1 and while_open[0].startswith("momentum-AAPL-buy-1 has no stop or target at "
+                                                             "Alpaca")
+    assert alerts[1:] == ["No stop or target is missing any more: momentum-AAPL-buy-1."]
 
 def test_buy_cancelled_at_alpaca_with_nothing_filled_needs_no_legs(conn, alerts):
     """Save the cancelled status and alert nothing when a buy without legs turns out to have bought nothing"""
@@ -434,7 +435,7 @@ def test_manual_order_booked_meanwhile_is_never_adopted(conn, alerts):
 
     assert (adopted, order(conn, booked).position_id) == (False, other)
 
-def test_manual_fill_booked_while_its_leg_is_repaired_is_linked_without_a_failure(conn, alerts, monkeypatch):
+def test_manual_fill_booked_while_its_leg_is_repaired_is_linked_without_a_failure(conn, alerts, monkeypatch, caplog):
     """Link a leg the fill stream booked after settling read it, instead of alerting a failed settle"""
     other = older_position(conn, shares=10)
     saved = filled_buy_without_legs(conn)
@@ -450,7 +451,7 @@ def test_manual_fill_booked_while_its_leg_is_repaired_is_linked_without_a_failur
     settle(conn, Alpaca(momentum_AAPL_buy_1=alpaca_buy()))
 
     assert (order(conn, booked).position_id, order(conn, booked).parent_order_id) == (other, saved["buy"])
-    assert len(alerts) == 1 and f"was already booked as a manual sell to position {other};" in alerts[0]
+    assert len(alerts) == 1 and f"was already booked as a manual sell to position {other};" in caplog.text
 
 def close_first_position(conn, position_id, broker, watch=None):
     """Close a position at NOW for the end of the day"""
@@ -513,7 +514,7 @@ def test_unfilled_buy_alpaca_does_not_have_stops_blocking_buys(conn, alerts):
     settle(conn, broker, watch)
 
     assert (order(conn, buy_id).status, orders_blocking_buys(conn)) == ("not_sent", [])
-    assert len(alerts) == 1 and alerts[0].startswith("Alpaca has no order momentum-AAPL-buy-1")
+    assert len(alerts) == 1 and alerts[0].startswith("Alpaca has no record of an order: momentum-AAPL-buy-1.")
 
 def test_settling_never_moves_a_buy_the_fill_stream_just_filled_backwards(conn, alerts):
     """Keep the fill booked between Alpaca's older answer and its save"""
@@ -543,7 +544,7 @@ def test_legs_that_appear_after_the_alert_end_it_once(conn, alerts):
     settle(conn, broker, watch)
 
     assert (before, len(alerts), len(leg_rows(conn, saved["buy"]))) == (1, 2, 2)
-    assert alerts[1].startswith("Buy momentum-AAPL-buy-1 no longer misses its stop and target")
+    assert alerts[1].startswith("No stop or target is missing any more: momentum-AAPL-buy-1.")
 
 def test_failing_repair_whose_position_closes_is_not_called_settled(conn, alerts):
     """Say an order needs no settling any more, not that it can be settled, when it only dropped off the list"""
@@ -555,7 +556,7 @@ def test_failing_repair_whose_position_closes_is_not_called_settled(conn, alerts
 
     settle(conn, broker, watch)
 
-    assert alerts[1:] == ["Order momentum-AAPL-buy-1 no longer needs settling."]
+    assert alerts[1:] == ["This order needs no more checks: momentum-AAPL-buy-1."]
 
 def test_leg_adopted_before_its_buys_fill_is_booked_is_linked_by_that_fill(conn, alerts):
     """Adopt an unbooked leg with no position, then book both fills to the position the buy's fill opens"""
@@ -572,7 +573,7 @@ def test_leg_adopted_before_its_buys_fill_is_booked_is_linked_by_that_fill(conn,
 
 @pytest.mark.parametrize("buy_filled, where", [(True, "which is its own"),
                                               (False, "it belongs to its buy's position, not open yet")])
-def test_booked_leg_alert_names_the_right_position(conn, alerts, buy_filled, where):
+def test_booked_leg_alert_names_the_right_position(conn, alerts, caplog, buy_filled, where):
     """Say when a manual sell hit the buy's own position, and when the buy has none yet"""
     if buy_filled:
         filled_buy_without_legs(conn)
@@ -583,7 +584,7 @@ def test_booked_leg_alert_names_the_right_position(conn, alerts, buy_filled, whe
 
     settle(conn, Alpaca(momentum_AAPL_buy_1=alpaca_buy()))
 
-    assert len(alerts) == 1 and where in alerts[0]
+    assert len(alerts) == 1 and where in caplog.text
 
 def ended_legs(stop, target, target_sold=0) -> BrokerOrder:
     """Return Alpaca's version of the filled buy with its stop and target at these statuses"""
@@ -602,7 +603,7 @@ def test_repaired_buy_whose_stop_already_ended_is_alerted_once(conn, alerts, ans
     settle(conn, broker, watch)
     settle(conn, broker, watch)
 
-    assert len(alerts) == 1 and alerts[0].startswith("Buy momentum-AAPL-buy-1 still holds shares with no working stop")
+    assert len(alerts) == 1 and alerts[0].startswith("momentum-AAPL-buy-1 holds shares with no working stop")
     assert orders_blocking_buys(conn) == []
 
 def test_stuck_buy_settled_with_an_ended_stop_is_alerted(conn, alerts):
@@ -611,7 +612,7 @@ def test_stuck_buy_settled_with_an_ended_stop_is_alerted(conn, alerts):
 
     settle(conn, Alpaca(late=replace(ended_legs("expired", "expired"), client_order_id="late")))
 
-    assert len(alerts) == 1 and alerts[0].startswith("Buy late still holds shares with no working stop")
+    assert len(alerts) == 1 and alerts[0].startswith("late holds shares with no working stop")
 
 def test_ended_stop_of_a_buy_whose_shares_are_sold_is_not_alerted(conn, alerts):
     """Stay quiet when the target sold everything, or when the position closed another way"""

@@ -20,14 +20,13 @@ from errors import UNREADABLE_ERRORS
 from labels.rules import buy_day, expired, simulate, skip_reason
 from labels.walk import LABEL_VERSION
 from logger import ChangeLog, signals_log
+from notifications import counted, named
 from storage.connections import is_connection_error, rollback_quietly
 from storage.events import insert_bot_event
 from storage.labels import GIVEN_UP, SKIPPED, ShadowBuy, get_unlabeled_shadow_buys, save_label, save_label_status
 
 DAY_ERRORS = (APIError, *UNREADABLE_ERRORS)
 """What a day's candle request can raise that fails only that day; an Alpaca outage among them is raised again"""
-LISTED = 10
-"""How many buys one alert names"""
 NO_CANDLES = pd.DataFrame(columns=COLUMNS)
 
 @dataclass
@@ -89,9 +88,9 @@ def label_shadow_buys(conn, data_client, calendar: dict, now: datetime, *, profi
     return run
 
 def label_alerts(run: LabelRun, watch: ChangeLog) -> list:
-    """Return the alerts for one run: each cause that started failing (naming its buys) and each that's gone
+    """Return the alerts for one run: each cause that started failing (naming its buys), and one when none is left
 
-    A cause still failing gives none.
+    A cause still failing gives none, and one that ends while another still fails is only logged.
 
     Parameters:
         run (LabelRun): What label_shadow_buys returned
@@ -103,19 +102,18 @@ def label_alerts(run: LabelRun, watch: ChangeLog) -> list:
     messages = []
     for cause, failed in run.failures.items():
         buys = [f"{buy.signal_id} ({buy.strategy} {buy.ticker})" for buy, _ in failed]
-        more = len(buys) - LISTED
-        listed = ", ".join(buys[:LISTED]) + (f" and {more} more in signals.log" if more > 0 else "")
         error = failed[0][1]
-        message = (f"Couldn't label {len(buys)} shadow buy(s), {cause}: {error}. Buys: {listed}. The other buys are "
-                   f"still labeled; these are tried again next run and given up after {run.retry_days} days.")
-        if watch.failed(cause, message):
+        message = (f"Couldn't work out how {counted(len(buys), 'shadow buy')} did "
+                   f"({named(sorted({buy.ticker for buy, _ in failed}))}). The bot tries again for up to "
+                   f"{counted(run.retry_days, 'day')}.")
+        if watch.failed(cause, message, detail=f"Couldn't label {len(buys)} shadow buys, {cause}: {error}"):
             signals_log.error(f"Shadow labels failed ({cause}) for {', '.join(buys)}", exc_info=error)
             messages.append(message)
-    for cause in sorted(set(watch.failing) - set(run.failures)):
-        message = f"Shadow labels work again: no buy fails with {cause} now."
-        if watch.recovered(cause, message):
-            messages.append(message)
-    return messages
+    ended = sorted(set(watch.failing) - set(run.failures))
+    back = "How the shadow buys did can be worked out again."
+    for cause in ended:
+        watch.recovered(cause, back, detail=f"Shadow labels: no buy fails with {cause} now")
+    return messages + ([back] if ended and not run.failures else [])
 
 def _day_candles(data_client, day, buys: list, calendar: dict, now: datetime, as_of: datetime, profile: dict,
                  time_frame: str) -> tuple:

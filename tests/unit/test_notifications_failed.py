@@ -922,6 +922,15 @@ def test_critical_held_before_a_restart_is_not_saved_again(log_path):
 
     assert len(restarted.failed_log.pending()) == 1
 
+def test_two_problems_with_one_text_are_both_held(log_path):
+    """Save one short text once per problem (its detail), and neither again when a repeat or a restart sends them"""
+    for _ in range(2):
+        sender = notifier(FakeDiscord(), log_path, token=None)
+        for detail in ("fill exec-1", "fill exec-2", "fill exec-2"):
+            sender.send("critical", "Couldn't record a fill.", detail=detail)
+
+    assert len(sender.failed_log.pending()) == 2
+
 def test_same_critical_after_its_resend_is_saved_again(log_path):
     """Save a critical again when the same alert happens after the first one went out"""
     sender = notifier(FakeDiscord(down=True), log_path)

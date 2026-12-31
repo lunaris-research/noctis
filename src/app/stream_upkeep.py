@@ -63,8 +63,8 @@ class StreamUpkeep:
             finally:
                 conn.close()
         except Exception as error:
-            self.watch.failed(HEARTBEAT, f"The fill stream couldn't save its heartbeat: {type(error).__name__}: "
-                                         f"{error}. Tried again every minute.", alert)
+            self.watch.failed(HEARTBEAT, "The fill stream couldn't save its heartbeat. It retries every minute.", alert,
+                              detail=f"The fill stream couldn't save its heartbeat: {type(error).__name__}: {error}")
             return
         self.watch.recovered(HEARTBEAT, "The fill stream's heartbeat is saved again.", alert)
 

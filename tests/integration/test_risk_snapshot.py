@@ -157,6 +157,7 @@ def test_drawdown_limit_pauses_at_five_percent_below_the_peak(conn):
 
     assert (state(context, strategy_id).drawdown, state(context, strategy_id).drawdown_paused) == (12.5, True)
     assert [(e.event_type, e.channel) for e in context.events] == [("drawdown_limit", "critical")]
+    assert "fell too far from its peak" in context.events[0].alert
 
 def test_drawdown_pause_survives_a_winning_close(conn):
     """Stay paused after the row even when a later win shrinks the drawdown, until the admin re-sets the budget"""

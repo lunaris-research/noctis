@@ -12,7 +12,7 @@ import pyodbc
 #Local Imports
 from config.constants import BRACKET_ASSET_CLASSES, STUCK_ORDER_SECONDS
 from execution.broker import BrokerUnavailable, LookupRefused
-from execution.legs import LEG_NAMES, save_legs
+from execution.legs import LEG_NAMES, order_name, save_legs
 from logger import ChangeLog, trades_log
 from notifications import send
 from storage.connections import is_connection_error, rollback_quietly
@@ -34,6 +34,12 @@ class SettleWatch:
 def _alert(message: str):
     """Send one critical alert"""
     send("critical", message)
+
+def _alert_all(found: list):
+    """Log the detail of each (message, detail) and send its message as a critical alert"""
+    for message, detail in found:
+        trades_log.warning(detail)
+        _alert(message)
 
 def _utc_now() -> datetime:
     """Return the current UTC time without a time zone, as the database stores it"""
@@ -133,11 +139,15 @@ def settle_stuck_orders(conn, broker, now: datetime | None = None, stuck_seconds
         return settled
     watch.stalled.clear()
     for client_order_id in sorted(watch.failing.failing - left):
-        ended = "can be settled again" if client_order_id in worked else "no longer needs settling"
-        watch.failing.recovered(client_order_id, f"Order {client_order_id} {ended}.", _alert)
+        short, ended = (("The bot can check this order again", "can be settled again") if client_order_id in worked
+                        else ("This order needs no more checks", "no longer needs settling"))
+        watch.failing.recovered(client_order_id, f"{short}: {order_name(client_order_id)}.", _alert,
+                                detail=f"Order {client_order_id} {ended}.")
     for client_order_id in sorted(watch.no_legs.failing - without):
-        watch.no_legs.recovered(client_order_id, f"Buy {client_order_id} no longer misses its stop and target: "
-                                "they're saved, or it holds nothing any more.", _alert)
+        watch.no_legs.recovered(client_order_id, f"No stop or target is missing any more: "
+                                f"{order_name(client_order_id)}.", _alert,
+                                detail=f"Buy {client_order_id} no longer misses its stop and target: they're saved, or "
+                                       "it holds nothing any more.")
     return settled
 
 def _now_or_last(row: dict, handle, watch: SettleWatch, last: list):
@@ -166,14 +176,15 @@ def _attempt(conn, row: dict, watch: SettleWatch, action):
         if outage or (isinstance(error, pyodbc.Error) and is_connection_error(error)):
             raise
         rollback_quietly(conn, f"settling {client_order_id}")
-        message = (f"Order {client_order_id} couldn't be settled: {type(error).__name__}: {error}. The other orders "
-                   "still settle; the bot tries it again every cycle.")
-        if watch.failing.failed(client_order_id, message, _alert):
+        message = f"Couldn't check an order: {order_name(client_order_id)}. The bot retries every minute."
+        detail = (f"Order {client_order_id} couldn't be settled: {type(error).__name__}: {error}. The other orders "
+                  "still settle; the bot tries it again every cycle.")
+        if watch.failing.failed(client_order_id, message, _alert, detail=detail):
             trades_log.error(f"Settling {client_order_id} failed", exc_info=error)
         return None
 
 def _ended_stop(conn, found, order_id: int) -> list:
-    """Return the alert for a buy that holds shares while every stop Alpaca shows for it has ended, if it's one"""
+    """Return the (alert, detail) of a buy that holds shares while every stop Alpaca shows for it ended, if it's one"""
     sold = sum(leg.filled_quantity for leg in found.legs)
     stop_works = any(leg.order_type == "stop" and leg.status not in FINAL_STATUSES for leg in found.legs)
     if not found.legs or stop_works or sold >= found.filled_quantity:
@@ -182,9 +193,11 @@ def _ended_stop(conn, found, order_id: int) -> list:
     if position_id is not None and get_open_position(conn, position_id) is None:
         return []
     legs = ", ".join(f"{LEG_NAMES.get(leg.order_type, leg.order_type)} {leg.status}" for leg in found.legs)
-    return [f"Buy {found.client_order_id} still holds shares with no working stop at Alpaca ({legs}): its legs were "
-            "only saved now. The bot sells nothing because of it and buys go on; strategy sells and the end-of-day "
-            "close still run."]
+    short = (f"{order_name(found.client_order_id)} holds shares with no working stop at Alpaca. Check "
+             "Alpaca.")
+    return [(short, f"Buy {found.client_order_id} still holds shares with no working stop at Alpaca ({legs}): its legs "
+            "were only saved now. The bot sells nothing because of it and buys go on; strategy sells and the "
+            "end-of-day close still run.")]
 
 def _settle(conn, broker, row: dict, now: datetime) -> str | None:
     """Copy Alpaca's version onto one stuck order, commit, and return its new status; None if it changed meanwhile"""
@@ -206,11 +219,10 @@ def _settle(conn, broker, row: dict, now: datetime) -> str | None:
         booked += _ended_stop(conn, found, order_id)
     conn.commit()
 
-    for message in booked:
-        _alert(message)
+    _alert_all(booked)
     trades_log.info(f"Settled {client_order_id}: {row['status']} → {new_status}")
     if row["status"] == "unknown":
-        _alert(f"Order {client_order_id} settled: it was unknown, Alpaca's answer is {new_status}.")
+        _alert(f"Alpaca answered about {order_name(client_order_id)}: {new_status.replace('_', ' ')}.")
     return new_status
 
 def _repair_legs(conn, broker, row: dict, now: datetime, stuck_before: datetime, watch: SettleWatch) -> int | None:
@@ -225,8 +237,10 @@ def _repair_legs(conn, broker, row: dict, now: datetime, stuck_before: datetime,
             trades_log.info(f"Alpaca doesn't show {client_order_id}, but it's new or just changed; asking again next "
                             "pass")
             return None
-        _alert(f"Alpaca has no order {client_order_id}, which was {row['status']} with nothing bought. It's saved as "
-               "not_sent and no longer blocks buys; check the Alpaca account if you didn't reset it.")
+        trades_log.warning(f"Alpaca has no order {client_order_id}, which was {row['status']} with nothing bought; "
+                           "saved as not_sent")
+        _alert(f"Alpaca has no record of an order: {order_name(client_order_id)}. It no longer stops buys. Check "
+               "Alpaca if you didn't reset the account.")
         return 0
     if found is not None:
         update_order_from_broker(conn, order_id, found.alpaca_order_id, found.status, found.filled_quantity,
@@ -234,14 +248,15 @@ def _repair_legs(conn, broker, row: dict, now: datetime, stuck_before: datetime,
         booked = save_legs(conn, found, order_id, row["strategy_id"], row["ticker_id"], row["signal_id"], now)
         booked += _ended_stop(conn, found, order_id)
         conn.commit()
-    for message in booked:
-        _alert(message)
+    _alert_all(booked)
     if found is not None and found.legs:
         trades_log.info(f"Saved the {len(found.legs)} missing legs of {client_order_id}")
         return len(found.legs)
     if found is None or found.status not in DONE_STATUSES or found.filled_quantity > 0:
-        watch.no_legs.failed(client_order_id, f"Alpaca shows no stop or target for buy {client_order_id}, so its "
-                             "position isn't protected there. Buys are blocked until they appear or the position "
-                             "closes; the bot sells nothing because of it. Strategy sells and the end-of-day close "
-                             "still run.", _alert)
+        watch.no_legs.failed(client_order_id, f"{order_name(client_order_id)} has no stop or target at Alpaca. Buying "
+                             "stopped until it does or it closes; sells still work. Check Alpaca.", _alert,
+                             detail=f"Alpaca shows no stop or target for buy {client_order_id}, so its position isn't "
+                                    "protected there. Buys are blocked until they appear or the position closes; the "
+                                    "bot sells nothing because of it. Strategy sells and the end-of-day close still "
+                                    "run.")
     return 0

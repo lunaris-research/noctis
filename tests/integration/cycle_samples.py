@@ -112,7 +112,7 @@ class Notes:
         self.sent = []
         self.routed = []
 
-    def send(self, kind, message, asset=None):
+    def send(self, kind, message, asset=None, detail=None):
         self.sent.append((kind, message))
         self.routed.append((kind, message, asset))
         return True

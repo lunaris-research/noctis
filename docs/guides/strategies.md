@@ -266,8 +266,8 @@ It returns two things:
 You're never home at startup. One broken strategy only takes itself out. The rest keep trading, and you get one Discord message listing everything that was skipped (`skip_alert(skipped)`). This is a real one:
 
 ```
-2 strategy(s) skipped at startup. The others are running. @you
-- rsi_reversal: TIME_FRAME is '15Min' in the class but '30Min' in the strategies table. It holds 1 open position(s): its sells won't run until this is fixed.
+2 strategies skipped at startup. The others run. @you
+- rsi_reversal: TIME_FRAME is '15Min' in the class but '30Min' in the strategies table. It holds 1 position it can't sell until this is fixed.
 - BrokenStrategy: BrokenStrategy has invalid settings: TIME_FRAME '5Min' is shorter than the market data plan's minimum of 15 minutes
 Fix the strategy class or its strategies row, then restart.
 ```

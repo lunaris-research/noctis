@@ -57,7 +57,7 @@ Other code imports only from `labels`:
 | Name | What it does | Called by |
 |---|---|---|
 | `label_shadow_buys(conn, data_client, calendar, now, *, profile, asset_classes, time_frame, cost_per_share, retry_days)` | Labels every shadow buy that can be labeled now; returns a `LabelRun` (what it labeled, skipped, gave up and why it stopped) | the `LABELS` job (`app/state.py`) |
-| `label_alerts(run, watch)` | The run's failures as alerts, once per cause and once when it's gone | `app/jobs.py` |
+| `label_alerts(run, watch)` | The run's failures as alerts, once per cause, and one when no cause is left | `app/jobs.py` |
 | `walk(candles, *, time_frame, generated_at, stop, target, ...)`, `label_pnl(outcome, *, quantity, cost_per_share)`, `Exit` | The walk and the label (section 3a); pure, so backtests can reuse them | `labels/rules.py`, tests |
 | `skip_reason`, `simulate`, `expired`, `SimulatedLabel` | The rules: can this buy ever be labeled, its label now, has it waited too long | `labels/labeler.py`, tests |
 | `LABEL_VERSION` | Saved with every label (section 4) | `labels/labeler.py` |
@@ -157,7 +157,7 @@ Live buys store nothing: their labels come from closed positions, through `v_sig
 | Failure | What happens | Alert | Ends when |
 |---|---|---|---|
 | Alpaca's data API is down (unreachable, 429, 5xx) or the database connection is lost | The run stops; the job tries again after `AUDIT_RETRY_MINUTES`, not every tick | health, once, and once when it works again | A run works |
-| One buy's candles can't be read, its save is refused, or its day's request is refused or unreadable | That buy is rolled back and tried again next run; the others go on; given up after `LABEL_RETRY_DAYS` | health, once per cause naming the buys, once when the cause is gone | The cause is gone, or the buy is given up |
+| One buy's candles can't be read, its save is refused, or its day's request is refused or unreadable | That buy is rolled back and tried again next run; the others go on; given up after `LABEL_RETRY_DAYS` | health, once per cause naming the buys, once when no cause is left (each cause that ends is in `signals.log`) | The cause is gone, or the buy is given up |
 | A NaN or infinite price | The walk raises instead of making a label; handled as an unreadable candle above | as above | as above |
 | The strategies haven't loaded | The job doesn't run (every buy's asset class would be unknown) | none | The strategies load |
 

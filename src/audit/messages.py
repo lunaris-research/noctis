@@ -1,24 +1,36 @@
 """
 messages.py
-The end-of-day audit's Discord text: one result line per run, the list of new problems and the critical pointer
+The end-of-day audit's text: each run's result for the audit channel, the critical pointer, and the numbers for the log
 """
 
 #Standard Library
+from collections import Counter
 from datetime import date, datetime, timezone
 from decimal import Decimal
 from zoneinfo import ZoneInfo
 
 #Local Imports
-from audit.matching import DAY_KINDS, NOT_BLOCKING_KINDS, TICKER_LENGTH, Failure
+from audit.matching import NOT_BLOCKING_KINDS, TICKER_LENGTH, Failure
 from data import NEW_YORK
 from errors import UNREADABLE_ERRORS
 from logger import audit_log
+from notifications import and_list, counted, et_day
 
 ASSET_CLASS = "stock"
-ASSET_PARTS = {"stock": "stocks"}
 QUANTITY_UNITS = {"stock": "shares"}
-FILL_KINDS = tuple(kind for kind in DAY_KINDS if kind != "order_fill_mismatch")
-UNMATCHED_ALPACA_KINDS = ("missing_in_db", "price_mismatch", "quantity_mismatch")
+PROBLEMS = {"missing_in_db": "a fill at Alpaca is missing in the database",
+            "missing_at_alpaca": "a fill in the database isn't at Alpaca",
+            "price_mismatch": "a fill's price doesn't match Alpaca",
+            "quantity_mismatch": "a fill's share count doesn't match Alpaca",
+            "order_fill_mismatch": "an order's shares don't match its trades",
+            "share_mismatch": "shares don't match Alpaca",
+            "cash": "the cash doesn't match Alpaca",
+            "unreadable_activity": "a record from Alpaca couldn't be read",
+            "untracked_symbol": "a fill the bot can't record (an option)",
+            "eod_position_open": "still open after the close"}
+"""What each failure kind means, as the messages say it"""
+MAX_PROBLEMS = 3
+"""How many problems one message lists; the log has them all"""
 CENTS = Decimal("0.01")
 
 def _amount(text) -> str:
@@ -88,7 +100,7 @@ def key_line(key: tuple) -> str:
 
 def _problem_line(failure: Failure, audit_date: date) -> str:
     """Return one bullet line: the problem and its numbers; a carried problem has none, and broken ones are flagged"""
-    line = "• " + key_line((failure.kind, failure.ticker, failure.fill_id, None))
+    line = "- " + key_line((failure.kind, failure.ticker, failure.fill_id, None))
     if "carried_from" in failure.details:
         return line
     try:
@@ -110,7 +122,7 @@ def blocked_tickers(failures: list) -> list:
     return sorted({failure.ticker for failure in failures if failure.kind not in NOT_BLOCKING_KINDS and failure.ticker})
 
 def problem_list(audit_date: date, failures: list) -> str:
-    """Return the audit channel's list of a run's new problems, one per line with both sides' numbers
+    """Return the log's list of a run's new problems, one per line with both sides' numbers
 
     Parameters:
         audit_date (date): The audited New York day
@@ -120,6 +132,24 @@ def problem_list(audit_date: date, failures: list) -> str:
         The message
     """
     return f"Audit of {audit_date} problems:\n" + "\n".join(_problem_line(failure, audit_date) for failure in failures)
+
+def problem_texts(keys: list) -> list:
+    """Return problems in plain words, the same one on the same ticker once with its count, at most MAX_PROBLEMS
+
+    Parameters:
+        keys (list): Problem keys: (kind, ticker or None, alpaca_fill_id or None, position_id or None)
+
+    Returns:
+        e.g. ["F: a fill at Alpaca is missing in the database (2)", "2 more in the log"]
+    """
+    texts = []
+    counts = Counter((kind, ticker) for kind, ticker, _, _ in keys)
+    for (kind, ticker), count in list(counts.items())[:MAX_PROBLEMS]:
+        what = PROBLEMS[kind]
+        text = f"{ticker}: {what}" if ticker else what[0].upper() + what[1:]
+        texts.append(text + (f" ({count})" if count > 1 else ""))
+    left_out = sum(list(counts.values())[MAX_PROBLEMS:])
+    return texts + ([f"{left_out} more in the log"] if left_out else [])
 
 def pointer(audit_date: date, failures: list) -> str:
     """Return the critical channel's one-line pointer to a run's new problems
@@ -132,34 +162,19 @@ def pointer(audit_date: date, failures: list) -> str:
         The message
     """
     blocked = blocked_tickers(failures)
-    block = f"buys of {', '.join(blocked)} blocked" if blocked else "no buys blocked"
-    return f"Audit of {audit_date} failed: {len(failures)} problem(s), {block}. Details in the audit channel."
-
-def _names(failures: list) -> str:
-    """Return each problem once as "kind on TICKER" (just the kind with no ticker), in order"""
-    names = [failure.kind + (f" on {failure.ticker}" if failure.ticker else "") for failure in failures]
-    return ", ".join(dict.fromkeys(names))
-
-def _bracket(items: list) -> str:
-    """Return " (a; b)" for the non-empty items, or nothing"""
-    items = [item for item in items if item]
-    return f" ({'; '.join(items)})" if items else ""
-
-def _check(name: str, failures: list) -> str:
-    """Return "name ✅", or "name ❌ (TICKER, ...)" when the check found problems"""
-    if not failures:
-        return f"{name} ✅"
-    tickers = sorted({failure.ticker for failure in failures if failure.ticker})
-    return f"{name} ❌" + _bracket([", ".join(tickers)])
+    fixed = "it's" if len(failures) == 1 else "they're"
+    stopped = f" Buys of {and_list(blocked)} are stopped until {fixed} fixed." if blocked else ""
+    return (f"The {et_day(audit_date)} audit found {counted(len(failures), 'problem')}.{stopped} Details are in the "
+            "audit channel.")
 
 def result_line(audit_date: date, failures: list, counts: dict, *, shares_checked: bool, cash_checked: bool,
                 checked_on: date | None = None) -> str:
-    """Return the audit channel's one-line result of a saved run: a ✅ / ❌ per check, problems named in brackets
+    """Return the audit channel's result of a saved run: passed in one line, or failed with its problems listed
 
     Parameters:
         audit_date (date): The audited New York day
         failures (list): Every Failure the run saved, carried ones included
-        counts (dict): The run's audit_log counts (fills_at_alpaca, fills_in_db, catch_up_fills, audit_fills)
+        counts (dict): The run's audit_log counts (fills_at_alpaca is used)
         shares_checked (bool): The run compared shares and open end-of-day positions
         cash_checked (bool): The run compared cash
         checked_on (date | None): Without the now checks, the later day of the batch they're left to
@@ -167,46 +182,30 @@ def result_line(audit_date: date, failures: list, counts: dict, *, shares_checke
     Returns:
         The message
     """
-    def by_kind(*kinds) -> list:
-        return [failure for failure in failures if failure.kind in kinds]
-
-    fill_problems = by_kind(*FILL_KINDS)
-    late = [f"{counts['catch_up_fills']} recorded by the fill stream's catch-up" if counts["catch_up_fills"] else "",
-            f"{counts['audit_fills']} recorded by the audit" if counts["audit_fills"] else ""]
-    parts = []
-    if counts["fills_at_alpaca"] or counts["fills_in_db"] or fill_problems:
-        unmatched = len({failure.fill_id for failure in by_kind(*UNMATCHED_ALPACA_KINDS)})
-        parts.append(f"{counts['fills_at_alpaca'] - unmatched} of {counts['fills_at_alpaca']} fills matched"
-                     + _bracket([_names(fill_problems), *late]))
-        parts.append(_check("orders", by_kind("order_fill_mismatch")))
-    else:
-        parts.append("no fills")
-        if by_kind("order_fill_mismatch"):
-            parts.append(_check("orders", by_kind("order_fill_mismatch")))
     if shares_checked:
-        parts.append(_check("shares", by_kind("share_mismatch")))
-        parts.append(_check("cash", by_kind("cash")) if cash_checked else "cash not checked")
-        parts.append(_check("end-of-day positions closed", by_kind("eod_position_open")))
-        unchecked = ""
+        unchecked = "" if cash_checked else "Cash wasn't checked."
     else:
-        carried = by_kind("share_mismatch", "cash", "eod_position_open")
-        if carried:
-            parts.append(f"still open from earlier runs: {_names(carried)}")
-        unchecked = (f" (shares, cash and positions left to the {checked_on} run)" if checked_on
-                     else " (shares, cash and positions not checked)")
+        unchecked = ("Shares, cash and positions " + (f"are checked with the {et_day(checked_on)} audit." if checked_on
+                                                      else "weren't checked."))
+    if not failures:
+        fills = counts["fills_at_alpaca"]
+        matched = "no fills" if not fills else "the 1 fill matches" if fills == 1 else f"all {fills} fills match"
+        return f"{et_day(audit_date)} passed: {matched}" + (f". {unchecked}" if unchecked else "")
+    lines = [f"{et_day(audit_date)} failed: {counted(len(failures), 'problem')}"]
+    lines += [f"- {text}" for text in problem_texts([failure.key for failure in failures])]
     blocked = blocked_tickers(failures)
-    block = f". Buys of {', '.join(blocked)} blocked; sells still go out." if blocked else ""
-    mark = "❌" if failures else "✅"
-    return f"Audit of {audit_date} {mark} {ASSET_PARTS[ASSET_CLASS]}: " + ", ".join(parts) + unchecked + block
+    if blocked:
+        lines.append(f"Buys of {and_list(blocked)} are stopped until this is fixed.")
+    return "\n".join(lines + ([unchecked] if unchecked else []))
 
-def not_run_line(audit_date: date, reason: str) -> str:
-    """Return the audit channel's line for a run Alpaca didn't answer
+def not_run_line(audit_date: date, why: str) -> str:
+    """Return the message for a run that got nothing to check from Alpaca
 
     Parameters:
         audit_date (date): The audited New York day
-        reason (str): Why it couldn't run
+        why (str): "Alpaca didn't answer" or "Alpaca's answer couldn't be read"
 
     Returns:
         The message
     """
-    return f"Audit of {audit_date} not run: {reason}. The next catch-up audits the day again."
+    return f"The {et_day(audit_date)} audit couldn't run: {why}. The bot tries again on its own."

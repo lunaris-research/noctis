@@ -10,6 +10,7 @@ from pathlib import Path
 
 #Local Imports
 from logger import health_log, redact
+from notifications import et_day
 from scheduling.jobs_file import NEW_YORK, Job, Plan, new_york
 from scheduling.outside import Outside
 from scheduling.processes import STILL_RUNNING, RunResult
@@ -94,7 +95,7 @@ class Day:
         counts = self.counts()
         failed = sum(counts.get(state, 0) for state in FAILURES)
         details = ", ".join(f"{counts[state]} {state.replace('_', ' ')}" for state in FAILURES if counts.get(state))
-        self.outside.notify(f"Scheduler done for {started.astimezone(NEW_YORK):%Y-%m-%d}: {counts.get('passed', 0)} "
+        self.outside.notify(f"Scheduler done for {et_day(started)}: {counts.get('passed', 0)} "
                             f"passed, {failed} failed" + (f" ({details})." if failed else "."))
         self.save(self.record.finish_day)
         self.outside.retry()

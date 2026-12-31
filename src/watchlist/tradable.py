@@ -5,7 +5,7 @@ Keep tickers.is_active matching what Alpaca can trade: once a day from the asset
 
 #Local Imports
 from logger import trades_log
-from notifications import send
+from notifications import named, send
 from storage.events import insert_bot_event
 from storage.watchlist import get_ticker_states, set_ticker_active
 
@@ -44,7 +44,9 @@ def sync_tradable(conn, tradable: set, notify=send) -> dict:
         message = (f"Tradable tickers updated from Alpaca. Off: {', '.join(off) or 'none'}. "
                    f"Back on: {', '.join(on) or 'none'}.")
         trades_log.info(message)
-        notify("health", message)
+        changes = [f"No longer tradable at Alpaca: {named(off)}."] if off else []
+        changes += [f"Tradable again: {named(on)}."] if on else []
+        notify("health", " ".join(changes))
     return {"off": off, "on": on}
 
 def is_not_tradable_rejection(reason: str) -> bool:

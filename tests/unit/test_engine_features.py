@@ -38,12 +38,11 @@ def watch() -> FeatureWatch:
     update(failing, signal(gap=BROKEN))
     return failing
 
-def test_first_failure_names_the_feature_ticker_strategy_and_error():
-    """Say what failed, where and why, and that it's left out of the signal's features"""
+def test_first_failure_names_the_feature_ticker_and_strategy():
+    """Say what failed and where, and that signals are saved without it"""
     messages = update(FeatureWatch(), signal(gap=BROKEN, weekday=1.0))
 
-    assert messages == ["1 feature problem: gap on AAPL (buyer): ZeroDivisionError: division by zero. Each is left out "
-                        "of its signal's features."]
+    assert messages == ["1 feature failed: gap on AAPL (buyer). Signals are saved without it."]
 
 def test_same_failure_next_cycle_sends_nothing(watch):
     """Alert once, not on every signal"""
@@ -52,6 +51,17 @@ def test_same_failure_next_cycle_sends_nothing(watch):
 def test_failing_feature_that_works_again_sends_one_recovery(watch):
     """Say the feature works again on the ticker it failed on"""
     assert update(watch, signal(gap=0.1)) == ["Features work again: gap on AAPL (buyer)."]
+
+def test_recovered_features_are_logged_in_full(caplog):
+    """Log every recovered feature, though the message names three"""
+    watch, names = FeatureWatch(), ("atr", "gap", "rsi", "trend", "weekday")
+    update(watch, signal(**dict.fromkeys(names, BROKEN)))
+
+    with caplog.at_level("INFO"):
+        messages = update(watch, signal(**dict.fromkeys(names, 1.0)))
+
+    assert messages[0].endswith("+2 more.")
+    assert "Features work again: " + ", ".join(f"{name} on AAPL (buyer)" for name in names) in caplog.text
 
 def test_missing_value_counts_as_working(watch):
     """Close a failure when the feature ran and had no value, which is normal"""
@@ -100,8 +110,7 @@ def test_failing_feature_that_spreads_alerts_only_the_new_tickers(watch):
     """Name the newly failing tickers in one message when a failing feature breaks on more"""
     messages = update(watch, signal(gap=BROKEN), signal(ticker="MSFT", gap=BROKEN), signal(ticker="TSLA", gap=BROKEN))
 
-    assert messages == ["2 feature problems: gap on MSFT (buyer): ZeroDivisionError: division by zero; gap on TSLA "
-                        "(buyer): ZeroDivisionError: division by zero. Each is left out of its signal's features."]
+    assert messages == ["2 features failed: gap on MSFT (buyer), gap on TSLA (buyer). Signals are saved without them."]
 
 def test_each_new_failure_is_logged_with_its_error(caplog):
     """Log every newly failing feature with its traceback, however many the alert names"""
@@ -141,14 +150,14 @@ def test_failure_and_recovery_in_one_cycle_give_two_messages(watch):
     """Send the new failure and the recovery as two messages, failure first"""
     messages = update(watch, signal(gap=0.1, weekday=BROKEN))
 
-    assert [message.split(":")[0] for message in messages] == ["1 feature problem", "Features work again"]
+    assert [message.split(":")[0] for message in messages] == ["1 feature failed", "Features work again"]
 
-def test_alert_names_ten_problems_and_counts_the_rest():
+def test_alert_names_three_problems_and_counts_the_rest():
     """Send one message however many features break"""
     [message] = update(FeatureWatch(), signal(**{f"f_{number:02d}": BROKEN for number in range(13)}))
 
-    assert message.startswith("13 feature problems: f_00 on") and "f_09 on" in message and "f_10 on" not in message
-    assert message.endswith("; and 3 more in signals.log. Each is left out of its signal's features.")
+    assert message == ("13 features failed: f_00 on AAPL (buyer), f_01 on AAPL (buyer), f_02 on AAPL (buyer), +10 "
+                       "more. Signals are saved without them.")
 
 def test_long_error_text_is_cut():
     """Keep one feature's long error from filling the alert"""
@@ -156,9 +165,8 @@ def test_long_error_text_is_cut():
 
     assert len(message) < 300
 
-def test_error_that_cannot_be_printed_is_named_by_its_type():
-    """Name the error's type when its own text raises"""
+def test_error_that_cannot_be_printed_still_alerts():
+    """Alert the feature even when its error's own text raises"""
     [message] = update(FeatureWatch(), signal(gap=UnprintableError()))
 
-    assert message == ("1 feature problem: gap on AAPL (buyer): UnprintableError. Each is left out of its signal's "
-                       "features.")
+    assert message == "1 feature failed: gap on AAPL (buyer). Signals are saved without it."

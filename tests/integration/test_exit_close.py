@@ -344,24 +344,23 @@ def test_close_that_touched_nothing_saves_no_start(conn, alerts, broker_options)
 
 def starts_alerted(alerts) -> list:
     """Return the alerts about a close's start"""
-    return [alert for alert in alerts if "start of closing" in alert]
+    return [alert for alert in alerts if "couldn't save that" in alert or "is saved now" in alert]
 
 @pytest.mark.parametrize("error", [START_DENIED, TypeError("boom")])
-def test_start_that_cannot_be_saved_never_stops_the_sell(bot_conn, alerts, error):
+def test_start_that_cannot_be_saved_never_stops_the_sell(bot_conn, alerts, error, caplog):
     """Roll back, alert and still sell every share when the close's start can't be saved"""
     sample = bracket_position(bot_conn, add_strategy(bot_conn))
     position_id, broker = sample["position"]["position_id"], FakeExitBroker(sample["orders"], positions={"AAPL": 10})
-    failing = FailingConnection(bot_conn, START_SAVE, error)
+    failing, watch = FailingConnection(bot_conn, START_SAVE, error), ExitWatch()
 
-    result = close(failing, broker, sample, watch=ExitWatch())
+    result = close(failing, broker, sample, watch=watch)
 
     assert (result.status, broker.sells(), failing.rollbacks) == ("sent", [("AAPL", 10)], 1)
+    assert watch.closing[position_id].name == "AAPL (momentum)"
+    assert f"position {position_id}" in caplog.text and f"{type(error).__name__}: " in caplog.text
     assert starts_alerted(alerts) == [
-        f"The start of closing position {position_id} (momentum AAPL, signal) couldn't be saved: "
-        f"{type(error).__name__}: {error}. The bot still tries to sell it. Check Alpaca before restarting: until its "
-        "sell is saved, a restart forgets this close.",
-        f"The start of closing position {position_id} no longer matters: its sell is saved, so a restart finds this "
-        "close."]
+        "The bot is selling AAPL (momentum) but couldn't save that. Check Alpaca before restarting the bot.",
+        "The sale of AAPL (momentum) is saved now. A restart won't forget it."]
 
 @pytest.mark.parametrize("statement", [START_SAVE, CLOSE_ROWS_CHECK])
 def test_locked_row_stops_the_close_before_anything_is_cancelled(bot_conn, alerts, statement):
@@ -397,8 +396,8 @@ def test_start_that_keeps_failing_alerts_once_and_once_when_it_saves(bot_conn, a
         close(conn, broker, sample, watch=watch)
 
     assert len(starts_alerted(alerts)) == 2
-    assert starts_alerted(alerts)[1] == (f"The start of closing position {position_id} (momentum AAPL, signal) is "
-                                         "saved now; a restart no longer forgets this close.")
+    assert starts_alerted(alerts)[1] == ("The sale of AAPL (momentum) is saved now. A restart won't "
+                                         "forget it.")
 
 def test_unsaved_start_stops_mattering_once_the_sell_is_found_still_out(bot_conn, alerts):
     """End the unsaved start's alert when a retry finds the sell row of a close whose answer never saved"""
@@ -509,7 +508,7 @@ def target_row(conn, sample):
 
 def gone_alerts(alerts) -> list:
     """Return the alerts about orders Alpaca has no record of"""
-    return [alert for alert in alerts if "Alpaca has no order" in alert]
+    return [alert for alert in alerts if "Alpaca has no record" in alert]
 
 def close_with_the_target_missing(conn, sample=None, **broker_options) -> tuple:
     """Try one close at midday whose target Alpaca has no record of; return (sample, broker, watch)"""
@@ -566,9 +565,9 @@ def test_leg_given_up_that_comes_back_is_cancelled_before_the_next_sell(conn, al
     kinds = [call[:2] for call in broker.calls if call[0] in ("cancel", "sell")]
     assert (refused.status, result.status, kinds) == ("rejected", "sent", [("cancel", "target-1"), ("sell", "AAPL")])
     assert target_row(conn, sample).status == "canceled"
-    assert len([alert for alert in alerts if "Alpaca has order exit-1-target after all" in alert]) == 1
+    assert len([alert for alert in alerts if "Alpaca has the order after all: exit-1-target" in alert]) == 1
 
-def test_partly_filled_leg_that_goes_missing_keeps_its_fills_and_stops_blocking_buys(conn, alerts):
+def test_partly_filled_leg_that_goes_missing_keeps_its_fills_and_stops_blocking_buys(conn, alerts, caplog):
     """Sell only what a missing leg left, keep its 4 filled shares on the row and end its buy block"""
     sample = bracket_position(conn, add_strategy(conn))
     conn.execute("UPDATE orders SET [status] = 'partially_filled', filled_quantity = 4 "
@@ -581,7 +580,7 @@ def test_partly_filled_leg_that_goes_missing_keeps_its_fills_and_stops_blocking_
     row = target_row(conn, sample)
     assert (result.status, broker.sells(), row.status, row.filled_quantity) == ("sent", [("AAPL", 6)], "not_sent", 4)
     assert (blocking, get_unfinished_cancels(conn)) == (["exit-1-target"], [])
-    assert "4 of its shares had filled" in gone_alerts(alerts)[0]
+    assert len(gone_alerts(alerts)) == 1 and "4 of its shares had filled" in caplog.text
 
 def test_two_legs_that_go_missing_are_both_given_up(conn, alerts):
     """Save and alert each missing leg, and sell once none is left"""

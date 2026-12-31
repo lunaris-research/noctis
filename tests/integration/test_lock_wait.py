@@ -123,5 +123,5 @@ def test_fill_that_meets_a_lock_is_rolled_back_and_left_for_the_retry(bot_connec
                                          ticker=TICKER), NOW, save_raw=False)
 
     assert result.outcome == "failed"
-    assert [channel for channel, _, _ in result.alerts] == ["critical"]
+    assert [alert.kind for alert in result.alerts] == ["critical"]
     assert filler.execute("SELECT order_id FROM orders WHERE alpaca_order_id = 'alpaca-manual-lock'").fetchall() == []

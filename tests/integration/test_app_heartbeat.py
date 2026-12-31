@@ -43,7 +43,8 @@ def test_tick_without_a_cycle_saves_a_heartbeat_with_no_cycle_values(bot_conn):
 
 def write_alerts(notes: Notes) -> list:
     """Every critical message about failing saves, or saved orders that may not match Alpaca"""
-    return [message for message in criticals(notes) if "saves" in message or "order_answers" in message]
+    return [message for message in criticals(notes)
+            if message.startswith("Buying stopped") or message.endswith("no longer stops buys.")]
 
 def test_failing_save_is_alerted_once_and_its_recovery_once(bot_conn):
     """Alert critical when a save starts failing, stay quiet while it keeps failing, and alert when it works again"""
@@ -53,8 +54,8 @@ def test_failing_save_is_alerted_once_and_its_recovery_once(bot_conn):
     for minute in ("10:00", "10:01", "10:02"):
         tick(state, run, at(minute))
 
-    assert write_alerts(notes) == ["Buys blocked: `orders` saves are failing; exits still run.",
-                                   "`orders` saves work again; they no longer block buys."]
+    assert write_alerts(notes) == ["Buying stopped: the bot can't save orders. Sells still work.",
+                                   "The bot can save orders again. That no longer stops buys."]
 
 def test_each_failing_save_is_alerted_on_its_own(bot_conn):
     """Alert each name that starts failing, and recover only the one that works again"""
@@ -65,25 +66,20 @@ def test_each_failing_save_is_alerted_on_its_own(bot_conn):
     for minute in ("10:00", "10:01", "10:02"):
         tick(state, run, at(minute))
 
-    assert write_alerts(notes) == ["Buys blocked: `signals` saves are failing; exits still run.",
-                                   "Buys blocked: `orders` saves are failing; exits still run.",
-                                   "`signals` saves work again; they no longer block buys."]
+    assert write_alerts(notes) == ["Buying stopped: the bot can't save signals. Sells still work.",
+                                   "Buying stopped: the bot can't save orders. Sells still work.",
+                                   "The bot can save signals again. That no longer stops buys."]
 
 def test_orders_that_may_not_match_alpaca_say_what_clears_them(bot_conn):
-    """Say why buys stop, that the bot repairs it itself and that a restart lifts nothing; then once that it matches"""
+    """Say why buys stop, then once that it matches, never that buying is back (something else may still stop it)"""
     notes, state = Notes(), bot_state()
     run = services(bot_conn, notes=notes, cycle=CycleRecorder(failed_writes=[{"order_answers"}, set()]))
 
     tick(state, run, at("10:00"))
     tick(state, run, at("10:01"))
 
-    assert write_alerts(notes) == ["Buys blocked: the saved orders may not match Alpaca (`order_answers`); exits "
-                                   "still run. The bot copies them from Alpaca every cycle, and buys stay blocked "
-                                   "until they match, or until the position closes when Alpaca has no stop or "
-                                   "target for it. A restart doesn't lift this: the orders and any close in "
-                                   "progress are read from the database.",
-                                   "No saved order is in doubt any more (`order_answers`); they no longer block "
-                                   "buys."]
+    assert write_alerts(notes) == ["Buying stopped: saved orders may not match Alpaca. Sells still work.",
+                                   "Saved orders match Alpaca again. That no longer stops buys."]
 
 def test_orders_alert_warns_about_a_restart_while_a_close_start_is_unsaved(bot_conn):
     """Say a restart forgets the close, never that it's safe, while a close's start couldn't be saved"""
@@ -94,7 +90,7 @@ def test_orders_alert_warns_about_a_restart_while_a_close_start_is_unsaved(bot_c
     tick(state, run, at("10:00"))
 
     (alert,) = write_alerts(notes)
-    assert "Check Alpaca before restarting" in alert and "doesn't lift this" not in alert
+    assert "Check Alpaca before restarting" in alert
 
 def test_failing_save_is_alerted_even_when_the_heartbeat_cant_be_saved(bot_conn):
     """Alert a failing save although the heartbeat itself fails (the database may be the problem)"""
@@ -103,7 +99,7 @@ def test_failing_save_is_alerted_even_when_the_heartbeat_cant_be_saved(bot_conn)
 
     tick(state, run, at("10:00"))
 
-    assert write_alerts(notes) == ["Buys blocked: `orders` saves are failing; exits still run."]
+    assert write_alerts(notes) == ["Buying stopped: the bot can't save orders. Sells still work."]
     assert any(message.startswith("Couldn't save the heartbeat") for message in criticals(notes))
 
 def cycle_that_marks_then_raises(inputs, state):
@@ -117,7 +113,7 @@ def test_failing_save_is_alerted_when_the_cycle_then_raises(bot_conn):
 
     tick(state, services(bot_conn, notes=notes, cycle=cycle_that_marks_then_raises), at("10:00"))
 
-    assert write_alerts(notes) == ["Buys blocked: `orders` saves are failing; exits still run."]
+    assert write_alerts(notes) == ["Buying stopped: the bot can't save orders. Sells still work."]
 
 class BrokenReader:
     """A health reader whose read always raises"""
@@ -129,7 +125,7 @@ def healths(notes: Notes) -> list:
     """Every health message sent"""
     return [message for kind, message in notes.sent if kind == "health"]
 
-def test_filling_database_is_alerted_once_and_its_recovery_once(bot_conn):
+def test_filling_database_is_alerted_once_and_its_recovery_once(bot_conn, caplog):
     """Alert health once at or above DB_FULL_ALERT_PCT, stay quiet while it stays there, and alert when it's below"""
     notes = Notes()
     state = bot_state(health_reader=HealthReaderFake(sizes=[(1700, 2048), (1800, 2048), (1500, 2048)]),
@@ -138,8 +134,8 @@ def test_filling_database_is_alerted_once_and_its_recovery_once(bot_conn):
     for minute in ("08:00", "08:01", "08:02"):
         tick(state, services(bot_conn, notes=notes), at(minute))
 
-    assert healths(notes) == ["Database 83% full (1700 of 2048 MB); the alert is at 80%.",
-                              "Database back under 75% full (1500 of 2048 MB)."]
+    assert healths(notes) == ["The database is 83% full.", "The database is back under 75% full."]
+    assert "(1700 of 2048 MB)" in caplog.text and "(1500 of 2048 MB)" in caplog.text
 
 def test_database_alert_clears_only_under_db_full_clear_pct(bot_conn):
     """Stay quiet while the size hovers between DB_FULL_CLEAR_PCT and DB_FULL_ALERT_PCT, and clear under the first"""
@@ -150,8 +146,7 @@ def test_database_alert_clears_only_under_db_full_clear_pct(bot_conn):
     for minute in ("08:00", "08:01", "08:02", "08:03", "08:04"):
         tick(state, services(bot_conn, notes=notes), at(minute))
 
-    assert healths(notes) == ["Database 83% full (1700 of 2048 MB); the alert is at 80%.",
-                              "Database back under 75% full (1500 of 2048 MB)."]
+    assert healths(notes) == ["The database is 83% full.", "The database is back under 75% full."]
 
 def test_unreadable_database_limit_neither_alerts_nor_clears_the_alert(bot_conn):
     """Leave the alert as it is when the limit can't be read (the laptop's SQL Express has none)"""
@@ -162,8 +157,7 @@ def test_unreadable_database_limit_neither_alerts_nor_clears_the_alert(bot_conn)
     for minute in ("08:00", "08:01", "08:02", "08:03"):
         tick(state, services(bot_conn, notes=notes), at(minute))
 
-    assert healths(notes) == ["Database 83% full (1700 of 2048 MB); the alert is at 80%.",
-                              "Database back under 75% full (1500 of 2048 MB)."]
+    assert healths(notes) == ["The database is 83% full.", "The database is back under 75% full."]
 
 class FailsOnce(HealthReaderFake):
     """A health reader whose first read raises, as when the database blips during a heartbeat"""

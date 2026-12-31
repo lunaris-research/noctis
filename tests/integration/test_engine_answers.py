@@ -125,10 +125,9 @@ def test_check_that_cannot_read_the_orders_blocks_that_cycles_buys_only(bot_conn
     cycle(bot_conn, broker, state, [Alpha()], now=LATER, tickers=("MSFT",), notes=notes)
 
     assert (blocked, [buy[0] for buy in broker.buys()], state.failed_writes) == ([], ["MSFT"], set())
-    assert [message for _, message in notes.sent if "order_answers" in message] == [
-        f"Cycle step order_answers failed: ProgrammingError: {denied}. Buys are blocked this cycle; the other steps "
-        "still run.",
-        "Cycle step order_answers works again."]
+    assert [message for _, message in notes.sent if "saved orders" in message] == [
+        "Part of the bot's cycle failed: comparing saved orders with Alpaca. Buying stopped; sells still work.",
+        "This works again: comparing saved orders with Alpaca."]
 
 def leftover(conn) -> TradingBroker:
     """Give "other" 10 AAPL since yesterday, which the sweep closes; return the broker that holds it"""
@@ -171,7 +170,7 @@ def test_order_that_cannot_be_settled_is_alerted_once_and_counted_every_cycle(bo
     reports = [cycle(bot_conn, broker, state, [], now=LATER + timedelta(seconds=n)) for n in (0, 10)]
 
     assert [report.errors for report in reports] == [1, 1]
-    assert len([message for message in criticals if "couldn't be settled" in message]) == 1
+    assert len([message for message in criticals if "Couldn't check an order" in message]) == 1
 
 class DropsMidCancel(TradingBroker):
     """TradingBroker that takes one cancel and then stops answering cancels, while down is set"""

@@ -14,6 +14,8 @@ DAYS = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
 MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
 KIND_TAGS = {"shadowing": "shadow", "summary_trades": "summary", "summary_shadow": "summary"}
 """The kinds whose tag isn't their own name"""
+MAX_NAMES = 3
+"""How many tickers or problems one alert names"""
 
 def tags(kind: str, label: str | None) -> str:
     """Return what a message starts with, e.g. "[critical] [live] "
@@ -80,3 +82,29 @@ def counted(number: int, word: str, plural: str | None = None) -> str:
         e.g. "1 buy" or "2 buys"
     """
     return f"{number} {word if number == 1 else plural or word + 's'}"
+
+def named(items: list, limit: int = MAX_NAMES) -> str:
+    """Return the first names of a list and how many are left out
+
+    Parameters:
+        items (list): The names, e.g. tickers
+        limit (int): How many to name
+
+    Returns:
+        e.g. "F, AAL" or "F, AAL, KSS, +2 more"
+    """
+    left_out = len(items) - limit
+    return ", ".join(list(items[:limit]) + ([f"+{left_out} more"] if left_out > 0 else []))
+
+def and_list(items: list, limit: int = MAX_NAMES) -> str:
+    """Return the first names of a list inside a sentence, and how many are left out
+
+    Parameters:
+        items (list): The names, at least one
+        limit (int): How many to name
+
+    Returns:
+        e.g. "F and AAL" or "F, AAL, KSS and 2 more"
+    """
+    parts = list(items[:limit]) + ([f"{len(items) - limit} more"] if len(items) > limit else [])
+    return parts[0] if len(parts) == 1 else f"{', '.join(parts[:-1])} and {parts[-1]}"

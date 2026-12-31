@@ -315,8 +315,7 @@ def test_refusal_logs_alerts_and_exits_with_the_no_restart_code(caplog):
 
     refuse("bot", IdentityError("dev runs only on paper"), notify=recording(sent), exit=codes.append)
 
-    assert sent == ["Noctis bot refused to start: dev runs only on paper. Nothing was written to the database; fix "
-                    "the setting and start it again."]
+    assert sent == ["The bot didn't start: dev runs only on paper. Fix the setting and start it again."]
     assert codes == [78]
     assert [record.levelname for record in caplog.records if "refused to start" in record.message] == ["CRITICAL"]
 
@@ -327,7 +326,7 @@ def test_enter_environment_refuses_an_identity_problem():
     enter_environment("fill_stream", ["--env", "staging"], environ={}, notify=recording(sent), exit=codes.append)
 
     assert codes == [78]
-    assert sent[0].startswith("Noctis fill_stream refused to start: Unknown environment 'staging'")
+    assert sent[0].startswith("The fill stream didn't start: Unknown environment 'staging'")
 
 def test_enter_environment_returns_the_loaded_environment(tmp_path, monkeypatch):
     """Return the environment the flag picked, loaded, and remember that this process entered it"""

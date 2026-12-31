@@ -68,10 +68,9 @@ def main(argv=None, *, outside: Outside | None = None, jobs_path: Path = JOBS_PA
                              "failures are only in GitHub tickets, scripts/reports/ and this log")
         return run_days(outside, problems, jobs_path, tools_dir, report_dir)
     except Exception as error:
-        message = (f"Scheduler crashed ({type(error).__name__}: {error}). Nothing more runs until it starts again: the "
-                   f"next weekday morning, a restart, or by hand. logs/health.log has the details.")
-        health_log.critical(message, exc_info=error)
-        outside.notify(message)
+        health_log.critical(f"Scheduler crashed ({type(error).__name__}: {error})", exc_info=error)
+        outside.notify("Scheduler crashed. Nothing more runs until it starts again: the next weekday morning, a "
+                       "restart, or by hand. Check the log.")
         return 1
 
 def check_day(outside: Outside, jobs_path: Path, tools_dir: Path) -> int:
@@ -187,13 +186,12 @@ def wait_for_calendar(outside: Outside, known: KnownProblems, today: date, setti
         except NothingRuns as error:
             health_log.warning(f"Calendar try {tries}: {error.__cause__!r}")
             if tries > 1:
-                known.broken("calendar", f"Scheduler can't read Alpaca's market calendar ({error.__cause__!r}). It "
-                                         f"keeps trying for {settings.calendar_wait_minutes} min; no job runs until "
-                                         f"it can.")
+                known.broken("calendar", "Scheduler can't read the market's calendar. It keeps trying for "
+                                         f"{settings.calendar_wait_minutes} minutes; no job runs until it can.")
             if outside.clock() >= give_up:
                 raise
         else:
-            known.fixed("calendar", "Scheduler reads Alpaca's market calendar again.")
+            known.fixed("calendar", "Scheduler reads the market's calendar again.")
             return calendar
         outside.sleep(settings.check_every_seconds)
         outside.retry()

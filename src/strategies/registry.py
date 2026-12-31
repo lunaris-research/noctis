@@ -8,6 +8,7 @@ from dataclasses import dataclass, replace
 
 #Local Imports
 from logger import health_log
+from notifications import counted
 from storage.events import insert_bot_event
 from storage.strategies import (SEEDED_STRATEGIES, count_open_positions, count_working_buys, get_strategy_rows,
                                 register_strategy)
@@ -258,15 +259,14 @@ def skip_alert(skipped: list) -> str | None:
     """
     if not skipped:
         return None
-    lines = [f"{len(skipped)} strategy(s) skipped at startup. The others are running."]
+    lines = [f"{counted(len(skipped), 'strategy', 'strategies')} skipped at startup. The others run."]
     for skip in skipped:
         line = f"- {skip['name']}: {skip['reason']}"
         if skip["open_positions"]:
-            line += (f". It holds {skip['open_positions']} open position(s): "
-                     f"its sells won't run until this is fixed.")
+            line += f". It holds {counted(skip['open_positions'], 'position')} it can't sell until this is fixed."
         if skip["working_buys"]:
-            line += (f". It has {skip['working_buys']} buy order(s) still working: if one fills, its sells won't run "
-                     "until this is fixed.")
+            line += (f". It has {counted(skip['working_buys'], 'buy')} still working that it couldn't sell until this "
+                     "is fixed.")
         lines.append(line)
     lines.append("Fix the strategy class or its strategies row, then restart.")
     return "\n".join(lines)

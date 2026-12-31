@@ -192,7 +192,7 @@ def test_unknown_status_that_cannot_be_saved_raises_answer_not_saved_and_is_stil
     with pytest.raises(AnswerNotSaved):
         place(conn, broker, buy_request(conn))
 
-    assert len(alerts) == 1 and alerts[0].startswith("Order status unknown") and "momentum-AAPL-buy" in alerts[0]
+    assert len(alerts) == 1 and alerts[0].startswith("Alpaca didn't answer about an order: momentum buy")
 
 def test_answer_that_cannot_be_saved_is_still_logged_with_alpacas_order_id(bot_conn, alerts, caplog):
     """Log Alpaca's order id and status before saving the answer, so a failed save can be traced"""
@@ -372,7 +372,7 @@ def test_rejected_retry_that_cannot_be_looked_up_is_unknown(conn, alerts):
     result = place(conn, broker, buy_request(conn))
 
     assert (result.status, rows(conn)[0].status, rows(conn)[0].reject_reason) == ("unknown", "unknown", None)
-    assert len(alerts) == 1 and "status unknown" in alerts[0]
+    assert len(alerts) == 1 and "didn't answer about an order" in alerts[0]
 
 def test_refusal_of_an_order_alpaca_has_is_never_called_a_rejection(conn, alerts):
     """Keep the ticker on and send no "Order rejected" when the stream shows the refused order is at Alpaca"""
@@ -402,7 +402,7 @@ def test_order_the_stream_saved_meanwhile_is_kept_and_left_unsettled(conn, alert
     result = place(conn, broker, buy_request(conn))
 
     assert (result.status, rows(conn)[0].status, rows(conn)[0].reject_reason) == ("unknown", "accepted", None)
-    assert "Alpaca has it" in alerts[-1]
+    assert "Alpaca has the order after all" in alerts[-1]
 
 def test_every_try_failing_marks_unknown_and_alerts(conn, alerts):
     """After the last retry, save status unknown and send one alert"""
@@ -447,7 +447,7 @@ def test_unknown_order_alpaca_has_is_saved_with_legs(conn, alerts):
     assert (buy.status, buy.alpaca_order_id, target.parent_order_id, stop.parent_order_id) == \
            ("filled", "alpaca-buy", order_id, order_id)
     assert (target.strategy_id, target.ticker_id) == (buy.strategy_id, buy.ticker_id)
-    assert len(alerts) == 1 and "settled" in alerts[0]
+    assert len(alerts) == 1 and "Alpaca answered about momentum buy AAPL: filled." in alerts[0]
 
 def test_submitting_order_alpaca_never_got_is_not_sent(conn, alerts):
     """Mark a row Alpaca has no order for as not_sent, without an alert"""

@@ -41,6 +41,7 @@ from audit import AuditWatch, catch_up_audits, days_to_audit, run_audit
 from config.constants import AUDIT_MINUTES_AFTER_CLOSE, CASH_TOLERANCE
 from data.market_calendar import NEW_YORK, get_calendar, session_times
 from execution import AlpacaBroker, SettleWatch, settle_stuck_orders, unsettled_orders
+from notifications import et_day
 from storage.connections import get_connection
 
 TRADES_NEED_SECONDS = 10 * 60
@@ -91,10 +92,15 @@ class Collected:
     def notify(self, kind, message, asset=None):
         self.notes.append((kind, message))
 
-    def audit_lines(self, day: date) -> list:
-        """Return the audit channel's one-line results for one day (the problem list has more than one line)"""
+    def results(self, day: date) -> list:
+        """Return the audit channel's result messages for one day, passed or failed"""
         return [message for kind, message in self.notes
-                if kind == "audit" and message.startswith(f"Audit of {day} ") and "\n" not in message]
+                if kind == "audit" and message.startswith((f"{et_day(day)} passed:", f"{et_day(day)} failed:"))]
+
+    def passed(self, day: date) -> bool:
+        """Return True when the day has one result message and it's a pass"""
+        results = self.results(day)
+        return len(results) == 1 and results[0].startswith(f"{et_day(day)} passed:")
 
 def buy_and_sell(trading_client, report) -> list:
     """Buy and sell 1 SPY by hand, the sell only once the buy has filled (else it could open a short position);
@@ -171,9 +177,8 @@ def audit_part(trading_client, report) -> int:
         kinds = conn.execute("SELECT kind, ticker FROM audit_failures WHERE audit_id = ?", run.audit_id).fetchall()
         report.check("audit", "today's run passed", run.status == "pass",
                      "; ".join(f"{k.kind} {k.ticker or ''}".strip() for k in kinds) or run.status)
-        lines = sent.audit_lines(today)
-        report.check("audit", "today's result line went to the audit channel with a pass",
-                     len(lines) == 1 and lines[0].startswith(f"Audit of {today} ✅"), f"{len(lines)} line(s) for today")
+        report.check("audit", "today's result went to the audit channel once, with a pass", sent.passed(today),
+                     f"{len(sent.results(today))} result(s) for today")
         report.note(f"      fills at Alpaca {run.fills_at_alpaca}, in the database {run.fills_in_db}, missing before "
                     f"the audit {run.missing_in_db}, recorded by the audit {run.audit_fills}, recorded by the "
                     f"stream's catch-up {run.catch_up_fills}")

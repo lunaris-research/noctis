@@ -86,8 +86,8 @@ def test_labeler_outage_alerts_once_and_is_retried_after_the_retry_minutes(bot_c
     tick(state, run, first + timedelta(minutes=AUDIT_RETRY_MINUTES))
 
     assert label_times(calls) == [first, first + timedelta(minutes=AUDIT_RETRY_MINUTES)]
-    assert len([message for message in warnings(notes) if "labeler" in message.lower()]) == 2
-    assert [message for message in criticals(notes) if "label" in message.lower()] == []
+    assert len([message for message in warnings(notes) if "shadow buys did" in message]) == 2
+    assert [message for message in criticals(notes) if "shadow buys" in message] == []
 
 def test_every_cycle_gets_the_entry_model_built_at_startup(bot_conn):
     """Prove the cycle's inputs carry the one entry model the startup check built"""
@@ -138,4 +138,4 @@ def test_label_failures_are_alerted_by_the_job_once_per_cause_and_once_when_gone
         tick(state, run, ny(text).to_pydatetime())
 
     alerts = [message for message in warnings(notes) if "shadow" in message.lower()]
-    assert len(alerts) == 2 and "7 (buyer AAPL), 8 (buyer AAPL)" in alerts[0] and "work again" in alerts[1]
+    assert len(alerts) == 2 and "2 shadow buys did (AAPL)" in alerts[0] and "again" in alerts[1]

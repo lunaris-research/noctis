@@ -59,8 +59,7 @@ class EntryWatch(Failures):
         new, recovered = self.change([KEY] if errors else [], [] if errors else [KEY])
         if new:
             signals_log.error("The entry model failed", exc_info=errors[0])
-            return [f"The entry model failed ({name}): {type(errors[0]).__name__}: {errors[0]}. Every buy passes "
-                    "without it until it works."]
+            return [f"The entry model failed ({name}). Buys go through without it until it works."]
         if recovered:
-            return [f"The entry model ({name}) works again: buys are scored."]
+            return [f"The entry model works again ({name})."]
         return []

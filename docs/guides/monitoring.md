@@ -29,7 +29,7 @@ A guide to the `monitoring` package: what one heartbeat reads about the machine,
 | `alpaca_client.py` | `api_usage(client)`: each client's Alpaca calls (from its rate limiter, `docs/guides/execution.md`). |
 | `storage/health.py` | `database_size`, `insert_health_status`, `last_heartbeats`, `rollup_hours`, `delete_rolled_up`. |
 | `storage/events.py` | `last_lifecycle_events`: a process's newest start, stop and crash rows; `last_digests` and `last_modes` for sections 3i-3k. |
-| `storage/digests.py` | What the digests and summaries read: `fill_counts`, `signal_counts`, `open_position_counts`, `day_results`, `day_events`, `rate_limit_low`, `data_health_counts`, `shadow_results`. |
+| `storage/digests.py` | What the digests and summaries read: `order_counts`, `signal_counts`, `open_position_counts`, `day_results`, `day_events`, `rate_limit_low`, `data_health_counts`, `shadow_results`. |
 | `config/constants.py` | `HEALTH_DISK_PATH`, `PROCESSES`, and the settings in section 4. |
 | `sql/migrations/012_monitoring.sql` | `health_status` readings made nullable + `process`; the new `health_status_hourly`. |
 
@@ -136,7 +136,7 @@ tick 10:00 → ... cycle ... → HEARTBEAT: read the health → save the row (re
 - **`recorded_at` comes from the process's clock** (the tick's time), never the column's `SYSUTCDATETIME()` default, so tests never depend on the real clock.
 - **Its queries wait at most `HEALTH_QUERY_SECONDS`** (10): a lock on `health_status` (say an open SSMS transaction) can't hold up the tick (and with it the exits) or the fill stream's catch-up.
 - **A reader that couldn't start** (`monitoring.start` raised) is replaced by an `EmptyReader`: the heartbeat is still saved, every reading empty, so the watchdog still sees the process running. Startup logs and alerts it once to `health`: `The bot health reader couldn't start (ValueError: no disk); heartbeats are saved without readings until it restarts.`
-- **A heartbeat that can't be saved** (database down, a bug) is alerted once to `critical` ("Couldn't save the heartbeat…" for the bot through the job machinery; "The fill stream couldn't save its heartbeat…" for the fill stream) and once when it's saved again. The process keeps running.
+- **A heartbeat that can't be saved** (database down, a bug) is alerted once to `critical` ("Couldn't save the heartbeat…" for the bot through the job machinery; "The fill stream couldn't save its heartbeat. It retries every minute." for the fill stream) and once when it's saved again. The process keeps running.
 - **Cost:** about 2,880 small inserts a day for both processes, ~5 MB of raw rows at 14 days. On a fixed-price Azure SQL tier (Basic, S0) this costs nothing extra; on serverless it would stop the database from ever pausing (noted for the budgeting session).
 
 ---
@@ -147,20 +147,22 @@ tick 10:00 → ... cycle ... → HEARTBEAT: read the health → save the row (re
 
 | Change | Message (`critical`) |
 |---|---|
-| a name starts failing | `Buys blocked: \`orders\` saves are failing; exits still run.` |
-| `order_answers` starts failing | `` Buys blocked: the saved orders may not match Alpaca (`order_answers`); exits still run. The bot copies them from Alpaca every cycle, and buys stay blocked until they match, or until the position closes when Alpaca has no stop or target for it. A restart doesn't lift this: the orders and any close in progress are read from the database. `` |
-| `order_answers` starts failing while a close's start couldn't be saved | the same, ending in: `` Check Alpaca before restarting: the start of a close couldn't be saved, so a restart forgets that close. `` |
-| `order_answers` ends | `` No saved order is in doubt any more (`order_answers`); they no longer block buys. `` |
-| that name works again | `` `orders` saves work again; they no longer block buys. `` |
+| a name starts failing | `Buying stopped: the bot can't save orders. Sells still work.` |
+| `order_answers` starts failing | `Buying stopped: saved orders may not match Alpaca. Sells still work.` |
+| `order_answers` starts failing while a close's start couldn't be saved | the same, ending in: `Check Alpaca before restarting: a restart would forget a sale in progress.` |
+| `order_answers` ends | `Saved orders match Alpaca again. That no longer stops buys.` |
+| that name works again | `The bot can save orders again. That no longer stops buys.` |
 
-Each name has its own alert, so `signals` recovering doesn't close an `orders` outage. With no sell to save an order row, `orders` is cleared by the cycle's orders probe (its last step; `docs/guides/engine.md` section 6): when its rolled-back insert works, the comparison right after the cycle sends the "works again" alert above. `order_answers` (Alpaca's answer couldn't be saved after an order was sent or a close's legs were cancelled) is never cleared by the probe or another order's save: each cycle reads from the database, after settling, whether the orders match. A restart doesn't clear it: a close in progress is saved before its first cancel. If that start couldn't be saved, its own alert says to check Alpaca before restarting. A probe that keeps failing sends nothing more; it's logged to `db.log` once. If `orders` fails again after the probe cleared it and before a real order saved in full, the failure is likely tied to that order's data: the probe stops, with one critical alert, and buys stay blocked until a real order saves in full or a restart (with no open positions, only a restart) (`docs/guides/engine.md` section 6). The comparison runs before the heartbeat save, so it's alerted even when the database is the problem. A name is never cleared in the cycle it failed (`engine.saving.FailedWrites`), so every failure reaches this comparison; a failure while the name is already failing keeps it failing without a second alert. After a restart the set starts empty: a save that is still failing is alerted again the first time it fails (`order_answers` in the first cycle).
+A recovery never says buying is back: another failing save, the kill switch or a halt may still stop it.
+
+The bot copies the orders from Alpaca every cycle, and buys stay blocked until they match, or until the position closes when Alpaca has no stop or target for it. The internal name (`orders`, `order_answers`) is in `health.log`. Each name has its own alert, so `signals` recovering doesn't close an `orders` outage. With no sell to save an order row, `orders` is cleared by the cycle's orders probe (its last step; `docs/guides/engine.md` section 6): when its rolled-back insert works, the comparison right after the cycle sends the "works again" alert above. `order_answers` (Alpaca's answer couldn't be saved after an order was sent or a close's legs were cancelled) is never cleared by the probe or another order's save: each cycle reads from the database, after settling, whether the orders match. A restart doesn't clear it: a close in progress is saved before its first cancel. If that start couldn't be saved, its own alert says to check Alpaca before restarting. A probe that keeps failing sends nothing more; it's logged to `db.log` once. If `orders` fails again after the probe cleared it and before a real order saved in full, the failure is likely tied to that order's data: the probe stops, with one critical alert, and buys stay blocked until a real order saves in full or a restart (with no open positions, only a restart) (`docs/guides/engine.md` section 6). The comparison runs before the heartbeat save, so it's alerted even when the database is the problem. A name is never cleared in the cycle it failed (`engine.saving.FailedWrites`), so every failure reaches this comparison; a failure while the name is already failing keeps it failing without a second alert. After a restart the set starts empty: a save that is still failing is alerted again the first time it fails (`order_answers` in the first cycle).
 
 **Database filling up.** From each heartbeat's `db_used_mb` / `db_max_mb`:
 
 | Change | Message (`health`) |
 |---|---|
-| at or above `DB_FULL_ALERT_PCT` (80) | `Database 83% full (1700 of 2048 MB); the alert is at 80%.` |
-| back below `DB_FULL_CLEAR_PCT` (75) | `Database back under 75% full (1500 of 2048 MB).` |
+| at or above `DB_FULL_ALERT_PCT` (80) | `The database is 83% full.` (the log adds the MB) |
+| back below `DB_FULL_CLEAR_PCT` (75) | `The database is back under 75% full.` (the log adds the MB) |
 
 The gap between the two levels keeps a size hovering around 80% from flipping the alert every minute. When the limit can't be read (always on the laptop's SQL Express), nothing is alerted and an open alert stays open: missing information never closes it.
 
@@ -206,10 +208,10 @@ At startup, before its `bot_started` row, each process reads its own newest `bot
 One routine message per start:
 
 ```
-Noctis bot started: PAPER · dev · data plan delayed · commit 1a2b3c4d5e6f · restart: deploy (aaaaaaaaaaaa → 1a2b3c4d5e6f).
+Bot started: paper account, delayed data
 ```
 
-A **crash** or **unknown** restart also goes to `health` (worth a look today): `Noctis bot restart: crash: RuntimeError: boom.` A deploy, clean stop or first start stays in routine.
+A **crash** or **unknown** restart also goes to `health` (worth a look today): `Bot restarted after a crash.` or `Bot restarted without a clean stop (killed, power loss or sleep).` The full reason (section 3f's text) and the commit are in `health.log` and `bot_events`. A deploy, clean stop or first start stays in routine.
 
 ---
 
@@ -227,11 +229,11 @@ python src/watchdog.py --env dev
 
 | Situation | Message (`critical`, once; then once when it clears) |
 |---|---|
-| a heartbeat is old | `Noctis bot heartbeat is stale: last one at 10:20 ET, more than 5 minutes ago. Is it stopped or stuck?` |
-| no heartbeat at all | `Noctis fill_stream heartbeat is stale: none saved yet. Is it stopped or stuck?` |
-| it's fresh again | `Noctis bot heartbeat is fresh again: last one at 10:44 ET.` |
-| the database can't be read | `The watchdog can't read the database (...); it can't tell whether Noctis is running.` (process alerts stay as they are meanwhile) |
-| its own settings, its log folder (`NOCTIS_LOG_DIR`) or Discord routes are bad | `The watchdog's settings have problems; it runs with safe values:` + the list (also saved as `settings_problem` rows under process `watchdog` when first alerted) |
+| a heartbeat is old | `The bot hasn't responded since 10:20 AM ET. Check that it's running.` |
+| no heartbeat at all | `The fill stream hasn't responded yet. Check that it's running.` |
+| it's fresh again | `The bot responds again.` |
+| the database can't be read | `The watchdog can't reach the database, so it can't tell whether the bot is running.` (process alerts stay as they are meanwhile) |
+| its own settings, its log folder (`NOCTIS_LOG_DIR`) or Discord routes are bad | `Some of the watchdog's settings are wrong. Safe values are used until they're fixed:` + the list (also saved as `settings_problem` rows under process `watchdog` when first alerted) |
 | it ran again after a crash | `The watchdog runs again.` |
 
 **Why the window doesn't need the market calendar:** the heartbeat runs 24/7, so on a holiday the bot still beats and nothing is stale.
@@ -263,21 +265,22 @@ Instead of one Discord message per trade, each asset's `trades` and `shadowing` 
 **Windows** end on New York times a whole number of `DIGEST_MINUTES` after midnight: on the hour for 60. They are clipped to the session, so the first one covers 09:30-10:00 and the last one ends at the close (13:00 on a half day). Nothing goes out on weekends or holidays.
 
 ```
-Trades 10:00-11:00 ET
-manual: 0 buys, 1 sell, 0 open
-momentum: 3 buys, 2 sells, 1 open
-Not taken: momentum: 2 cooldown, 1 max_positions
+Trades from 10:00 AM to 11:00 AM ET
+manual: 0 buys, 1 sell; 0 positions open now
+momentum: 3 buys, 2 sells; 1 position open now
+Not bought:
+- momentum: AAPL x2, F, GAP, +4 more (Account holds the maximum positions)
 
-Shadow signals 10:00-11:00 ET
+Shadow signals from 10:00 AM to 11:00 AM ET
 momentum: 14 buys, 9 sells
 ```
 
 | Digest | Counts | Read from |
 |---|---|---|
-| trades | each strategy's fills by side (by fill time; a corrected fill counts once), its positions open now, and the signals risk or the pre-order review turned down, by first skip reason | `v_trades_current`, `v_open_positions`, `signals` |
+| trades | each strategy's orders that filled, by side (an order filled in parts counts once a window; a corrected fill counts once), its positions open now, and the signals risk or the pre-order review turned down: the tickers (at most `DIGEST_MAX_TICKERS`, the most repeated first) with the first skip reason's description from `skip_reasons` | `v_trades_current`, `v_open_positions`, `signals` |
 | shadowing | each strategy's shadow signals (first skip reason `shadow`), by side | `signals` |
 
-**Nothing sent twice.** When a window has something to report, a `digest_sent` row (`"trades 2026-11-25 10:00-11:00 ET: day"`) is saved and committed **first**, then one message per asset is sent. A failed save sends nothing and the next tick tries again; a failed post is resent by `notifications`. At startup the bot reads each kind's last row and starts after it, so hours missed earlier today go out as one window (`10:00-13:00`); a window from an earlier day is never caught up. A quiet window sends nothing and saves no row. A last row that can't be read is logged, and that kind starts again at the open. A failed run (digests, summaries or mode changes) forgets what it remembered, so the next one reads `bot_events` again.
+**Nothing sent twice.** When a window has something to report, a `digest_sent` row (`"trades 2026-11-25 10:00-11:00 ET: day"`) is saved and committed **first**, then one message per asset is sent. A failed save sends nothing and the next tick tries again; a failed post is resent by `notifications`. At startup the bot reads each kind's last row and starts after it, so hours missed earlier today go out as one window (10:00 AM to 1:00 PM); a window from an earlier day is never caught up. A quiet window sends nothing and saves no row. A last row that can't be read is logged, and that kind starts again at the open. A failed run (digests, summaries or mode changes) forgets what it remembered, so the next one reads `bot_events` again.
 
 **One failure stops nothing else.** Each kind runs on its own: a bug in the trades digest still sends the shadowing digest, and the first error is raised afterwards so the job alerts once (on health). A kind already saved isn't sent again when the next one fails. Each asset's message is sent on its own too. After a start, the job connects only when a window is due, and its queries wait at most `HEALTH_QUERY_SECONDS`, so a slow query can't hold up the next cycle.
 
@@ -287,24 +290,22 @@ Manual trades and option fills still post right away (the fill stream) and are c
 
 ## 3j. Daily summaries
 
-After the close, each asset's `summary_trades` and `summary_shadow` channels get one message a day. Each waits for its job: the trades summary for today's end-of-day audit (so the day's late fills are in), the shadow summary for today's labeler run. One still waiting at `SUMMARY_LATEST_TIME` (18:00) goes out anyway, ending with "Audit not finished; numbers may change." (or "Labeler not finished").
+After the close, each asset's `summary_trades` and `summary_shadow` channels get one message a day. Each waits for its job: the trades summary for today's end-of-day audit (so the day's late fills are in), the shadow summary for today's labeler run. One still waiting at `SUMMARY_LATEST_TIME` (18:00) goes out anyway, ending with "The audit isn't finished; numbers may change." (or "The shadow results aren't finished; ...").
 
 ```
-Daily summary 2026-11-25
-momentum: 2 buys, 2 sells; 2 closed, 1 won; P/L 8.50
-Rate limit: least 150 calls left, most 45 calls a minute
-Data checks: 1 bad, 2 warn
-Events:
-- job_failed: digests: ...
-- kill_switch: ...
+Wed Nov 25
+breakout: no trades
+momentum: 2 buys, 2 sells; 2 closed, 1 won; P/L $8.50
+Data warnings: 8 (ATYR x5, BODI, CSBR, +1 more)
+Today: digests job failed at 10:05 AM ET
 
-Shadow summary 2026-11-25
-scout: 6 buys: 2 won, 2 lost, 1 waiting, 1 off the list; exits: 1 take profit, 1 stop loss, 1 end of day
+Shadow trades, Wed Nov 25
+scout: 6 buys; 2 won, 2 lost, 1 waiting, 1 not scored
 ```
 
-- **Per strategy:** fills by side (`v_trades_current`); positions closed, how many won and the P/L (`v_strategy_daily_pnl`, so no P/L is worked out in Python; "P/L unknown" when a closed position has none).
-- **The bot:** the lowest `rate_limit_remaining` and highest `api_calls` of the bot's heartbeats; data checks by status (`data_health` saves only `warn` and `bad` unless set to save all); the day's `bot_events` of `SUMMARY_EVENTS` (restart reasons, failed jobs, kill switch, drawdown limit, daily halts, mode changes).
-- **Shadow:** each strategy's shadow buys of the day and their labels: won (`label_pnl` > 0), lost (0 or less, as in `v_signal_labels`), waiting, off the labeler's list (`label_status`), and how each simulated trade ended (`label_exit`, migration 018; NULL on labels from `LABEL_VERSION` 1.0.0).
+- **Per strategy:** orders filled, by side (`v_trades_current`); positions closed, how many won and the P/L (`v_strategy_daily_pnl`, so no P/L is worked out in Python; "P/L unknown" when a closed position has none).
+- **The bot:** the data checks that weren't ok, by ticker (`data_health`), and the day's `bot_events` of `SUMMARY_EVENTS` (restarts, failed jobs, kill switch, drawdown limit, daily halts, mode changes) in one "Today" line, each with its New York time, or how many times and the last one. Rate-limit numbers aren't in the message; they stay in `health_status`.
+- **Shadow:** each strategy's shadow buys of the day and their labels: won (`label_pnl` > 0), lost (0 or less, as in `v_signal_labels`), waiting, and not scored (taken off the labeler's list, `label_status`).
 - **Which assets:** every asset with something today, plus every loaded strategy's asset (by its default holding type), so a quiet day still says "No trades today."
 
 Same safety as the digests: a `digest_sent` row (`"summary_trades 2026-11-25: day"`) is committed before the messages go out, and a summary already sent today isn't sent again after a restart. Each kind reads only its own facts and runs on its own, so a bug in the trades summary still sends the shadow one. With no strategy loaded and nothing to say, nothing is saved or sent. The job connects only after the close while a summary may be due; its queries wait at most `HEALTH_QUERY_SECONDS`.
@@ -313,7 +314,7 @@ Same safety as the digests: a `digest_sent` row (`"summary_trades 2026-11-25: da
 
 ## 3k. Strategy mode changes
 
-The owner switches a strategy between `off`, `shadow` and `live` in the `strategies` table, and the bot follows it the next cycle without a restart. The `modes` job (every tick, after the trading jobs) compares each strategy's mode with its last saved one. A change saves a `mode_changed` row ("momentum: shadow -> live", with `strategy_id`) and sends one routine message ("Strategy momentum switched from shadow to live."). The first time a strategy is seen, a starting row ("scout: none -> shadow") is saved without a message. At startup the last rows are read back, so a change made while the bot was down is reported once it starts. A last row that can't be read is logged and counts as `unknown`: the next mode is saved and said as "switched from unknown to live" rather than saved quietly. Its queries wait at most `HEALTH_QUERY_SECONDS`.
+The owner switches a strategy between `off`, `shadow` and `live` in the `strategies` table, and the bot follows it the next cycle without a restart. The `modes` job (every tick, after the trading jobs) compares each strategy's mode with its last saved one. A change saves a `mode_changed` row ("momentum: shadow -> live", with `strategy_id`) and sends one routine message ("momentum switched from shadow to live"). The first time a strategy is seen, a starting row ("scout: none -> shadow") is saved without a message. At startup the last rows are read back, so a change made while the bot was down is reported once it starts. A last row that can't be read is logged and counts as `unknown`: the next mode is saved and said as "switched from unknown to live" rather than saved quietly. Its queries wait at most `HEALTH_QUERY_SECONDS`.
 
 ---
 
@@ -329,10 +330,11 @@ The owner switches a strategy between `off`, `shadow` and `live` in the `strateg
 | `HEALTH_QUERY_SECONDS` | `10` | how long a heartbeat, digest, summary or mode-check query may wait (at least 1) | default, `settings_problem` + alert |
 | `ORDERS_PROBE_SECONDS` | `5` | how long the orders probe's login and its query may each wait (1 to 15; `docs/guides/engine.md` section 6) | default, `settings_problem` + alert |
 | `DIGEST_MINUTES` | `60` | length of a digest window, at least 5 and splitting a day evenly (15, 30, 60, 120, ...) | default, `settings_problem` + alert |
+| `DIGEST_MAX_TICKERS` | `3` | how many tickers one digest or summary line names before "+N more" (at least 1) | default, `settings_problem` + alert |
 | `SUMMARY_LATEST_TIME` | `"18:00"` | New York time a summary goes out even if its job hasn't finished | default, `settings_problem` + alert |
 | `WATCHDOG_START`, `WATCHDOG_END` | `"09:00"`, `"16:30"` | the watchdog's weekday window, New York time (start before end) | defaults, alerted once by the watchdog |
 | `WATCHDOG_STALE_MINUTES` | `5` | how old a heartbeat may get (at least 1) | default, alerted once by the watchdog |
-| `DB_LOCK_WAIT_SECONDS` | `30` | how long the watchdog's heartbeat read may wait on a lock (1 to 3600; shared with the bot, `docs/guides/app.md` section 3a); a longer wait is its "can't read the database" alert | default, alerted once by the watchdog |
+| `DB_LOCK_WAIT_SECONDS` | `30` | how long the watchdog's heartbeat read may wait on a lock (1 to 3600; shared with the bot, `docs/guides/app.md` section 3a); a longer wait is its "can't reach the database" alert | default, alerted once by the watchdog |
 
 The 5-minute check interval lives only in Task Scheduler (the code never reads it).
 
@@ -413,7 +415,7 @@ Each reading is tried on its own. A failure doesn't stop the others:
 - **The failed-save alert list starts empty after a restart**, like `failed_writes` itself: a save still failing is alerted again.
 - **A cycle longer than `CYCLE_SECONDS`** skips ticks (the overrun guard), so the bot beats less often; a tick over `WATCHDOG_STALE_MINUTES` looks stale to the watchdog, which is why its alert asks "stopped or stuck?".
 - **Every alert depends on one credential, the bot token.** The webhook is retired, and the watchdog posts with the same token. If Discord resets the token (it does when it finds one leaked), every post gets 401: an outage, so critical alerts are saved and retried with the same token, and nothing reaches Discord, watchdog included. The only trace is `health.log` ("Discord posting failed (status 401 ...)"). Fix: put the new token in the keyring (`scripts/tools/set_secrets.py`) and restart each process; the saved criticals then go out. A second channel that doesn't use the token is the owner's call.
-- **The watchdog's memory moves with `NOCTIS_LOG_DIR`.** `watchdog.log` sits in the log folder, so on the day a bad `NOCTIS_LOG_DIR` is fixed the watchdog starts from a fresh file: "The watchdog's settings are good again." isn't sent, and an alert still open that day can be sent once more.
+- **The watchdog's memory moves with `NOCTIS_LOG_DIR`.** `watchdog.log` sits in the log folder, so on the day a bad `NOCTIS_LOG_DIR` is fixed the watchdog starts from a fresh file: "The watchdog's settings are fixed." isn't sent, and an alert still open that day can be sent once more.
 - **The laptop watchdog sleeps with the laptop.** If the laptop is off or asleep, nothing watches; the VM's own watchdog timer covers prod. On the VM, the watchdog can't report the VM itself being down; the Azure availability alert does (`docs/guides/vm.md` section 7).
 - **Restart rows saved before migration 017 are ignored**: they have no `process`, so the first restart after 017 reads as a first start.
 - **A digest or summary is never posted twice, but a crash between its saved row and its post loses that one post** (the row says it was sent).

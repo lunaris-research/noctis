@@ -206,10 +206,8 @@ def refuse(process: str, error: IdentityError, *, notify=partial(send, "critical
             says it's the only record
         exit (callable): How to exit, like sys.exit
     """
-    message = (f"Noctis {process} refused to start: {error}. Nothing was written to the database; fix the setting and "
-               "start it again.")
-    health_log.critical(message)
-    if not notify(message):
+    health_log.critical(f"Noctis {process} refused to start: {error}. Nothing was written to the database")
+    if not notify(f"The {process.replace('_', ' ')} didn't start: {error}. Fix the setting and start it again."):
         health_log.error("The refusal alert wasn't posted to Discord; this log is its only record")
     exit(REFUSED_EXIT_CODE)
 

@@ -17,7 +17,7 @@ from notifications.connection import check_connection
 from notifications.failed import FailedLog
 from notifications.routing import ASSET_KINDS, ASSETS, BOT_KINDS, check_routes, feed
 from notifications.sender import Notifier
-from notifications.wording import counted, et_day, et_range, et_time
+from notifications.wording import and_list, counted, et_day, et_range, et_time, named
 
 _notifier = Notifier()
 
@@ -61,18 +61,19 @@ def configure(environment: str, token: str | None, routes: dict, *, process: str
         health_log.warning(f"Discord routing: {problem}")
     return problems
 
-def send(kind: str, message: str, asset: str | None = None) -> bool:
+def send(kind: str, message: str, asset: str | None = None, detail: str | None = None) -> bool:
     """Send one message to the channel for its kind (and asset); never raises
 
     Parameters:
         kind (str): One of BOT_KINDS or ASSET_KINDS
         message (str): The text; secrets are masked before it leaves
         asset (str | None): One of ASSETS for a per-asset kind
+        detail (str | None): What tells this problem from another with the same message (never sent)
 
     Returns:
         True when posted, False when only logged or posting failed
     """
-    return _notifier.send(kind, message, asset)
+    return _notifier.send(kind, message, asset, detail)
 
 def retry_failed() -> int:
     """Resend saved parts that couldn't be posted (call every minute); never raises

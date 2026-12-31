@@ -17,7 +17,8 @@ class Closing:
     Why, since when (naive UTC, the stuck-close clock), the signal that asked for it (None for exits), when that
     signal handed it over (naive UTC), whether the close started cancelling its orders (touched: its stop and target
     may be gone) and whether those cancels aren't all final and saved yet, whether its start is saved and with which
-    signal, and since when (naive UTC) Alpaca has had no record of each of its orders.
+    signal, since when (naive UTC) Alpaca has had no record of each of its orders, and the ticker and strategy as the
+    alerts say them (set when its start can't be saved).
     """
     exit_reason: str
     since: datetime
@@ -28,6 +29,7 @@ class Closing:
     start_saved: bool = False
     saved_signal_id: int | None = None
     missing: dict = field(default_factory=dict)
+    name: str | None = None
 
 class ExitWatch:
     """What the exits remember between cycles
