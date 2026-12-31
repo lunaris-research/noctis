@@ -71,7 +71,7 @@ def test_each_failing_save_is_alerted_on_its_own(bot_conn):
                                    "The bot can save signals again. That no longer stops buys."]
 
 def test_orders_that_may_not_match_alpaca_say_what_clears_them(bot_conn):
-    """Say why buys stop, then once that it matches, never that buying is back (something else may still stop it)"""
+    """Say at once why buys stop, then once that it matches, never that buying is back (something else may stop it)"""
     notes, state = Notes(), bot_state()
     run = services(bot_conn, notes=notes, cycle=CycleRecorder(failed_writes=[{"order_answers"}, set()]))
 
@@ -81,11 +81,49 @@ def test_orders_that_may_not_match_alpaca_say_what_clears_them(bot_conn):
     assert write_alerts(notes) == ["Buying stopped: saved orders may not match Alpaca. Sells still work.",
                                    "Saved orders match Alpaca again. That no longer stops buys."]
 
+def test_slow_cancel_is_alerted_once_when_a_second_cycle_still_finds_it(bot_conn):
+    """Wait one cycle on a mismatch that's only unfinished cancels, then alert it once and its recovery once"""
+    notes, state = Notes(), bot_state()
+    run = services(bot_conn, notes=notes, cycle=CycleRecorder(failed_writes=[{"order_answers"}] * 3 + [set()],
+                                                              cancels_only=True))
+
+    sent = []
+    for minute in ("15:51", "15:52", "15:53", "15:54"):
+        tick(state, run, at(minute))
+        sent.append(len(write_alerts(notes)))
+
+    assert sent == [0, 1, 1, 2]
+
+def test_slow_cancel_gone_by_the_next_cycle_is_only_logged(bot_conn, caplog):
+    """Log a slow cancel that's final by the next cycle without an alert, each time it happens"""
+    notes, state = Notes(), bot_state()
+    run = services(bot_conn, notes=notes, cycle=CycleRecorder(cancels_only=True,
+                   failed_writes=[{"order_answers"}, set(), {"order_answers"}, set()]))
+
+    for minute in ("15:51", "15:52", "15:53", "15:54"):
+        tick(state, run, at(minute))
+
+    assert write_alerts(notes) == []
+    assert caplog.text.count("Buys blocked by failed writes: order_answers") == 2
+
+def test_other_saves_are_alerted_at_once_while_a_slow_cancel_waits(bot_conn):
+    """Alert a save that fails and one that works again in the same cycle a slow cancel is only logged"""
+    notes, state = Notes(), bot_state()
+    run = services(bot_conn, notes=notes, cycle=CycleRecorder(cancels_only=True,
+                   failed_writes=[{"orders"}, {"order_answers", "signals"}]))
+
+    tick(state, run, at("15:50"))
+    tick(state, run, at("15:51"))
+
+    assert write_alerts(notes) == ["Buying stopped: the bot can't save orders. Sells still work.",
+                                   "Buying stopped: the bot can't save signals. Sells still work.",
+                                   "The bot can save orders again. That no longer stops buys."]
+
 def test_orders_alert_warns_about_a_restart_while_a_close_start_is_unsaved(bot_conn):
-    """Say a restart forgets the close, never that it's safe, while a close's start couldn't be saved"""
+    """Say at once, even for a slow cancel, that a restart forgets the close while its start couldn't be saved"""
     notes, state = Notes(), bot_state()
     state.cycle_state.exit_watch.unsaved_starts.failed(42, "not saved")
-    run = services(bot_conn, notes=notes, cycle=CycleRecorder(failed_writes=[{"order_answers"}]))
+    run = services(bot_conn, notes=notes, cycle=CycleRecorder(failed_writes=[{"order_answers"}], cancels_only=True))
 
     tick(state, run, at("10:00"))
 

@@ -105,7 +105,7 @@ def probe_orders(connect, failed_writes: set, now: datetime, watch: ChangeLog, *
     failed_writes.discard(ORDER_WRITE)
     return ORDER_WRITE not in failed_writes
 
-def _guarded(conn, failed_writes: set, what: str, action):
+def _guarded(conn, failed_writes: FailedWrites, what: str, action):
     """Run an order save; a data error rolls back and failed_writes gets its name (None), a lost connection raises"""
     try:
         result = action()
@@ -115,6 +115,7 @@ def _guarded(conn, failed_writes: set, what: str, action):
         rollback_quietly(conn, "an order save")
         if isinstance(error, AnswerNotSaved):
             failed_writes.add(ANSWER_WRITE)
+            failed_writes.cancels_only = False
             db_log.error(f"Couldn't save Alpaca's answer for {what} (it may be at Alpaca); buys are blocked until the "
                          f"database matches Alpaca again: {error}")
         else:

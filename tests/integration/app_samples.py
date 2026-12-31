@@ -62,11 +62,12 @@ class CalendarSource:
         return dict(self.calendar)
 
 class CycleRecorder:
-    """Stands in for run_cycle: keeps each tick's inputs, returns report, sets each cycle's failed_writes in turn"""
+    """Stands in for run_cycle: keeps each tick's inputs, returns report, sets each cycle's failed_writes and cancels_only"""
 
-    def __init__(self, report=None, failed_writes=()):
+    def __init__(self, report=None, failed_writes=(), cancels_only=False):
         self.inputs = []
         self.report = report
+        self.cancels_only = cancels_only
         self.failed_writes = list(failed_writes)
 
     def __call__(self, inputs, state):
@@ -75,6 +76,7 @@ class CycleRecorder:
             state.failed_writes.new_cycle()
             state.failed_writes.clear()
             state.failed_writes.update(self.failed_writes.pop(0))
+            state.failed_writes.cancels_only = self.cancels_only
         return self.report
 
 class HealthReaderFake:

@@ -197,6 +197,46 @@ def test_close_cut_off_between_its_cancels_blocks_buys_until_it_is_finished(bot_
     assert (same_cycle, next_cycle, broker.sells(), state.failed_writes) == \
         ([], {"order_answers"}, [("AAPL", 10)], set())
 
+def half_cancelled(conn, orders=()) -> tuple:
+    """Leave other's MSFT position with one leg cancelled and one not; return (the broker, the cycle state)"""
+    other_id = add_strategy(conn, name="other", mode="live")
+    sample = bracket_position(conn, other_id, ticker="MSFT", number=2, opened_at=datetime(2026, 11, 24, 15, 0))
+    broker = DropsMidCancel([*sample["orders"], *orders], positions={"AAPL": 10, "MSFT": 10})
+    state = seen_before()
+    cycle(conn, broker, state, [])
+    return broker, state
+
+def test_unfinished_cancels_alone_are_known_as_a_slow_cancel(bot_conn):
+    """Mark the mismatch as cancels only, also after a restart, when a started close is all that's behind it"""
+    broker, state = half_cancelled(bot_conn)
+    restarted = seen_before()
+
+    for running in (state, restarted):
+        cycle(bot_conn, broker, running, [], now=SOON)
+
+    assert [(s.failed_writes, s.failed_writes.cancels_only) for s in (state, restarted)] == \
+        [({"order_answers"}, True)] * 2
+
+def test_unanswered_order_beside_unfinished_cancels_is_no_slow_cancel(bot_conn):
+    """Never call the mismatch cancels only while an order's answer is missing too"""
+    first = TradingBroker()
+    unanswered_buy(bot_conn, first, seen_before())
+    broker, state = half_cancelled(bot_conn, orders=first.orders.values())
+
+    cycle(bot_conn, broker, state, [], now=SOON)
+
+    assert (state.failed_writes, state.failed_writes.cancels_only) == ({"order_answers"}, False)
+
+def test_answer_lost_in_the_same_cycle_as_a_slow_cancel_is_no_slow_cancel(bot_conn):
+    """Stop calling the mismatch cancels only once a signal close's answers couldn't be saved later in the cycle"""
+    sample = held_by_seller(bot_conn)
+    broker, state = half_cancelled(bot_conn, orders=sample["orders"])
+    broker.down = False
+
+    cycle(bot_conn, broker, state, [Seller()], now=SOON, sql=ANSWER_SQL, error=ANSWER_DENIED)
+
+    assert (state.failed_writes, state.failed_writes.cancels_only) == ({"order_answers"}, False)
+
 def test_close_cut_off_between_its_cancels_still_blocks_buys_after_a_restart(bot_conn):
     """Block buys from the database alone after a restart mid-cancel, and clear it once every cancel is saved"""
     held = leftover(bot_conn)

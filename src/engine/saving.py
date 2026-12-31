@@ -33,10 +33,13 @@ class FailedWrites(set):
         self._this_cycle = set()
         self.probe_cleared_orders = False
         """True from the orders probe clearing "orders" until a real order saves in full"""
+        self.cancels_only = False
+        """True while a started close's unfinished cancels are all that's behind "order_answers" this cycle"""
 
     def new_cycle(self):
         """Start a cycle: names added before it can be cleared again"""
         self._this_cycle.clear()
+        self.cancels_only = False
 
     def added_this_cycle(self, name) -> bool:
         """Check whether name was added since the cycle began
