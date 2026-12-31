@@ -17,6 +17,7 @@ import audit.end_of_day as end_of_day
 from audit import AuditWatch, audit_reminders, catch_up_audits, days_to_audit, open_blocked_tickers, run_audit
 from audit_samples import (AFTER_CLOSE, DAY, Alerts, Notes, FakeAuditBroker, dated_activity, fill_activity,
                            trading_calendar)
+from execution.broker import AnswerUnreadable
 from fill_samples import CommitCounter, add_bracket, add_sell, add_strategy, fill, order, positions
 from fills.events import from_activity
 from fills.handler import Alert, HandleResult, process_update
@@ -794,18 +795,20 @@ def test_not_run_save_failure_is_logged_even_when_already_alerted(conn, alerts, 
 
     assert "OperationalError" in caplog.text
 
-def test_unreadable_alpaca_answer_is_a_not_run(conn, alerts, notes, caplog):
+@pytest.mark.parametrize("error", [ValueError("Expecting value: line 1 column 1"),
+                                   AnswerUnreadable("Expecting value: line 1 column 1")])
+def test_unreadable_alpaca_answer_is_a_not_run(conn, alerts, notes, caplog, error):
     """Save not_run when Alpaca's answer can't be read at all (not only when it doesn't answer)"""
     class GarbledBroker(FakeAuditBroker):
         def get_activities(self, since, until):
-            raise ValueError("Expecting value: line 1 column 1")
+            raise error
 
     report = audit(conn, GarbledBroker(), alerts, notes)
 
     assert (report.status, audit_rows(conn)[0].status) == ("not_run", "not_run")
     assert alerts.sent == ["The Mon Nov 2 audit couldn't run: Alpaca's answer couldn't be read. The bot tries again on "
                            "its own."]
-    assert "ValueError: Expecting value" in caplog.text
+    assert "Expecting value" in caplog.text
 
 def test_missing_cash_skips_only_the_cash_check(conn, alerts, notes):
     """Audit the fills and shares when Alpaca sends no cash; leave the cash check empty and say so in the notes"""

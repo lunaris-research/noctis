@@ -5,7 +5,7 @@ Integration tests for settling orders: one bad order never stops the rest, and a
 
 #Standard Library
 from dataclasses import replace
-from datetime import timedelta
+from datetime import timedelta, timezone
 from decimal import Decimal
 
 #Third Party Libraries
@@ -17,7 +17,7 @@ import execution.legs
 import fills.handler
 from execution import (OrderRequest, SettleWatch, orders_blocking_buys, place_order, settle_stuck_orders,
                        unsettled_orders)
-from execution.broker import BrokerOrder, BrokerUnavailable, LookupRefused
+from execution.broker import AnswerUnreadable, BrokerOrder, BrokerUnavailable, LookupRefused
 from exit_samples import OPEN, FakeExitBroker, bracket_position
 from exits import ExitWatch, close_position
 from fill_samples import (NOW, CommitCounter, add_bracket, add_sell, add_strategy, fill, order, positions, ticker_id,
@@ -152,10 +152,12 @@ def test_outage_stops_settling_and_leaves_every_order_for_the_next_pass(conn, al
 
     assert (len(broker.asked), set(statuses(conn).values()), alerts) == (1, {"submitting", "filled"}, [])
 
-def test_refused_lookup_skips_only_its_order_and_is_alerted_once_until_it_settles(conn, alerts):
-    """Settle the other orders past a lookup Alpaca refuses, alert it once over two passes, and once when it settles"""
+@pytest.mark.parametrize("error", [LookupRefused("Lookup of refused refused: forbidden"),
+                                   AnswerUnreadable("Alpaca's answer can't be read: Expecting value")])
+def test_refused_lookup_skips_only_its_order_and_is_alerted_once_until_it_settles(conn, alerts, error):
+    """Settle the others past a lookup refused or unreadable, alert it once over two passes, and once when it settles"""
     stuck_buys(conn, "refused", "next")
-    watch, broker = SettleWatch(), Alpaca(refused=LookupRefused("Lookup of refused refused: forbidden"))
+    watch, broker = SettleWatch(), Alpaca(refused=error)
 
     settle(conn, broker, watch)
     settle(conn, broker, watch)
@@ -515,6 +517,15 @@ def test_unfilled_buy_alpaca_does_not_have_stops_blocking_buys(conn, alerts):
 
     assert (order(conn, buy_id).status, orders_blocking_buys(conn)) == ("not_sent", [])
     assert len(alerts) == 1 and alerts[0].startswith("Alpaca has no record of an order: momentum-AAPL-buy-1.")
+
+def test_buy_alpaca_does_not_have_is_finished_when_now_has_a_time_zone(conn, alerts):
+    """Finish it for every caller: the startup and the end-of-day audit pass the time with its time zone"""
+    buy_id = add_bracket(conn, add_strategy(conn), legs=False)["buy"]
+
+    settle_stuck_orders(conn, Alpaca(), now=NOW.replace(tzinfo=timezone.utc))
+
+    assert (order(conn, buy_id).status, len(alerts)) == ("not_sent", 1)
+    assert alerts[0].startswith("Alpaca has no record of an order")
 
 def test_settling_never_moves_a_buy_the_fill_stream_just_filled_backwards(conn, alerts):
     """Keep the fill booked between Alpaca's older answer and its save"""

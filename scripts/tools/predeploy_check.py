@@ -16,7 +16,8 @@ Run from the repo root with the venv (the owner runs it; Claude never does):
 
 Exit code 0 = everything passed, 1 = a problem was found, 3 = no problem found but not everything could be checked (the
 database didn't answer, there are no strategies, Alpaca or Discord didn't answer or sent an unreadable answer, or the
-check itself broke: logs/health.log has the details), 78 = the environment didn't load, nothing checked.
+check itself broke: logs/predeploy_check/health.log has the details), 78 = the environment didn't load, nothing
+checked.
 """
 
 #Standard Library
@@ -264,7 +265,8 @@ def main(argv=None, *, load=load_environment, connect=get_connection, check=chec
         return REFUSED_EXIT_CODE
     except Exception as error:
         health_log.error("The pre-deploy check itself failed", exc_info=error)
-        show("MISSING", f"the check itself failed ({type(error).__name__}: {error}); logs/health.log has the details")
+        show("MISSING", f"the check itself failed ({type(error).__name__}: {error}); logs/predeploy_check/health.log "
+                        "has the details")
         code = NOT_FULLY_CHECKED
     print(f"\nResult: {RESULTS[code]}")
     return code

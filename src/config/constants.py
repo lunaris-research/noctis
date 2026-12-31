@@ -147,6 +147,8 @@ MARKET_DATA_PROFILES = {
 PRICE_ADJUSTMENT = "split"
 SEED_TOLERANCE = 0.01
 ENABLED_HOLDING_TYPES = ["day"]
+TODAY_CANDLES_ONLY = ["day"]
+"""Holding types whose strategies never run on an earlier day's last candle; daily and longer candles always count"""
 ENABLED_ASSET_CLASSES = ["stock"]
 BRACKET_ASSET_CLASSES = ["stock"]
 

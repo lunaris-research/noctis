@@ -15,7 +15,8 @@ from alpaca.trading.stream import TradingStream
 
 #Local Imports
 from config.constants import CATCH_UP_SECONDS, SHUTDOWN_POLL_SECONDS
-from execution.broker import BrokerUnavailable
+from errors import UNREADABLE_ERRORS
+from execution.broker import AnswerUnreadable, BrokerUnavailable
 from fills.catch_up import catch_up
 from fills.events import from_stream
 from fills.handler import Alert, event_name, process_update
@@ -108,7 +109,7 @@ class FillStream:
         """
         try:
             update = from_stream(data)
-        except (KeyError, TypeError, ValueError) as error:
+        except UNREADABLE_ERRORS as error:
             trades_log.error(f"Couldn't read a trade update ({error}); saving it raw: {data}")
             self._save_unreadable(data)
             return
@@ -126,10 +127,11 @@ class FillStream:
 
     def _save_unreadable(self, data: dict):
         """Keep a message the parser couldn't read, raw, so nothing Alpaca sent is lost"""
+        fields = data if isinstance(data, dict) else {}
         try:
             conn = self._stream_connection()
-            save_broker_event(conn, event_type=str(data.get("event", "unreadable"))[:30], alpaca_order_id=None,
-                              client_order_id=None, execution_id=data.get("execution_id"), ticker=None,
+            save_broker_event(conn, event_type=str(fields.get("event", "unreadable"))[:30], alpaca_order_id=None,
+                              client_order_id=None, execution_id=fields.get("execution_id"), ticker=None,
                               event_at=None, raw_json=json.dumps(data, default=str))
             conn.commit()
         except CONNECT_ERRORS as error:
@@ -139,8 +141,8 @@ class FillStream:
         else:
             where = "saved raw in broker_events"
         self.send_alerts([Alert("critical", "Alpaca sent a message the bot couldn't read. Check the log.",
-                                detail=f"The fill stream got a message it couldn't read (event {data.get('event')!r}); "
-                                       f"{where}.")])
+                                detail="The fill stream got a message it couldn't read (event "
+                                       f"{fields.get('event')!r}); {where}.")])
 
     async def _on_message(self, message: dict):
         """Pass one stream message's data part to handle_message"""
@@ -200,9 +202,10 @@ class FillStream:
                                              self._alert_critical)
             self.catch_up_problems.recovered(CATCH_UP_RUN, "The fill stream checks for missed fills again.",
                                              self._alert_critical)
-        except BrokerUnavailable as error:
-            trades_log.warning(f"Catch-up skipped, Alpaca didn't answer: {error}")
         except Exception as error:
+            if isinstance(error, BrokerUnavailable) and not isinstance(error, AnswerUnreadable):
+                trades_log.warning(f"Catch-up skipped, Alpaca didn't answer: {error}")
+                return
             rollback_quietly(conn, "the fill stream's catch-up")
             trades_log.error(f"Catch-up failed: {type(error).__name__}: {error}", exc_info=error)
             self.catch_up_problems.failed(CATCH_UP_RUN, "The fill stream couldn't check for missed fills. It retries "

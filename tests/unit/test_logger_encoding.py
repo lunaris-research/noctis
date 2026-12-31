@@ -11,7 +11,7 @@ import uuid
 import pytest
 
 #Local Imports
-from logger import LOG_DIR, get_logger
+from logger import PROCESS_LOG_DIR, get_logger
 
 ARROW_LINE = "Settled order-1: pending_new → filled"
 
@@ -31,7 +31,7 @@ def test_log_file_keeps_a_character_outside_the_windows_code_page(fresh_logger):
 
     log.info(ARROW_LINE)
 
-    assert ARROW_LINE in (LOG_DIR / f"{name}.log").read_text(encoding="utf-8")
+    assert ARROW_LINE in (PROCESS_LOG_DIR / f"{name}.log").read_text(encoding="utf-8")
 
 def test_errors_file_keeps_a_character_outside_the_windows_code_page(fresh_logger):
     """Write a warning with "→" to errors.log as UTF-8"""
@@ -40,4 +40,4 @@ def test_errors_file_keeps_a_character_outside_the_windows_code_page(fresh_logge
 
     log.warning(marker)
 
-    assert marker in (LOG_DIR / "errors.log").read_text(encoding="utf-8", errors="replace")
+    assert marker in (PROCESS_LOG_DIR / "errors.log").read_text(encoding="utf-8", errors="replace")

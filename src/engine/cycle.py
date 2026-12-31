@@ -13,8 +13,8 @@ import pyodbc
 #Local Imports
 import ml
 from audit import ReconciliationWatch, reconcile, reconcile_failed
-from config.constants import MARKET_DATA_PLAN, ORDERS_PROBE_SECONDS
-from data import data_now, latest_close
+from config.constants import MARKET_DATA_PLAN, ORDERS_PROBE_SECONDS, TODAY_CANDLES_ONLY
+from data import data_now, kind, latest_close, session_times
 from engine.due import is_due
 from engine.entry import EntryWatch
 from engine.errors import DataCheckWatch, ErrorWatch, ShareCountWatch
@@ -184,6 +184,11 @@ def _finish(inputs: CycleInputs, timer, tally: _Tally) -> CycleReport:
     inputs.retry()
     return timer.finish(tally.tickers_checked, tally.tickers_bad, tally.errors)
 
+def _earliest_close(strategy, session_open: datetime | None) -> datetime | None:
+    """Return today's open for a strategy that only runs on today's candles; None if older ones count"""
+    today_only = strategy.DEFAULT_HOLDING_TYPE in TODAY_CANDLES_ONLY and kind(strategy.TIME_FRAME) != "session"
+    return session_open if today_only else None
+
 def _forget_retired(state: CycleState, active: dict):
     """Close silently the failures of strategies and time frames no longer running"""
     state.error_watch.forget_others(set(active))
@@ -321,6 +326,7 @@ class _Cycle:
     def _due(self) -> _Due:
         """Return the due strategies with their candles, every active strategy's mode and the runnable time frames"""
         as_of = data_now(self.inputs.now, self.inputs.profile)
+        session_open, _ = session_times(self.inputs.calendar, self.inputs.now)
         plan = _Due(active={})
         for row in get_active_strategies(self.conn):
             plan.modes[row["strategy_id"]] = row["mode"]
@@ -330,7 +336,7 @@ class _Cycle:
             plan.active[strategy.NAME] = strategy.TIME_FRAME
             newest = latest_close(strategy.TIME_FRAME, as_of, self.inputs.calendar)
             last = self.state.last_candle.get(strategy.NAME)
-            if is_due(newest, last):
+            if is_due(newest, last, _earliest_close(strategy, session_open)):
                 plan.due.append((strategy, row["strategy_id"]))
                 plan.candles[strategy.NAME] = newest
             elif last is None and newest is not None:

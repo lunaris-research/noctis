@@ -19,6 +19,8 @@ from config.constants import DEFAULT_LOG_FOLDER, LOG_DIR_VARIABLE, MIN_MASK_CHAR
 from config.settings import MASK_ENV_VARS
 
 BASE_DIR = Path(__file__).resolve().parent.parent
+PROGRAM_NAMES = {"main": "bot"}
+"""Program files whose process has another name than the file"""
 
 def pick_log_dir(environ, base: Path) -> tuple:
     """Return the log folder, created, from NOCTIS_LOG_DIR, and its problems
@@ -48,7 +50,49 @@ def pick_log_dir(environ, base: Path) -> tuple:
     default.mkdir(parents=True, exist_ok=True)
     return default, problems
 
-LOG_DIR, LOG_DIR_PROBLEMS = pick_log_dir(os.environ, BASE_DIR)
+def process_name(program: str) -> str:
+    """Return the name of the process a program file starts
+
+    Parameters:
+        program (str): sys.argv[0], e.g. "src/main.py"
+
+    Returns:
+        "bot" for main.py, else the file's name without .py; "python" when Python wasn't given a file
+    """
+    name = Path(program).stem
+    if not name or name.startswith("-"):
+        return "python"
+    return PROGRAM_NAMES.get(name, name)
+
+def pick_process_dir(folder: Path, process: str) -> tuple:
+    """Return the process's own folder inside the log folder, created, and its problems
+
+    Two processes writing one file lose lines when it rotates, so each has its own files.
+
+    Parameters:
+        folder (Path): The log folder
+        process (str): The process's name from process_name
+
+    Returns:
+        (Path, tuple): The folder and no problem, or the log folder itself and the problem when it, or a log
+            file already in it, can't be written
+    """
+    own = folder / process
+    try:
+        own.mkdir(exist_ok=True)
+        tempfile.TemporaryFile(dir=own).close()
+        for log_file in own.glob("*.log"):
+            log_file.open("ab").close()
+        return own, ()
+    except (OSError, ValueError) as error:
+        return folder, (f"The log folder of {process} can't be written ({type(error).__name__}), so it shares the "
+                        "main one",)
+
+LOG_DIR, _folder_problems = pick_log_dir(os.environ, BASE_DIR)
+"""The log folder, holding the files later runs read back (watchdog.log, the failed messages)"""
+PROCESS_LOG_DIR, _process_problems = pick_process_dir(LOG_DIR, process_name(sys.argv[0]))
+"""This process's folder, holding its .log files"""
+LOG_DIR_PROBLEMS = _folder_problems + _process_problems
 
 formatter = logging.Formatter(
     "%(asctime)s.%(msecs)03dZ %(levelname)-8s %(name)-8s %(module)s: %(message)s",
@@ -170,7 +214,8 @@ def install_excepthook():
     threading.excepthook = _write_uncaught_in_thread
 
 mask_filter = RedactFilter()
-error_handler = RotatingFileHandler(LOG_DIR / "errors.log", maxBytes=5000000, backupCount=3, encoding="utf-8")
+error_handler = RotatingFileHandler(PROCESS_LOG_DIR / "errors.log", maxBytes=5000000, backupCount=3, encoding="utf-8",
+                                    delay=True)
 error_handler.setLevel(logging.WARNING)
 error_handler.setFormatter(formatter)
 error_handler.addFilter(mask_filter)
@@ -178,9 +223,9 @@ error_handler.addFilter(mask_filter)
 logging.getLogger().addHandler(error_handler)
 
 def get_logger(name):
-    """Return a logger that writes to logs/<name>.log and the console, with every masked value hidden
+    """Return a logger that writes to <name>.log in the process's folder and the console, with every masked value hidden
 
-    Handlers are added only the first time a name is asked for.
+    Handlers are added only the first time a name is asked for, and a file is created at its first line.
 
     Parameters:
         name (str): The log's name, e.g. "trades"
@@ -191,10 +236,10 @@ def get_logger(name):
     logger = logging.getLogger(name)
 
     if not logger.handlers:
-        log_path = LOG_DIR / f"{name}.log"
+        log_path = PROCESS_LOG_DIR / f"{name}.log"
         logger.setLevel(logging.INFO)
 
-        handler = RotatingFileHandler(log_path, maxBytes=5000000, backupCount=3, encoding="utf-8")
+        handler = RotatingFileHandler(log_path, maxBytes=5000000, backupCount=3, encoding="utf-8", delay=True)
         handler.setFormatter(formatter)
         handler.addFilter(mask_filter)
 

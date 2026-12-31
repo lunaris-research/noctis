@@ -17,8 +17,8 @@ from alpaca.trading.models import Asset, Order, Position, TradeAccount
 
 #Local Imports
 from config.constants import ALPACA_TIMEOUT_SECONDS
-from execution.broker import (AlpacaBroker, BrokerOrder, BrokerUnavailable, DuplicateOrder, LookupRefused,
-                               OrderRejected)
+from execution.broker import (AlpacaBroker, AnswerUnreadable, BrokerOrder, BrokerUnavailable, DuplicateOrder,
+                              LookupRefused, OrderRejected)
 from execution.rate_limiter import RateLimitedSession, RateLimiter
 
 BUY_ID = "61e69015-8549-4bfd-b9c3-01e75843f47d"
@@ -155,12 +155,25 @@ def test_market_sell_sends_a_plain_sell():
     assert (order.side, order.legs) == ("sell", ())
 
 @pytest.mark.parametrize("error", [requests.exceptions.Timeout("read timed out"),
-                                   requests.exceptions.ConnectionError("connection reset")])
+                                   requests.exceptions.ConnectionError("connection reset"),
+                                   requests.exceptions.ChunkedEncodingError("connection broken: IncompleteRead")])
 def test_no_answer_is_unavailable(error):
-    """Treat a timeout or a lost connection as 'may or may not exist'"""
+    """Treat a timeout, a lost connection or an answer cut off on the way as 'may or may not exist'"""
 
-    with pytest.raises(BrokerUnavailable):
+    with pytest.raises(BrokerUnavailable) as raised:
         submit_buy(AlpacaBroker(FakeTradingClient(error=error)))
+
+    assert not isinstance(raised.value, AnswerUnreadable)
+
+@pytest.mark.parametrize("error", [requests.exceptions.ContentDecodingError("failed to decode gzip"),
+                                   requests.exceptions.JSONDecodeError("Expecting value", '{"id": "61e6', 7)])
+def test_answer_that_cant_be_read_is_unavailable_with_its_own_error(error):
+    """Raise AnswerUnreadable, still a BrokerUnavailable, so a send is looked up and a lookup is alerted"""
+
+    with pytest.raises(AnswerUnreadable) as raised:
+        submit_buy(AlpacaBroker(FakeTradingClient(error=error)))
+
+    assert isinstance(raised.value, BrokerUnavailable)
 
 @pytest.mark.parametrize("status_code", [500, 502, 503, 504, 429])
 def test_server_error_or_rate_limit_is_unavailable(status_code):

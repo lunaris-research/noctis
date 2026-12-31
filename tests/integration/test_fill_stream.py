@@ -6,6 +6,7 @@ Integration tests for fills.stream.FillStream: one message in, rows and alerts o
 #Standard Library
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
+import json
 import threading
 
 #Third Party Libraries
@@ -15,7 +16,7 @@ import pytest
 #Local Imports
 from app_samples import lifecycle
 from credentials import MissingSecret
-from execution.broker import BrokerOrder, BrokerUnavailable
+from execution.broker import AnswerUnreadable, BrokerOrder, BrokerUnavailable
 from fill_samples import CommitCounter, FailingConnection, add_bracket, add_strategy, message, positions
 from fills.catch_up import CatchUpResult
 from fills.handler import Alert
@@ -112,6 +113,28 @@ def test_unreadable_message_is_kept_raw_and_alerted(bot_conn, sent):
 
     saved = bot_conn.execute("SELECT event_type, raw_json FROM broker_events WHERE execution_id = 'x-1'").fetchone()
     assert (saved.event_type, "something_new" in saved.raw_json) == ("something_new", True)
+    assert [channel for channel, _ in sent] == ["critical"]
+
+@pytest.mark.parametrize("field", ["qty", "price"])
+def test_garbled_number_is_kept_raw_and_alerted(bot_conn, sent, field):
+    """Save a fill whose quantity or price isn't a number, raw, and alert it instead of raising"""
+    data = message("fill", "alpaca-buy-1", status="filled", filled=10, execution_id="x-1", fill_quantity=10,
+                   price="5.01")
+    data[field] = "1O.x"
+
+    make_stream(KeepOpen(bot_conn), sent).handle_message(data)
+
+    saved = bot_conn.execute("SELECT event_type, raw_json FROM broker_events WHERE execution_id = 'x-1'").fetchall()
+    assert [(row.event_type, "1O.x" in row.raw_json) for row in saved] == [("fill", True)]
+    assert sent == [("critical", "Alpaca sent a message the bot couldn't read. Check the log.")]
+
+@pytest.mark.parametrize("data", [None, "fill", ["fill"]])
+def test_message_that_isnt_a_dict_is_kept_raw_and_alerted(bot_conn, sent, data):
+    """Save a message that isn't a dict, raw, and alert it instead of raising"""
+    make_stream(KeepOpen(bot_conn), sent).handle_message(data)
+
+    saved = bot_conn.execute("SELECT event_type, raw_json FROM broker_events").fetchall()
+    assert [(row.event_type, row.raw_json) for row in saved] == [("unreadable", json.dumps(data))]
     assert [channel for channel, _ in sent] == ["critical"]
 
 def test_unreadable_message_that_cant_be_saved_says_so(sent, caplog):
@@ -370,6 +393,48 @@ def test_unreadable_order_is_alerted_again_after_it_recovered(bot_conn, sent):
         stream.catch_up_once()
 
     assert ["Couldn't read an order" in text for _, text in sent] == [True, False, True]
+
+def test_order_with_an_unreadable_answer_never_stops_the_catch_up(bot_conn, sent):
+    """Skip and alert the one order whose answer can't be read, check the next one and save the catch-up's time"""
+    strategy_id = add_strategy(bot_conn)
+    for number in (1, 2):
+        add_bracket(bot_conn, strategy_id, number=number, legs=False)
+    broker, asked = SilentBroker(), []
+
+    def get_order(alpaca_order_id):
+        asked.append(alpaca_order_id)
+        if alpaca_order_id == "alpaca-buy-1":
+            raise AnswerUnreadable("Alpaca's answer can't be read: Expecting value")
+
+    broker.get_order = get_order
+    stream = make_stream(KeepOpen(bot_conn), sent, broker)
+
+    for _ in range(2):
+        stream.catch_up_once()
+
+    assert asked == ["alpaca-buy-1", "alpaca-buy-2"] * 2
+    assert sent == [("critical", "Couldn't read an order for AAPL from Alpaca. Check it by hand.")]
+    assert get_catch_up_time(bot_conn) is not None
+
+def test_fills_with_an_unreadable_answer_are_alerted_once_and_once_when_it_ends(bot_conn, sent):
+    """Alert when Alpaca answers the question for fills with something unreadable, unlike no answer at all"""
+    broker = SilentBroker()
+    answers = [AnswerUnreadable("Alpaca's answer can't be read: Expecting value")] * 2 + [None]
+
+    def get_fill_activities(since):
+        answer = answers.pop(0)
+        if answer is not None:
+            raise answer
+        return []
+
+    broker.get_fill_activities = get_fill_activities
+    stream = make_stream(KeepOpen(bot_conn), sent, broker)
+
+    for _ in range(3):
+        stream.catch_up_once()
+
+    assert sent == [("critical", "The fill stream couldn't check for missed fills. It retries every minute."),
+                    ("critical", "The fill stream checks for missed fills again.")]
 
 def test_catch_up_with_alpaca_down_only_logs(bot_conn, sent):
     """Skip the catch-up quietly when Alpaca doesn't answer; the next one tries again"""

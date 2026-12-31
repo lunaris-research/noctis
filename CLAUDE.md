@@ -65,7 +65,7 @@ Algorithmic day-trading bot (Python, Alpaca, Azure SQL). The owner reviews every
 - Discord messages are short, in plain words, without emojis; details go to the logs first.
 - No plan references (task, decision, phase or review IDs like `MON-13`, `6.5b D3`, `E1`) in code, SQL or test names: name the thing instead. `tests/unit/test_no_plan_references.py` guards it.
 - Versions are always three parts: `"1.0.0"`. Bump them by the rule in `docs/code_style.md`, "Versions" (major = meaning changed, minor = only added, patch = bug fix).
-- Files written by scripts go in `scripts/reports/`. `logs/` holds only the app's `.log` files.
+- Files written by scripts go in `scripts/reports/`. `logs/` holds only the app's `.log` files, one folder per process (`logs/bot/`, `logs/fill_stream/`).
 
 ## Commands
 

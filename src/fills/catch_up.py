@@ -11,6 +11,7 @@ from zoneinfo import ZoneInfo
 #Local Imports
 from config.constants import CATCH_UP_HOLD_HOURS, CATCH_UP_MARGIN_SECONDS, UNKNOWN_ORDER_WAIT_SECONDS
 from data import NEW_YORK
+from execution.broker import AnswerUnreadable
 from fills.events import UNREADABLE_ERRORS, activity_time, from_activity, from_broker_order, from_saved
 from fills.handler import process_update
 from logger import ChangeLog, trades_log
@@ -134,7 +135,8 @@ def catch_up(conn, broker, now: datetime, wait_seconds: int = UNKNOWN_ORDER_WAIT
         The CatchUpResult with counts and complete_to
 
     Raises:
-        BrokerUnavailable if Alpaca can't be asked (the next catch-up tries again)
+        BrokerUnavailable if Alpaca can't be asked (the next catch-up tries again); AnswerUnreadable (one) if its list
+        of fills can't be read
     """
     result = CatchUpResult()
     skipped, unreadable = [], set()
@@ -166,7 +168,7 @@ def catch_up(conn, broker, now: datetime, wait_seconds: int = UNKNOWN_ORDER_WAIT
     for row in get_open_orders(conn):
         try:
             found = broker.get_order(row["alpaca_order_id"])
-        except UNREADABLE_ERRORS as error:
+        except (AnswerUnreadable, *UNREADABLE_ERRORS) as error:
             unreadable.add(("order", row["alpaca_order_id"]))
             watch.failed(("order", row["alpaca_order_id"]), f"Couldn't read an order for {row['ticker']} from Alpaca. "
                          "Check it by hand.", alert,

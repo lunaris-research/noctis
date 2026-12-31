@@ -19,6 +19,9 @@ from alpaca.trading.requests import (GetAssetsRequest, GetOrderByIdRequest, Mark
 from config.constants import ACTIVITY_PAGE_SIZE
 
 DUPLICATE_MESSAGE = "client_order_id must be unique"
+NO_ANSWER = (requests.exceptions.Timeout, requests.exceptions.ConnectionError,
+             requests.exceptions.ChunkedEncodingError)
+"""The requests errors of an answer that never arrived whole; any other one means it can't be read"""
 ACCOUNT_REFUSALS = (401, 403)
 """Statuses that refuse the keys or the account, not one lookup"""
 
@@ -32,10 +35,13 @@ class DuplicateOrder(BrokerError):
     """Alpaca already has an order with this client_order_id, so an earlier send got through"""
 
 class BrokerUnavailable(BrokerError):
-    """No usable answer (timeout, lost connection, server error); the order may or may not exist"""
+    """No usable answer (timeout, lost connection, cut-off answer, server error); the order may or may not exist"""
 
 class LookupRefused(BrokerUnavailable):
     """Alpaca refused to look one order up; asking about other orders may still work"""
+
+class AnswerUnreadable(BrokerUnavailable):
+    """Alpaca answered, but the answer can't be read; asking again may give the same, so a lookup's caller alerts it"""
 
 def _refused(client_order_id: str, error: OrderRejected) -> BrokerUnavailable:
     """Return the error for a refused lookup: an outage when the account is refused, else LookupRefused"""
@@ -102,8 +108,10 @@ def _error_message(error: APIError) -> str:
 
 def _translate(error: Exception) -> BrokerError:
     """Turn an alpaca-py or requests error into the BrokerError the caller should act on"""
-    if isinstance(error, (requests.exceptions.Timeout, requests.exceptions.ConnectionError)):
+    if isinstance(error, NO_ANSWER):
         return BrokerUnavailable(f"No answer from Alpaca: {error}")
+    if isinstance(error, requests.exceptions.RequestException):
+        return AnswerUnreadable(f"Alpaca's answer can't be read: {type(error).__name__}: {error}")
     status_code = error.status_code
     message = _error_message(error)
     if status_code is None or status_code == 429 or status_code >= 500:
@@ -128,7 +136,7 @@ class AlpacaBroker:
         """Run one alpaca-py call and translate its errors"""
         try:
             return method(*args)
-        except (APIError, requests.exceptions.Timeout, requests.exceptions.ConnectionError) as error:
+        except (APIError, requests.exceptions.RequestException) as error:
             raise _translate(error) from error
 
     def submit_bracket_buy(self, client_order_id: str, ticker: str, quantity: int, time_in_force: str,
