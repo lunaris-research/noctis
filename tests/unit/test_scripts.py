@@ -17,6 +17,7 @@ ROOT_EXPRESSION = "Path(__file__).resolve().parents[2]"
 PATH_FROM_FILE = re.compile(r"Path\(__file__\)[\w.()\[\]]*")
 EXITS_REVIEWED = {"check_rate_limiter.py": "exits 1 when no call shows a remaining count",
                   "discord_check.py": "exits 1 when a post fails, 2 on a setup problem",
+                  "discord_clean.py": "never scheduled; exits 1 when anything fails or is left, 2 on a setup problem",
                   "iex_freshness_check.py": "exits 1 when the order facts can't be built",
                   "paper_audit_check.py": "exits with its part's code, 1 when a check fails",
                   "paper_cycle_check.py": "exits 1 when a check fails",
@@ -27,9 +28,33 @@ EXITS_REVIEWED = {"check_rate_limiter.py": "exits 1 when no call shows a remaini
                   "set_secrets.py": "never scheduled"}
 """Scripts without a full_run, whose exit code a person checked: why a failure can't exit 0"""
 
+def is_refused(path: Path) -> bool:
+    """Return whether Windows refuses this user the file, as it does Claude's user the owner's own scripts"""
+    try:
+        path.open("rb").close()
+    except PermissionError:
+        return True
+    return False
+
 def script_files(folder: Path = TOOLS) -> list:
-    """Return every Python script in the folder"""
-    return sorted(folder.glob("*.py"))
+    """Return every Python script in the folder this user may open (the owner and CI open them all)"""
+    return sorted(path for path in folder.glob("*.py") if not is_refused(path))
+
+def test_script_files_leaves_out_only_a_refused_script(tmp_path, monkeypatch):
+    """Leave out the script Windows refuses and keep checking the others"""
+    for name in ("open.py", "refused.py"):
+        (tmp_path / name).write_text("", encoding="utf-8")
+    real_open = Path.open
+
+    def refusing_open(path, *args, **kwargs):
+        if path.name == "refused.py":
+            raise PermissionError("access denied")
+        return real_open(path, *args, **kwargs)
+    monkeypatch.setattr(Path, "open", refusing_open)
+
+    files = script_files(tmp_path)
+
+    assert files == [tmp_path / "open.py"]
 
 def top_level_names(path: Path) -> set:
     """Return the names a script defines or imports at its top level"""

@@ -9,7 +9,8 @@ import json
 import os
 from pathlib import Path
 
-SECRET_PATTERNS = [".env", ".env.*", ".claude/settings.local.json", "scripts/jobs.py"]
+SECRET_PATTERNS = [".env", ".env.*", ".claude/settings.local.json", "scripts/jobs.py",
+                   "scripts/tools/discord_clean.py"]
 NOT_SECRET = {".env.example"}
 
 def secret_files(root: Path) -> list:
@@ -19,8 +20,9 @@ def secret_files(root: Path) -> list:
         root (Path): The project folder
 
     Returns:
-        The settings files, the local Claude settings file and the private jobs file that exist, .env.example left
-        out; .claude/reader.local.json holds no secret and read_db.py needs it
+        The settings files, the local Claude settings file, the private jobs file and the Discord cleanup script
+        (no secret, but only the owner may use it) that exist, .env.example left out; .claude/reader.local.json holds
+        no secret and read_db.py needs it
     """
     found = {path for pattern in SECRET_PATTERNS for path in root.glob(pattern) if path.is_file()}
     return sorted(path for path in found if path.name not in NOT_SECRET)

@@ -103,7 +103,15 @@ icacls . /grant "<claude-user>:(OI)(CI)M"
 icacls .env /deny "<claude-user>:(F)"
 icacls .env.dev /deny "<claude-user>:(F)"
 icacls scripts\jobs.py /deny "<claude-user>:(F)"
+takeown /f scripts\tools\discord_clean.py
+icacls scripts\tools\discord_clean.py /deny "<claude-user>:(F)"
 ```
+
+`discord_clean.py` holds no secret; it's refused because it deletes Discord messages for good. **Why `takeown` first:** Claude wrote that file, and a file's owner can always change its ACL, so the deny entry only holds once the file is yours.
+
+**It's the one refused file git tracks.** When git writes it again (a clone, a pull that changes it, switching from a branch without it), the new copy has no deny entry: run its two lines again. The hook in section 8 warns when they're missing.
+
+**Delete its compiled copy too**, if there is one: `scripts\tools\__pycache__\discord_clean.*.pyc`. Python runs that copy without opening the refused file. The tests don't write one, and running the script doesn't either.
 
 Do the same for every other `.env.*` file except `.env.example`, and for `.claude\settings.local.json` if it exists. Leave `.claude\reader.local.json` readable: it holds only the reader's server, database and user name, and `read_db.py` needs it (the password lives in Credential Manager).
 
@@ -203,7 +211,7 @@ sqlcmd -S localhost\SQLEXPRESS -E -C -Q "SELECT name FROM sys.databases WHERE HA
 
    `noctis_dev` must not be in the list (`master`, `tempdb`, `msdb` and `noctis_test` are fine). `-C` trusts the server's self-signed certificate, which ODBC Driver 18 otherwise refuses. If `noctis_test` is missing after the new user has run the integration tests, you probably ran them last: hand it back with the `ALTER AUTHORIZATION` line in section 5.
 
-4. **Tests:** ask Claude to run `pytest tests/unit` and `pytest tests/integration`. The integration tests pass, and `noctis_test` is rebuilt by the new user. Two unit tests fail with `PermissionError` when the private jobs file exists: `test_no_plan_references` and `test_scripts_read_the_logs_from_the_log_folder` read every script, and Windows refuses them that one. That's the wall working. Both must pass when you run them as yourself, and any other failure is real.
+4. **Tests:** ask Claude to run `pytest tests/unit` and `pytest tests/integration`. The integration tests pass, and `noctis_test` is rebuilt by the new user. Two unit tests fail with `PermissionError` when the private jobs file exists: `test_no_plan_references` and `test_scripts_read_the_logs_from_the_log_folder` read every script, and Windows refuses them that one. That's the wall working. Both must pass when you run them as yourself, and any other failure is real. The tests in `test_channel_cleanup.py` that load `discord_clean.py` are skipped for the new user, and `test_scripts.py` leaves that script out: they run in full as yourself and in CI.
 5. **Your own profile:** in the `runas` terminal, `dir C:\Users\<you>` says access denied.
 
 ---
@@ -211,7 +219,8 @@ sqlcmd -S localhost\SQLEXPRESS -E -C -Q "SELECT name FROM sys.databases WHERE HA
 ## 9. Known limits
 
 - **The repo's code is shared.** Claude can change code that you later run as yourself (the bot, the scripts, the tests). Your review before each commit is the wall there.
-- **The hook checks only the repo's secret files.** It finds `.env`, `.env.*` (except `.env.example`), `.claude/settings.local.json` and `scripts/jobs.py`; a secret kept under another name needs its own deny entry and a line in `SECRET_PATTERNS`.
+- **The hook checks only the repo's secret files.** It finds `.env`, `.env.*` (except `.env.example`), `.claude/settings.local.json`, `scripts/jobs.py` and `scripts/tools/discord_clean.py`; a secret kept under another name needs its own deny entry and a line in `SECRET_PATTERNS`.
 - **Claude can edit `.claude/settings.json` and the hook.** They catch mistakes; the wall is the ACLs and the separate Credential Manager, which the new user can't change.
+- **Claude can still read the committed text of `discord_clean.py`.** It's in git's history and the repo is public. The deny entry stops Claude from opening, running or changing the file; without your Discord token, a copy couldn't delete anything.
 - **Integration tests run as one user at a time.** Whoever ran them last owns `noctis_test` (section 5).
 - **The Linux laptop needs the same setup:** a second Linux user, the repo group-writable, and `chmod 600` on the secret files.

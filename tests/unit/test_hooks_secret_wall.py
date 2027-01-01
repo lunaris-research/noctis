@@ -14,7 +14,8 @@ import sys
 REPO_DIR = Path(__file__).parent.parent.parent
 HOOK_PATH = REPO_DIR / ".claude" / "hooks" / "check_secret_wall.py"
 
-SECRET_NAMES = [".env", ".env.dev", ".env.test", ".env.prod", ".claude/settings.local.json", "scripts/jobs.py"]
+SECRET_NAMES = [".env", ".env.dev", ".env.test", ".env.prod", ".claude/settings.local.json", "scripts/jobs.py",
+                "scripts/tools/discord_clean.py"]
 SAFE_NAMES = [".env.example", ".claude/settings.json", ".claude/reader.local.json", "scripts/scheduler.py",
               "src/app/environment.py", "docs/.env.notes"]
 
@@ -39,7 +40,7 @@ def run_hook(root: Path) -> subprocess.CompletedProcess:
                           env=environ, check=False)
 
 def test_secret_files_found(tmp_path):
-    """List every settings file, the local Claude settings file and the private jobs file, and nothing else"""
+    """List every settings file, the local Claude settings file and the owner's two scripts, and nothing else"""
     make_files(tmp_path, SECRET_NAMES + SAFE_NAMES)
 
     found = load_hook().secret_files(tmp_path)

@@ -17,6 +17,7 @@ How the bot's Discord server is laid out, what goes where, and how to build a co
 | `config/constants.py` | `DISCORD_ROUTES`: every channel ID, by environment, kind and asset. |
 | `scripts/tools/set_secrets.py` | Puts `DISCORD_BOT_TOKEN` in the secret store. |
 | `scripts/tools/discord_check.py` | Posts one test message to every channel of an environment (section 8). |
+| `scripts/tools/discord_clean.py` | Counts or deletes every message in an environment's channels (section 3e). |
 
 ---
 
@@ -206,6 +207,31 @@ Older Discord docs said a bot must connect to Discord's live gateway once before
 
 ---
 
+## 3e. Emptying the channels before a deploy
+
+`scripts/tools/discord_clean.py` deletes every message in one environment's channels, so go-live starts with an empty server. The channels stay, so their IDs don't change. **Deleting can't be undone.** Only the owner runs it: Claude is blocked from it, and the script scheduler refuses it.
+
+1. Stop the bot, the fill stream and the watchdog, so nothing posts meanwhile.
+2. Give the bot's role **Read Message History** and **Manage Messages**.
+3. Count first: `python scripts/tools/discord_clean.py --environment paper`. This deletes nothing.
+4. Delete: the same command with `--delete`. It counts again, then asks you to type the environment's name.
+5. Do the same for `live` and `dev`.
+6. Take both permissions off again, so the bot can only send.
+
+**What goes:** everything posted before the run started, whoever posted it, pinned or not. A message that arrives during the run stays.
+
+**How it deletes:** Discord takes up to 100 messages at once, but refuses the whole batch if one is over 14 days old. So newer messages go in batches and older ones one at a time, which is much slower. The script switches an hour before the 14 days, in case the computer's clock is off.
+
+**Why it checks the permission first:** without Read Message History, Discord doesn't refuse; it answers with no messages, as if the channel were empty. So the script first asks for the channel's last message by its ID, which Discord does refuse.
+
+| Exit code | Meaning |
+|---|---|
+| 0 | Counted, or every channel is empty |
+| 1 | A channel failed, or messages were left |
+| 2 | A setup problem or the wrong name typed; nothing deleted |
+
+---
+
 ## 4. Settings
 
 Full guide to the code: `docs/guides/notifications.md`.
@@ -218,6 +244,7 @@ Full guide to the code: `docs/guides/notifications.md`.
 | Bot-wide kinds | `critical`, `audit`, `health`, `routine` | Channels `*-critical`, `*-audit`, `*-health`, `*-routine`. |
 | Per-asset kinds | `trades`, `shadowing`, `summary_trades`, `summary_shadow` | Channels `*-<asset>-trades`, `-shadowing`, `-summary-trades`, `-summary-shadow`. |
 | Assets | `day`, `swing`, `options` | |
+| Longest rate-limit wait while cleaning | `DISCORD_CLEAN_MAX_WAIT_SECONDS` (60) | `src/config/constants.py`. Only the cleanup script uses it; it waits at most `MAX_RETRIES` times per request. |
 
 **Wiring the channels in:** for each channel, Copy Channel ID and paste it as a string into `DISCORD_ROUTES` in place of its `None`. **Manual trades** post to `*-swing-trades`, because the `manual` strategy's holding type is `swing`; if the swing channels are ever left out, point `trades.swing` at the day trades channel's ID so manual trades still show.
 
@@ -237,6 +264,9 @@ Nothing: Discord keeps the messages. A message that couldn't be posted is kept i
 | Discord says to slow down (`429`) | The bot waits the `retry_after` Discord gives and tries again | The wait is over |
 | No bot token | Nothing is posted: every message is logged, critical ones saved; a startup `settings_problem` says so | The token is set and the process restarted |
 | A channel ID is still `None` | That route has no channel; the startup routing check reports it | The ID is pasted into `DISCORD_ROUTES` |
+| Cleaning: a permission is missing, or a channel can't be read | That channel is marked FAIL with the reason; the others go on | The permission is given and the script run again |
+| Cleaning: Discord won't delete one message | It's left and counted; the rest go on | You delete it by hand, if Discord lets you |
+| Cleaning: Discord is down, refuses the token or asks for too long a wait | The run stops and prints what was deleted and what's left | The script is run again; it carries on with what's left |
 
 The details are in `docs/guides/notifications.md` section 6 and `docs/guides/notifications.md` section 5.
 
@@ -254,3 +284,4 @@ The details are in `docs/guides/notifications.md` section 6 and `docs/guides/not
 
 - `python scripts/tools/discord_check.py --environment dev` (and `paper`, `live`) posts one test message to every channel set for that environment through the real notifications code and prints PASS or FAIL per channel. Run it for a new environment and after a token or channel change (the owner runs it).
 - `pytest tests/unit/test_notifications_routing.py`: the routing table's checks.
+- `pytest tests/unit/test_channel_cleanup.py`: the cleanup script against a fake Discord.
