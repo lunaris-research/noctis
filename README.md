@@ -10,14 +10,14 @@ signal is decided and saved but no order is sent.
 ## How a cycle works
 
 ```
-watchlist → candles → strategies → risk → entry model → order review → save → order → fills
+watchlist → candles → strategies → entry model → risk → order review → save → order → fills
 ```
 
 1. **Watchlist** (`src/watchlist`): which tickers to look at today. Tickers the bot holds are always included.
 2. **Data** (`src/data`): closed candles from Alpaca (SIP volume), checked before any strategy sees them.
 3. **Strategies** (`src/strategies`): data in, signal out. A strategy never touches the database, the broker or the clock.
-4. **Risk** (`src/risk`): sizes each buy and runs the guardrails (kill switch, daily halts, budget, exposure, audit blocks and more).
-5. **Entry model** (`src/ml`): an optional model that may stop a buy. It never sees sells.
+4. **Entry model** (`src/ml`): an optional model that may stop a buy. It never sees sells.
+5. **Risk** (`src/risk`): sizes each buy and runs the guardrails (kill switch, daily halts, budget, exposure, audit blocks and more).
 6. **Order review** (`src/order_review`): last checks at the fresh price (market open, stale price, price moved, open orders).
 7. **Execution** (`src/execution`): the order row is saved before it is sent; every buy is a bracket (stop and target).
 8. **Fills** (`src/fills`, `src/fill_stream.py`): a separate process saves every fill from Alpaca exactly once.
@@ -98,6 +98,7 @@ requirements for known vulnerabilities with `pip-audit -r requirements.txt`. The
 
 ## Docs
 
+- [docs/architecture.md](docs/architecture.md): how the whole system fits together. Start here.
 - [docs/guides/](docs/guides/): a beginner guide for each module.
 - [docs/operations.md](docs/operations.md): the runbook: deploy, restart, roll back, and what to do for each alert.
 - [docs/protections.md](docs/protections.md): every safety check on orders, fills and accounts, and its only callers.
