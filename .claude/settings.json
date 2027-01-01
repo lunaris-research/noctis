@@ -116,6 +116,6 @@
     ]
   },
   "enabledPlugins": {
-    "claude-security@anthropic-plugin-directory": true
+    "claude-security-plugin@anthropic-plugin-directory": true
   }
 }
