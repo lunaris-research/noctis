@@ -16,4 +16,4 @@ Copied into this repo, pinned to a commit, each with its source's LICENSE kept b
 
 The Codex-only `agents/openai.yaml` files from mattpocock/skills were left out.
 
-Installed as a plugin, not copied (its license doesn't allow copying): `claude-security@anthropic-plugin-directory` (Anthropic's built-in plugin directory), version 0.11.0, project scope, enabled in `settings.json`. Its scan reports (`CLAUDE-SECURITY-*/`) are git-ignored.
+Installed as a plugin, not copied (its license doesn't allow copying): `claude-security-plugin@anthropic-plugin-directory` (Anthropic's built-in plugin directory), version 0.13.1, project scope, enabled in `settings.json`. Its scan reports (`CLAUDE-SECURITY-*/`) are git-ignored.

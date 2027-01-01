@@ -35,7 +35,7 @@ This is a setup guide, not a module guide: it follows the order you type in, not
 ```
  Your Windows user (admin)                         Claude Windows user (standard)
  ├─ runs the bot, the fill stream, scripts         ├─ runs Claude Code (VS Code started as this user)
- ├─ reads .env, .env.dev, scripts/jobs.py          ├─ reads and writes <repo>, except the secret files
+ ├─ reads .env, .env.dev, scripts/jobs.py          ├─ changes <repo>, not its secrets, venv or .git
  ├─ Credential Manager: every bot secret           ├─ Credential Manager: the reader password only
  ├─ SQL Server: admin                              ├─ SQL Server: may create a database, nothing else
  └─ reviews and commits                            └─ no GitHub credentials
@@ -89,13 +89,15 @@ Remove-Item -Recurse -Force venv
 .\venv\Scripts\python.exe -m pytest tests/unit -q
 ```
 
+**A rebuilt venv isn't locked:** run the venv's `icacls` line from section 4 after every rebuild.
+
 Git must also be installed for all users (Git for Windows does this by default: `C:\Program Files\Git`).
 
 ---
 
 ## 4. Repo folder permissions
 
-Give the new user change rights on the repo, then refuse it every secret file. In the administrator PowerShell:
+Give the new user change rights on the repo, then refuse it every secret file and lock the venv and `.git`. In the administrator PowerShell:
 
 ```powershell
 cd <repo>
@@ -105,7 +107,14 @@ icacls .env.dev /deny "<claude-user>:(F)"
 icacls scripts\jobs.py /deny "<claude-user>:(F)"
 takeown /f scripts\tools\discord_clean.py
 icacls scripts\tools\discord_clean.py /deny "<claude-user>:(F)"
+icacls venv /deny "<claude-user>:(OI)(CI)(WD,AD,WEA,WA,DE,DC)"
+takeown /f .git /r /d y
+icacls .git /deny "<claude-user>:(OI)(CI)(WD,AD,WEA,WA,DE,DC)"
 ```
+
+**Why the venv is locked:** the bot, the scheduled tasks and the commit hook run its Python as you, so code planted there could read every secret you can. Git ignores the folder, so a review before a commit never shows a change in it. The new user can still run the venv's Python and the tests, but can't add, change or delete anything in it: you install packages yourself. `icacls venv /remove:d "<claude-user>"` takes the lock off.
+
+**Why `.git` is locked:** git follows the hooks and settings in it when you run it, as you, and `git status` never shows a change there. Claude can still read everything (`git status`, `git diff`, `git log`), but can't stage, commit, fetch, or create and switch branches: you do those. **Why the whole folder:** git replaces `.git\config` with a new file when a setting changes, and a lock on that one file would go with it. New files in a locked folder get its lock. **Why `takeown` first:** the new user may own files in there, and an owner can always change a file's ACL.
 
 `discord_clean.py` holds no secret; it's refused because it deletes Discord messages for good. **Why `takeown` first:** Claude wrote that file, and a file's owner can always change its ACL, so the deny entry only holds once the file is yours.
 
@@ -213,12 +222,15 @@ sqlcmd -S localhost\SQLEXPRESS -E -C -Q "SELECT name FROM sys.databases WHERE HA
 
 4. **Tests:** ask Claude to run `pytest tests/unit` and `pytest tests/integration`. The integration tests pass, and `noctis_test` is rebuilt by the new user. Two unit tests fail with `PermissionError` when the private jobs file exists: `test_no_plan_references` and `test_scripts_read_the_logs_from_the_log_folder` read every script, and Windows refuses them that one. That's the wall working. Both must pass when you run them as yourself, and any other failure is real. The tests in `test_channel_cleanup.py` that load `discord_clean.py` are skipped for the new user, and `test_scripts.py` leaves that script out: they run in full as yourself and in CI.
 5. **Your own profile:** in the `runas` terminal, `dir C:\Users\<you>` says access denied.
+6. **The venv and `.git`:** in the `runas` terminal, in `<repo>`, `New-Item venv\lock_test.txt` and `New-Item .git\lock_test.txt` both say access denied. If one creates the file, delete it and run that folder's lines from section 4.
 
 ---
 
 ## 9. Known limits
 
-- **The repo's code is shared.** Claude can change code that you later run as yourself (the bot, the scripts, the tests). Your review before each commit is the wall there.
+- **The repo's code is shared.** Claude can change code that you later run as yourself (the bot, the scripts, the tests). For files git tracks, and for untracked files `git status` lists, your review is the wall, as long as you review before you run them, not only before you commit.
+- **Your review doesn't cover files git ignores.** Claude can leave compiled Python files (`__pycache__`, `*.pyc`) beside the code, and those can run as you without `git status` showing them. Only a separate copy of the repo, one Claude can't write to, closes this.
+- **The hook doesn't check the locks on the venv and `.git`.** After a rebuilt venv or a fresh clone nothing warns that they're missing: check them as in section 8.
 - **The hook checks only the repo's secret files.** It finds `.env`, `.env.*` (except `.env.example`), `.claude/settings.local.json`, `scripts/jobs.py` and `scripts/tools/discord_clean.py`; a secret kept under another name needs its own deny entry and a line in `SECRET_PATTERNS`.
 - **Claude can edit `.claude/settings.json` and the hook.** They catch mistakes; the wall is the ACLs and the separate Credential Manager, which the new user can't change.
 - **Claude can still read the committed text of `discord_clean.py`.** It's in git's history and the repo is public. The deny entry stops Claude from opening, running or changing the file; without your Discord token, a copy couldn't delete anything.
