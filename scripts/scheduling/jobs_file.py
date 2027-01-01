@@ -25,7 +25,7 @@ DAY_MINUTES = 24 * 60
 HIGHEST_SETTINGS = {"MISSED_GRACE_MINUTES": DAY_MINUTES, "KEEP_REPORTS_DAYS": 3650, "CHECK_EVERY_SECONDS": 600,
                     "CALENDAR_WAIT_MINUTES": DAY_MINUTES}
 """Each setting the jobs file can change and its highest value; in Settings it has the same name in lowercase"""
-NOT_SCHEDULABLE = frozenset({"set_secrets.py", "paper_helpers.py"})
+NOT_SCHEDULABLE = frozenset({"set_secrets.py", "paper_helpers.py", "discord_clean.py"})
 REQUIRED_KEYS = ("name", "script", "at")
 OPTIONAL_KEYS = ("args", "time_limit_minutes")
 NAME_FORMAT = re.compile(r"[A-Za-z0-9_-]{1,40}")

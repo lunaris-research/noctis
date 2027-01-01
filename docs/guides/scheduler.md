@@ -91,7 +91,7 @@ MISSED_GRACE_MINUTES = 15
 | Key | Needed | What it is |
 |---|---|---|
 | `name` | yes | 1 to 40 letters, digits, `_` and `-`; unique, ignoring capitals. It names the job's reports and ticket |
-| `script` | yes | A `.py` file directly in `scripts/tools/`, never `set_secrets.py` (it waits for typing), however it's capitalised, nor `paper_helpers.py` (not a check) |
+| `script` | yes | A `.py` file directly in `scripts/tools/`, never `set_secrets.py` (it waits for typing), however it's capitalised, nor `paper_helpers.py` (not a check), nor `discord_clean.py` (it deletes Discord messages for good) |
 | `at` | yes | A New York time (`9:30`, `16:00`), or `open` / `close` with optional whole minutes after (`+`) or before (`-`): `close-60m`, `open+5m` |
 | `args` | no | A list of text, each passed to the script as one argument; none when left out |
 | `time_limit_minutes` | no | How long the job may run; `TIME_LIMIT_MINUTES` (60) when left out |
@@ -104,7 +104,7 @@ MISSED_GRACE_MINUTES = 15
 
 ```
 jobs.py can't be used, so nothing runs:
-job 'audit': script 'set_secrets.py' isn't allowed. Expected the name of a .py file directly in tools/, never one of ['paper_helpers.py', 'set_secrets.py']
+job 'audit': script 'set_secrets.py' isn't allowed. Expected the name of a .py file directly in tools/, never one of ['discord_clean.py', 'paper_helpers.py', 'set_secrets.py']
 job 'fills' has a bad time '25:00'. Expected a New York time like '9:30' or '16:00', or 'open' or 'close' with at most 1440 minutes like 'close-60m'
 job 'FILLS' has the same name as job 2. Every job needs its own name (capitals don't count), since it names the job's reports and tickets
 CHECK_EVERY_SECONDS is 0. Expected a whole number from 1 to 600
@@ -231,7 +231,7 @@ The repository comes from the clone's `origin` remote (`git remote get-url origi
 | `KEEP_REPORTS_DAYS` | `30` | Scheduler reports and daily records older than this are deleted each morning | `scripts/scheduling/jobs_file.py`; `KEEP_REPORTS_DAYS = ...` in the jobs file |
 | `CHECK_EVERY_SECONDS` | `30` | The longest single sleep while waiting for a job | `scripts/scheduling/jobs_file.py`; `CHECK_EVERY_SECONDS = ...` in the jobs file |
 | `CALENDAR_WAIT_MINUTES` | `60` | How long to keep asking Alpaca for the calendar before giving up on the day | `scripts/scheduling/jobs_file.py`; `CALENDAR_WAIT_MINUTES = ...` in the jobs file |
-| `NOT_SCHEDULABLE` | `{"set_secrets.py", "paper_helpers.py"}` | Scripts in `scripts/tools/` a job may never run | `scripts/scheduling/jobs_file.py` |
+| `NOT_SCHEDULABLE` | `{"set_secrets.py", "paper_helpers.py", "discord_clean.py"}` | Scripts in `scripts/tools/` a job may never run | `scripts/scheduling/jobs_file.py` |
 | Start time | 9:00 New York, weekdays | When the scheduler starts | The Windows task (section 4a) |
 | `GITHUB_TOKEN` | a secret | Tickets on; without it tickets are off | The secret store, set with `scripts/tools/set_secrets.py --env dev` |
 

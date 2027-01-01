@@ -262,9 +262,9 @@ def test_read_jobs_reports_every_problem_at_once(tmp_path):
                 "job 'FILLS' has the same name as job 2", "CHECK_EVERY_SECONDS is 0"]
     assert len(lines) == len(expected) and all(line.startswith(start) for line, start in zip(lines, expected)), lines
 
-@pytest.mark.parametrize("script", ["Set_Secrets.py", "SET_SECRETS.PY", "paper_helpers.py"])
+@pytest.mark.parametrize("script", ["Set_Secrets.py", "SET_SECRETS.PY", "paper_helpers.py", "discord_clean.py"])
 def test_read_jobs_refuses_a_blocked_script_however_its_spelled(tmp_path, script):
-    """Refuse set_secrets.py in any capitals, since Windows opens the same file, and the checks' shared helpers"""
+    """Refuse set_secrets.py in any capitals (Windows opens the same file), the shared helpers and the Discord cleanup"""
     text = f'JOBS = [{{"name": "bad", "script": "{script}", "at": "10:30"}}]'
     jobs_path, tools = write_jobs(tmp_path, text, scripts=(script,))
 
