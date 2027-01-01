@@ -11,7 +11,7 @@ import re
 import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
-ROOT_FILES = ("README.md", "pyproject.toml")
+ROOT_FILES = ("README.md", "CONTRIBUTING.md", "pyproject.toml")
 PREFIXES = ("ML", "AUD", "EXE", "DB", "MON", "APP", "BUG", "STR", "RISK", "DATA", "SEC", "TEST", "WL", "CFG", "OPT",
             "DOC", "BT", "PBI")
 PLAN_IDS = r"(?:[AE][1-3]|R[12]|D(?:1[0-2]|[1-9])|T(?:1[0-3]|[1-9]))"

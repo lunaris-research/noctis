@@ -102,6 +102,7 @@ requirements for known vulnerabilities with `pip-audit -r requirements.txt`. The
 - [docs/guides/](docs/guides/): a beginner guide for each module.
 - [docs/operations.md](docs/operations.md): the runbook: deploy, restart, roll back, and what to do for each alert.
 - [docs/protections.md](docs/protections.md): every safety check on orders, fills and accounts, and its only callers.
+- [CONTRIBUTING.md](CONTRIBUTING.md): branches, tests, pull requests and releases.
 - [docs/code_style.md](docs/code_style.md): how the code is written.
 - [docs/test_reasons.md](docs/test_reasons.md): how to decide which tests a change needs.
 
